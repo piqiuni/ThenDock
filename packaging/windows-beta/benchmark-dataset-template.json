@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "report_title": "TEMPLATE ONLY - synthetic failing fixture, not a hardware measurement",
+    "data_origin": "synthetic",
+    "windows_version": "UNMEASURED - synthetic placeholder",
+    "hardware_profile": "UNMEASURED - synthetic placeholder, not a hardware claim",
+    "memory_gb": 1,
+    "gpu_profile": "UNMEASURED - synthetic placeholder",
+    "policy": "balanced",
+    "display_config": "UNMEASURED - synthetic placeholder",
+    "sample_interval_secs": 60,
+    "measurement_method": "Synthetic template data; real collection is 未实测",
+    "office_hours_per_day": 8.0,
+    "workdays_per_month": 22.0,
+    "process_group": [
+      "synthetic-process-a",
+      "synthetic-process-b"
+    ],
+    "notes": "Template values intentionally fail budgets and must not be presented as measured hardware data."
+  },
+  "baseline": [
+    {
+      "timestamp": "2026-12-20T09:00:00Z",
+      "private_working_set_mb": 800.0,
+      "cpu_pct": 50.0,
+      "gpu_pct": 50.0,
+      "commit_mb": 700.0,
+      "disk_write_bytes": 1000000000,
+      "frame_jank_pct": 100.0
+    },
+    {
+      "timestamp": "2026-12-20T10:00:00Z",
+      "private_working_set_mb": 810.0,
+      "cpu_pct": 50.0,
+      "gpu_pct": 50.0,
+      "commit_mb": 710.0,
+      "disk_write_bytes": 1000000000,
+      "frame_jank_pct": 100.0
+    }
+  ],
+  "runs": [
+    {
+      "name": "synthetic_template_single_screen_not_measured",
+      "kind": "single_screen",
+      "samples": [
+        {
+          "timestamp": "2026-12-20T09:00:00Z",
+          "private_working_set_mb": 900.0,
+          "cpu_pct": 99.0,
+          "gpu_pct": 99.0,
+          "commit_mb": 900.0,
+          "disk_write_bytes": 1000000000,
+          "frame_jank_pct": 100.0
+        },
+        {
+          "timestamp": "2026-12-20T10:00:00Z",
+          "private_working_set_mb": 910.0,
+          "cpu_pct": 99.0,
+          "gpu_pct": 99.0,
+          "commit_mb": 910.0,
+          "disk_write_bytes": 1000000000,
+          "frame_jank_pct": 100.0
+        }
+      ],
+      "notes": "Synthetic template row only; not a real benchmark."
+    }
+  ]
+}
