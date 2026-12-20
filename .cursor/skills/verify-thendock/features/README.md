@@ -11,7 +11,8 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Local date](local-date.md): Asia/Shanghai default/reset and UTC day-boundary
   regression through `-Mode Feature -Feature local-date` and `CI`.
 - [Timeline](timeline.md): granularity, filter reset and inspector.
-- [Settings](settings.md): theme selection and reload.
+- [Settings](settings.md): application-persisted themes, same-origin reload,
+  real close-button shutdown, new-port restart and empty/abnormal recovery.
 - [Privacy](privacy.md): pause controls and negative capture checks.
 - [Restore](restore.md): preview boundaries; no external launches.
 

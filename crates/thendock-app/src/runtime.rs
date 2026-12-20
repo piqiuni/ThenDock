@@ -22,7 +22,7 @@ use thendock_privacy::{
 };
 use thendock_ui::{
     DisabledOcr, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
-    UiServerConfig, UiServerOptions, UiService,
+    UiServerConfig, UiServerOptions, UiService, UiSettingsStore,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -37,6 +37,7 @@ use crate::grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 use crate::keyring;
 use crate::runtime_support::{build_production_scheduler, ProductionRuntimeDependencies};
 use crate::scheduler::{RuntimeScheduler, RuntimeSchedulerError, RuntimeSchedulerStatus};
+use crate::ui_preferences::EncryptedUiSettings;
 
 pub struct AppRuntime {
     config: AppConfig,
@@ -55,6 +56,7 @@ pub struct AppRuntime {
     lifecycle: Arc<LifecycleService>,
     adapters: AdapterAssembly,
     runtime_scheduler: Arc<RuntimeScheduler>,
+    ui_preferences: Arc<EncryptedUiSettings>,
 }
 
 impl AppRuntime {
@@ -72,6 +74,10 @@ impl AppRuntime {
             )
         })?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let ui_preferences = Arc::new(EncryptedUiSettings::new(
+            config.preferences_dir(),
+            loaded_key.provider.clone(),
+        ));
         let blobs = Arc::new(EncryptedBlobStore::new(
             config.blobs_dir(),
             loaded_key.provider.clone(),
@@ -163,6 +169,7 @@ impl AppRuntime {
             lifecycle,
             adapters,
             runtime_scheduler: Arc::new(runtime_scheduler),
+            ui_preferences,
         })
     }
 
@@ -478,9 +485,28 @@ impl AppRuntime {
         ready_file: Option<PathBuf>,
         options: UiRunOptions,
     ) -> Result<RuntimeSchedulerStatus> {
-        self.serve_ui_with_shutdown(bind, ui_agent_id, theme, ready_file, options, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        self.serve_ui_with_optional_theme(bind, ui_agent_id, Some(theme), ready_file, options)
+            .await
+    }
+
+    pub async fn serve_ui_with_optional_theme(
+        self: Arc<Self>,
+        bind: SocketAddr,
+        ui_agent_id: String,
+        requested_theme: Option<ThemePreference>,
+        ready_file: Option<PathBuf>,
+        options: UiRunOptions,
+    ) -> Result<RuntimeSchedulerStatus> {
+        self.serve_ui_with_shutdown(
+            bind,
+            ui_agent_id,
+            requested_theme,
+            ready_file,
+            options,
+            async {
+                let _ = tokio::signal::ctrl_c().await;
+            },
+        )
         .await
     }
 
@@ -488,7 +514,7 @@ impl AppRuntime {
         self: Arc<Self>,
         bind: SocketAddr,
         ui_agent_id: String,
-        theme: ThemePreference,
+        requested_theme: Option<ThemePreference>,
         ready_file: Option<PathBuf>,
         options: UiRunOptions,
         external_shutdown: F,
@@ -505,6 +531,7 @@ impl AppRuntime {
             kind: PrincipalKind::User,
             display_name: None,
         };
+        let theme = self.resolve_ui_theme(requested_theme)?;
         let tray_control: Arc<dyn TrayControl> =
             Arc::new(RecordingTrayControl::new(self.recording.clone()));
         let ui_lifecycle = Arc::new(UiLifecycle::with_control(tray_control));
@@ -519,6 +546,7 @@ impl AppRuntime {
             access: grant,
         })
         .with_theme(theme)
+        .with_settings_store(self.ui_preferences.clone())
         .with_application(self.application.clone(), principal)
         .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>);
         let server = UiServer::bind(service, UiServerConfig { bind, theme })
@@ -588,6 +616,19 @@ impl AppRuntime {
 
     fn blob_store(&self) -> Arc<dyn BlobStore> {
         self.blobs.clone()
+    }
+
+    fn resolve_ui_theme(&self, requested: Option<ThemePreference>) -> Result<ThemePreference> {
+        if let Some(theme) = requested {
+            self.ui_preferences
+                .save_theme(theme)
+                .context("failed to persist UI theme preference")?;
+            return Ok(theme);
+        }
+        self.ui_preferences
+            .load_theme()
+            .context("failed to load UI theme preference")
+            .map(|theme| theme.unwrap_or_default())
     }
 }
 
@@ -914,6 +955,36 @@ mod tests {
         assert!(!control.paused().expect("active state"));
     }
 
+    #[test]
+    fn explicit_theme_is_persisted_and_missing_theme_reloads_it() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-theme-runtime-passphrase", true);
+        let runtime = AppRuntime::open(config.clone()).expect("open runtime");
+        assert_eq!(
+            runtime
+                .resolve_ui_theme(Some(ThemePreference::Dark))
+                .expect("persist explicit theme"),
+            ThemePreference::Dark
+        );
+        assert_eq!(
+            runtime.resolve_ui_theme(None).expect("load stored theme"),
+            ThemePreference::Dark
+        );
+        runtime
+            .resolve_ui_theme(Some(ThemePreference::System))
+            .expect("replace stored theme");
+        drop(runtime);
+
+        let reopened = AppRuntime::open(config).expect("reopen runtime");
+        assert_eq!(
+            reopened
+                .resolve_ui_theme(None)
+                .expect("reload stored theme"),
+            ThemePreference::System
+        );
+    }
+
     async fn wait_for_ready(runtime: &AppRuntime, ready_path: &Path) -> String {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -1028,7 +1099,7 @@ mod tests {
                 .serve_ui_with_shutdown(
                     "127.0.0.1:0".parse().expect("loopback"),
                     "local-user".to_owned(),
-                    ThemePreference::System,
+                    Some(ThemePreference::System),
                     Some(ready_clone),
                     UiRunOptions::default(),
                     async move {

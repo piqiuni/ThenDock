@@ -122,18 +122,23 @@ function formatDelta(seconds) {
   return `差 ${Math.floor(value / 86400)} 天 ${Math.floor((value % 86400) / 3600)} 小时`;
 }
 
+function normalizeTheme(theme) {
+  return ["system", "light", "dark"].includes(theme) ? theme : "system";
+}
+
 function applyTheme(theme) {
-  state.theme = theme;
-  if (theme === "system") {
+  const normalized = normalizeTheme(theme);
+  state.theme = normalized;
+  if (normalized === "system") {
     document.documentElement.removeAttribute("data-theme");
   } else {
-    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.theme = normalized;
   }
   document.querySelectorAll("[data-theme-choice]").forEach((button) => {
-    button.setAttribute("aria-pressed", String(button.dataset.themeChoice === theme));
+    button.setAttribute("aria-pressed", String(button.dataset.themeChoice === normalized));
   });
   try {
-    localStorage.setItem("thendock-theme", theme);
+    localStorage.setItem("thendock-theme", normalized);
   } catch (_) {}
 }
 
@@ -142,11 +147,19 @@ function initTheme() {
   try {
     saved = localStorage.getItem("thendock-theme") || "system";
   } catch (_) {}
-  if (!["system", "light", "dark"].includes(saved)) saved = "system";
-  applyTheme(saved);
+  applyTheme(normalizeTheme(saved));
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     if (state.theme === "system") applyTheme("system");
   });
+}
+
+async function setThemePreference(theme) {
+  try {
+    const result = await api("/api/theme", { method: "POST", body: { theme } });
+    applyTheme(result.theme);
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 function fillSelect(id, values, defaultLabel, labeler = (value) => value) {
@@ -159,6 +172,7 @@ function applySession(session) {
   state.session = session;
   state.tray = session.tray;
   state.ocr = session.ocr;
+  applyTheme(session.theme);
   $("date-filter").value = sessionDefaultDate();
   fillSelect("source-filter", session.sources, "全部来源", (value) => SOURCE_LABEL[value] || value);
   fillSelect("app-filter", session.apps, "全部应用");
@@ -680,7 +694,7 @@ function bindEvents() {
     if (!$("search-input").value.trim()) loadTimeline();
   });
   document.querySelectorAll("[data-theme-choice]").forEach((button) => {
-    button.addEventListener("click", () => applyTheme(button.dataset.themeChoice));
+    button.addEventListener("click", () => setThemePreference(button.dataset.themeChoice));
   });
   document.querySelectorAll("[data-granularity]").forEach((button) => {
     button.addEventListener("click", () => {

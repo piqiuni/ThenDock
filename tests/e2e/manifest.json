@@ -6,12 +6,16 @@
     ],
     "ci": [
       "search",
-      "local-date"
+      "local-date",
+      "settings",
+      "settings-empty"
     ]
   },
   "required_features": [
     "search",
-    "local-date"
+    "local-date",
+    "settings",
+    "settings-empty"
   ],
   "features": {
     "search": {
@@ -20,6 +24,14 @@
     },
     "local-date": {
       "runner": "features/local-date.cjs",
+      "synthetic": true
+    },
+    "settings": {
+      "runner": "features/settings.cjs",
+      "synthetic": true
+    },
+    "settings-empty": {
+      "runner": "features/settings-empty.cjs",
       "synthetic": true
     }
   }

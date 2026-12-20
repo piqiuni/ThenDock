@@ -10,6 +10,7 @@ pub mod hotkey;
 pub mod lifecycle;
 pub mod ocr;
 pub mod server;
+pub mod settings;
 pub mod timeline;
 
 pub use assets::{APP_JS, INDEX_HTML, STYLES_CSS};
@@ -29,6 +30,7 @@ pub use server::{
     canonical_evidence_path, EvidenceDetail, SessionSnapshot, UiHealthProvider, UiServer,
     UiServerConfig, UiServerError, UiServerOptions, UiService,
 };
+pub use settings::UiSettingsStore;
 pub use timeline::{
     build_timeline, EvidenceValidity, SourceLane, SourceState, TimelineBucket, TimelineGranularity,
     TimelineItem, TimelineItemKind, TimelineRequest, TimelineResult,
