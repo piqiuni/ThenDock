@@ -24,8 +24,8 @@ pub use ocr::{
     OcrStatusProvider, SyntheticOcrEngine,
 };
 pub use server::{
-    canonical_evidence_path, EvidenceDetail, SessionSnapshot, UiServer, UiServerConfig,
-    UiServerError, UiServerOptions, UiService,
+    canonical_evidence_path, EvidenceDetail, SessionSnapshot, UiHealthProvider, UiServer,
+    UiServerConfig, UiServerError, UiServerOptions, UiService,
 };
 pub use timeline::{
     build_timeline, EvidenceValidity, SourceLane, SourceState, TimelineBucket, TimelineGranularity,

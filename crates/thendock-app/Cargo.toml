@@ -1,0 +1,42 @@
+[package]
+name = "thendock-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ThenDock Beta production composition root and executables"
+
+[dependencies]
+anyhow = "1"
+chrono.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+thendock-activity = { path = "../thendock-activity" }
+thendock-agent-adapters = { path = "../thendock-agent-adapters" }
+thendock-capture = { path = "../thendock-capture" }
+thendock-core = { path = "../thendock-core" }
+thendock-mcp = { path = "../thendock-mcp" }
+thendock-privacy = { path = "../thendock-privacy" }
+thendock-restore = { path = "../thendock-restore" }
+thendock-store = { path = "../thendock-store" }
+thendock-terminal-office = { path = "../thendock-terminal-office" }
+thendock-ui = { path = "../thendock-ui" }
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[[bin]]
+name = "thendock"
+path = "src/main.rs"
+
+[[bin]]
+name = "thendock-cli"
+path = "src/bin/thendock-cli.rs"
+
+[[bin]]
+name = "thendock-mcp"
+path = "src/bin/thendock-mcp.rs"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tempfile = "3"

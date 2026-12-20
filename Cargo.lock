@@ -1342,6 +1342,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "thendock-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thendock-activity",
+ "thendock-agent-adapters",
+ "thendock-capture",
+ "thendock-core",
+ "thendock-mcp",
+ "thendock-privacy",
+ "thendock-restore",
+ "thendock-store",
+ "thendock-terminal-office",
+ "thendock-ui",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "thendock-capture"
 version = "0.1.0"
 dependencies = [
@@ -1470,6 +1495,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thendock-core",
+ "thendock-mcp",
  "thiserror",
  "tokio",
 ]

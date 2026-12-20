@@ -1,0 +1,128 @@
+use serde::{Deserialize, Serialize};
+use thendock_core::StoreStats;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub status: String,
+    pub data_dir: String,
+    pub data_dir_writable: bool,
+    pub key_provider: String,
+    pub key_unlocked: bool,
+    pub metadata: MetadataReport,
+    pub blob: BackendReport,
+    pub privacy: PrivacyReport,
+    pub grants: GrantReport,
+    pub audit: AuditReport,
+    pub capture: BackendReport,
+    pub activity: BackendReport,
+    pub restore: RestoreReport,
+    pub agent_sources: Vec<AgentSourceReport>,
+    pub ai: BackendReport,
+    pub unknown_capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetadataReport {
+    pub backend: String,
+    pub schema_version: i64,
+    pub path: String,
+    pub records: StoreStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendReport {
+    pub backend: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivacyReport {
+    pub recording_state: String,
+    pub retention_days: u32,
+    pub policy_rules: usize,
+    pub lifecycle_backend: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantReport {
+    pub backend: String,
+    pub count: usize,
+    pub ui_principal: String,
+    pub ui_principal_ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub backend: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub backend: String,
+    pub adapters: Vec<String>,
+    pub invocation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSourceReport {
+    pub name: String,
+    pub configured_via_env: bool,
+    pub status: String,
+}
+
+impl DoctorReport {
+    pub fn render_text(&self) -> String {
+        let mut lines = vec![
+            format!("status: {}", self.status),
+            format!("data_dir: {}", self.data_dir),
+            format!("data_dir_writable: {}", self.data_dir_writable),
+            format!(
+                "key_provider: {} (unlocked={})",
+                self.key_provider, self.key_unlocked
+            ),
+            format!(
+                "metadata: {} schema={} observations={} snapshots={} visual={} gaps={}",
+                self.metadata.backend,
+                self.metadata.schema_version,
+                self.metadata.records.observations,
+                self.metadata.records.snapshots,
+                self.metadata.records.visual_evidence,
+                self.metadata.records.gaps
+            ),
+            format!("blob: {} ({})", self.blob.backend, self.blob.status),
+            format!(
+                "privacy: recording={} retention_days={} policy_rules={}",
+                self.privacy.recording_state,
+                self.privacy.retention_days,
+                self.privacy.policy_rules
+            ),
+            format!(
+                "grants: {} count={} ui_principal={} ready={}",
+                self.grants.backend,
+                self.grants.count,
+                self.grants.ui_principal,
+                self.grants.ui_principal_ready
+            ),
+            format!(
+                "capture: {} ({})",
+                self.capture.backend, self.capture.status
+            ),
+            format!(
+                "activity: {} ({})",
+                self.activity.backend, self.activity.status
+            ),
+            format!("restore: {}", self.restore.adapters.join(", ")),
+            format!("ai: {} ({})", self.ai.backend, self.ai.status),
+        ];
+        lines.push("unknown capabilities:".to_owned());
+        lines.extend(
+            self.unknown_capabilities
+                .iter()
+                .map(|item| format!("- {item}")),
+        );
+        lines.join("\n")
+    }
+}

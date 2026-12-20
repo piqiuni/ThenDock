@@ -45,12 +45,12 @@ ThenDock Beta 的 Agent 接口与按需 AI 查询 crate。GUI、CLI、MCP 都调
 停用外部 AI 并释放 provider，同时保持本地检索可用；`ApplicationService::shutdown`
 会取消全部待办、卸载并丢弃 provider、拒绝后续调用，`enable` + `enable_ai` 可按需重启。
 
-当前可执行文件使用 `MemoryContextStore` 与合成 `SyntheticScene`：
+生产入口位于 `thendock-app`：`thendock-mcp.exe --agent-id ID` 使用加密 SQLite、加密 blob、加密 grant 与共享 `ApplicationService`。本 crate 的 `thendock-mcp-fixture` 仅用于显式合成夹具，必须传 `--scene`，不会默认使用内存存储：
 
 ```powershell
-cargo run -p thendock-mcp -- --scene synthetic.json --grant-file grants.json --audit-file audit.jsonl grant --bootstrap-admin --agent-id local-admin --permission manage
-cargo run -p thendock-mcp -- --scene synthetic.json --grant-file grants.json search --agent-id agent-a --query "Build notes" --json
-cargo run -p thendock-mcp -- --scene synthetic.json --grant-file grants.json serve --agent-id agent-a
+thendock-mcp.exe --agent-id agent-a
+thendock-cli.exe search --agent-id agent-a --query "Build notes" --json
+cargo run -p thendock-mcp --bin thendock-mcp-fixture -- --scene synthetic.json --grant-file grants.json --audit-file audit.jsonl grant --bootstrap-admin --agent-id local-admin --permission manage
 ```
 
 ## 验证与限制
@@ -59,6 +59,4 @@ cargo run -p thendock-mcp -- --scene synthetic.json --grant-file grants.json ser
 CLI/MCP/GUI 一致结果、Agent 隔离、独立内容授权、恢复/覆盖/删除确认、撤权取消、审计
 脱敏、历史指令不执行、无主动外发、授权片段最小化、深链、离线回退与资源释放。
 
-`MemoryBlobStore` 仅供合成测试，不是生产加密实现；真实存储与 GUI 集成分别由 #2、#6
-接入同一 `ApplicationService`。`CommandAiProvider` 只在显式 `ask` 时启动指定的本地
-进程，不会自动发现或访问任何真实云端服务。
+`MemoryBlobStore` 和 fixture 的 `MemoryContextStore` 仅供合成测试，不是生产实现；生产 UI、CLI、MCP 通过 `thendock-app` 共享加密存储、授权和 `ApplicationService`。`CommandAiProvider` 只在显式调用时使用，不会自动发现或访问任何真实云端服务；生产入口当前未配置 AI provider。

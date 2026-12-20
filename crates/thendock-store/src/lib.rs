@@ -14,9 +14,9 @@ use std::time::Duration as StdDuration;
 
 use rusqlite::Connection;
 use thendock_core::{
-    ContextQuery, ContextResult, CoreError, CoreResult, DeleteFilter, DeleteReport, Gap,
-    ImportReport, Observation, SearchQuery, SearchResult, StoreStats, SyntheticScene, TimeRange,
-    VisualEvidence, WorkspaceSnapshot,
+    ContextQuery, ContextResult, ContextStore, CoreError, CoreResult, DeleteFilter, DeleteReport,
+    Gap, ImportReport, Observation, SearchQuery, SearchResult, StoreStats, SyntheticScene,
+    TimeRange, VisualEvidence, WorkspaceSnapshot,
 };
 
 use crate::schema::{SCHEMA_SQL, SCHEMA_VERSION, SUPPORTED_SCENE_SCHEMA_VERSION};
@@ -26,6 +26,15 @@ use crate::util::{db_error, validate_time_range};
 /// mutex so `ContextStore` methods keep their shared-reference API.
 pub struct SqliteContextStore {
     connection: Mutex<Connection>,
+}
+
+/// Complete decrypted record set used by encrypted adapters and backup tools.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContextRecords {
+    pub observations: Vec<Observation>,
+    pub snapshots: Vec<WorkspaceSnapshot>,
+    pub visual_evidence: Vec<VisualEvidence>,
+    pub gaps: Vec<Gap>,
 }
 
 impl SqliteContextStore {
@@ -45,6 +54,40 @@ impl SqliteContextStore {
     pub fn open_in_memory() -> CoreResult<Self> {
         let connection = Connection::open_in_memory().map_err(db_error)?;
         Self::from_connection(connection)
+    }
+
+    /// Rebuilds an isolated in-memory store from validated records.
+    pub fn from_records(records: &ContextRecords) -> CoreResult<Self> {
+        let store = Self::open_in_memory()?;
+        let scene = SyntheticScene {
+            schema_version: SUPPORTED_SCENE_SCHEMA_VERSION,
+            observations: records.observations.clone(),
+            snapshots: records.snapshots.clone(),
+            visual_evidence: records.visual_evidence.clone(),
+            gaps: records.gaps.clone(),
+        };
+        store.import_scene(&scene)?;
+        Ok(store)
+    }
+
+    /// Exports all records in deterministic id order.
+    pub fn export_records(&self) -> CoreResult<ContextRecords> {
+        let connection = self.lock_connection()?;
+        Ok(ContextRecords {
+            observations: read_records(
+                &connection,
+                "SELECT data_json FROM observations ORDER BY id ASC",
+            )?,
+            snapshots: read_records(
+                &connection,
+                "SELECT data_json FROM workspace_snapshots ORDER BY id ASC",
+            )?,
+            visual_evidence: read_records(
+                &connection,
+                "SELECT data_json FROM visual_evidence ORDER BY id ASC",
+            )?,
+            gaps: read_records(&connection, "SELECT data_json FROM gaps ORDER BY id ASC")?,
+        })
     }
 
     fn from_connection(mut connection: Connection) -> CoreResult<Self> {
@@ -208,4 +251,20 @@ fn table_count(connection: &Connection, table: &str) -> CoreResult<usize> {
         })
         .map_err(db_error)?;
     usize::try_from(count).map_err(|_| CoreError::Storage(format!("invalid row count for {table}")))
+}
+
+fn read_records<T: serde::de::DeserializeOwned>(
+    connection: &Connection,
+    sql: &str,
+) -> CoreResult<Vec<T>> {
+    let mut statement = connection.prepare(sql).map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db_error)?;
+    let mut records = Vec::new();
+    for row in rows {
+        let json = row.map_err(db_error)?;
+        records.push(serde_json::from_str(&json).map_err(CoreError::from)?);
+    }
+    Ok(records)
 }

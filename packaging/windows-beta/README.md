@@ -1,9 +1,13 @@
 # ThenDock Beta Windows 打包与验证
 
-本目录提供可复现的 Windows 打包输入、脱敏报告模板、实测采集/转换工具、干净环境草稿清单和真实环境能力矩阵。当前工作树新增脚本已做短时合成进程冒烟；**真实 ThenDock 硬件、连续 8 小时、干净 Windows 11 安装和第三方应用能力均未实测，不得标记为达标**。
+本目录提供可复现的 Windows 打包输入、脱敏报告模板、实测采集/转换工具、干净环境草稿清单和真实环境能力矩阵。当前工作树已包含生产组合根 `thendock-app`、加密本地存储、doctor/健康检查、生产 UI/CLI/MCP 入口、二进制级合成集成测试和短时合成进程冒烟；**真实屏幕/活动采集、真实第三方应用恢复、连续 8 小时、干净 Windows 11 安装与卸载仍未实测，不得把这些合成验证写成真实 Windows 验收**。
 
 ## 产物
 
+- `bin/thendock.exe`：主应用入口，无参数按需启动本地 UI，也承载 `doctor`、`import`、`stats`、`maintenance`、`ui`、`mcp` 及授权查询命令。
+- `bin/thendock-cli.exe`：同一生产组合根的命令行入口，适合脚本调用。
+- `bin/thendock-mcp.exe`：纯 stdio JSON-RPC MCP 入口，要求在启动前为声明主体建立本地授权。
+- `bin/thendock-resource-report.exe`：资源报告计算工具，只用于验证报告管线，不代表完整产品。
 - `capability-matrix.md`：各 Beta 应用与运行场景的证据状态；未提供真实证据的单元格统一标为“未实测（未达标）”。
 - `report-template.md`：人工与自动共用的脱敏报告骨架；未知值必须保留“未实测”。
 - `benchmark-dataset-template.json`：仅用于验证报告管线的合成失败夹具。它故意超过预算，不包含真实硬件、用户路径或工作记录。
@@ -21,9 +25,27 @@
 pwsh -NoProfile -File scripts/build-windows-beta.ps1
 ```
 
-脚本会检查 Git 工作树（除非显式使用 `-AllowDirty`）、运行格式与测试检查、使用 `--locked` 构建当前 Windows 架构、重映射编译路径、生成 `BUILD-INFO.json` 与 SHA-256 清单，并以固定时间戳写出 zip 和 `.sha256` 文件。默认输出到 `dist/`（已被 `.gitignore` 忽略）。
+脚本会检查 Git 工作树（除非显式使用 `-AllowDirty`）、运行格式与测试检查、使用 `--locked` 构建当前 Windows 架构、重映射编译路径、对打包后的 `thendock.exe doctor --json` 做隔离临时目录冒烟、生成 `BUILD-INFO.json` 与逐文件 SHA-256 清单，并以固定时间戳写出 zip 和 `.sha256` 文件。默认输出到 `dist/`（已被 `.gitignore` 忽略）。
 
-复现构建需要相同的 Git commit、Rust 工具链（`rustc -vV` 会记入 `BUILD-INFO.json`）和锁定依赖。发布包只包含报告工具、许可证、模板与能力矩阵；不代表完整产品安装器或干净机器验收已经完成。实测采集与干净环境验收脚本位于仓库 `scripts/`，当前 zip 不含这些长时/被动检查工具。
+复现构建需要相同的 Git commit、Rust 工具链（`rustc -vV` 会记入 `BUILD-INFO.json`）和锁定依赖。发布包包含上述四个真实入口、许可证、模板与能力矩阵，不包含 `UiService::demo()`、`MemoryContextStore` 或 legacy fixture 可执行文件。实测采集与干净环境验收脚本位于仓库 `scripts/`，当前 zip 不含这些长时/被动检查工具；它仍不是安装器，也不代表干净机器验收已经完成。
+
+## 首次运行与数据边界
+
+设置隔离目录。省略 `THENDOCK_PASSPHRASE` 时，Windows 默认用 DPAPI 保护主密钥；也可显式提供口令。密钥或口令不能写入仓库、报告或聊天记录。
+
+```powershell
+$env:THENDOCK_DATA_DIR = "$env:LOCALAPPDATA\ThenDock"
+.\bin\thendock.exe doctor --json
+.\bin\thendock.exe grant --bootstrap-admin --agent-id local-admin `
+  --permission manage,search_metadata,read_file_content,read_screenshot
+.\bin\thendock.exe grant --caller-id local-admin --agent-id local-user `
+  --permission manage,search_metadata,read_file_content,read_screenshot
+.\bin\thendock.exe ui
+```
+
+`doctor` 会检查数据目录可写、密钥已解锁、SQLite 加密元数据 schema、加密 blob、隐私生命周期、授权存储、采集/活动/恢复适配器及未接通能力。UI、CLI、MCP 读取同一加密目录、同一授权文件与同一 `ApplicationService`；运行时修改/撤销 grant 会对已启动 UI 的下一次请求生效。启动失败会返回非零状态并说明原因。
+
+数据分层：`context.sqlite3` 每行只保存记录类型、对象 ID 和 XChaCha20-Poly1305 密文；截图 blob、grant、排除策略与活动检查点分别加密落盘；`audit.jsonl` 只记录白名单元数据，不写标题、URL、正文或 OCR。`THENDOCK_TEST_FAST_KDF=1` 只供临时目录中的合成测试加速，生产使用默认 Argon2id 参数或 DPAPI。
 
 ## 报告命令
 

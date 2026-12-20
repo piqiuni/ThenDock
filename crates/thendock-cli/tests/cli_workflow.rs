@@ -19,7 +19,7 @@ fn ts(hour: u32, minute: u32, second: u32) -> Timestamp {
 }
 
 fn run(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_thendock"))
+    Command::new(env!("CARGO_BIN_EXE_thendock-cli-fixture"))
         .arg("--store")
         .arg(store)
         .args(args)

@@ -31,7 +31,12 @@ function Invoke-Checked {
 
 $oldRustFlags = $env:RUSTFLAGS
 $oldSourceDateEpoch = $env:SOURCE_DATE_EPOCH
+$oldDoctorDataDir = $env:THENDOCK_DATA_DIR
+$oldDoctorPassphrase = $env:THENDOCK_PASSPHRASE
+$oldDoctorKeyProvider = $env:THENDOCK_KEY_PROVIDER
+$oldDoctorFastKdf = $env:THENDOCK_TEST_FAST_KDF
 $stagingPath = $null
+$doctorSmokePath = $null
 Push-Location $repoRoot
 try {
     $statusText = (& git status --porcelain --untracked-files=all) -join "`n"
@@ -54,9 +59,11 @@ try {
     $metadataText = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
     $metadata = $metadataText | ConvertFrom-Json
+    $appPackage = $metadata.packages | Where-Object { $_.name -eq 'thendock-app' }
+    if ($null -eq $appPackage) { throw 'thendock-app production package not found' }
     $resourcePackage = $metadata.packages | Where-Object { $_.name -eq 'thendock-resource' }
     if ($null -eq $resourcePackage) { throw 'thendock-resource package not found' }
-    $version = [string]$resourcePackage.version
+    $version = [string]$appPackage.version
     if ([string]::IsNullOrWhiteSpace($PackageName)) {
         $PackageName = "ThenDock-Beta-$version-$platform"
     }
@@ -79,9 +86,19 @@ try {
     Invoke-Checked 'cargo' $buildArgs
 
     $profileDirectory = if ($Configuration -eq 'Release') { 'release' } else { 'debug' }
-    $exePath = Join-Path $repoRoot "target\$profileDirectory\thendock-resource-report.exe"
-    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
-        throw "Expected binary not found: $exePath"
+    $requiredBinaries = @(
+        'thendock.exe',
+        'thendock-cli.exe',
+        'thendock-mcp.exe',
+        'thendock-resource-report.exe'
+    )
+    $binaryPaths = @{}
+    foreach ($binaryName in $requiredBinaries) {
+        $binaryPath = Join-Path $repoRoot "target\$profileDirectory\$binaryName"
+        if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
+            throw "Expected production binary not found: $binaryPath"
+        }
+        $binaryPaths[$binaryName] = $binaryPath
     }
     if (-not (Test-Path -LiteralPath $OutputDirectory)) {
         New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
@@ -93,13 +110,36 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $packageRoot 'docs') -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $packageRoot 'templates') -Force | Out-Null
 
-    Copy-Item -LiteralPath $exePath -Destination (Join-Path $packageRoot 'bin\thendock-resource-report.exe')
+    foreach ($binaryName in $requiredBinaries) {
+        Copy-Item -LiteralPath $binaryPaths[$binaryName] -Destination (Join-Path $packageRoot "bin\$binaryName")
+    }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination (Join-Path $packageRoot 'README.md')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $packageRoot 'LICENSE')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\windows-beta\README.md') -Destination (Join-Path $packageRoot 'docs\BETA-README.md')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\windows-beta\capability-matrix.md') -Destination (Join-Path $packageRoot 'docs\capability-matrix.md')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\windows-beta\report-template.md') -Destination (Join-Path $packageRoot 'templates\report-template.md')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\windows-beta\benchmark-dataset-template.json') -Destination (Join-Path $packageRoot 'templates\benchmark-dataset-template.json')
+
+    $doctorSmokePath = Join-Path ([IO.Path]::GetTempPath()) ('.thendock-package-smoke-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $env:THENDOCK_DATA_DIR = $doctorSmokePath
+        $env:THENDOCK_KEY_PROVIDER = 'passphrase'
+        $env:THENDOCK_PASSPHRASE = 'synthetic-package-doctor-passphrase'
+        $env:THENDOCK_TEST_FAST_KDF = '1'
+        $doctorLines = & $binaryPaths['thendock.exe'] doctor --json
+        if ($LASTEXITCODE -ne 0) {
+            throw "Packaged thendock.exe doctor failed with exit code $LASTEXITCODE"
+        }
+        $doctor = ($doctorLines -join "`n") | ConvertFrom-Json
+        if ($doctor.status -ne 'ok' -or $doctor.metadata.schema_version -ne 1) {
+            throw 'Packaged thendock.exe doctor returned an unhealthy report.'
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $doctorSmokePath) {
+            Remove-Item -LiteralPath $doctorSmokePath -Recurse -Force
+        }
+    }
 
     $utf8NoBom = [Text.UTF8Encoding]::new($false)
     $buildInfo = [ordered]@{
@@ -113,6 +153,9 @@ try {
         rustc            = ((& rustc --version) -join "`n").Trim()
         cargo            = ((& cargo --version) -join "`n").Trim()
         build_script     = 'scripts/build-windows-beta.ps1'
+        entrypoints      = $requiredBinaries | ForEach-Object { "bin/$_" }
+        includes_demo_entrypoints = $false
+        includes_encrypted_runtime = $true
     }
     $buildInfoJson = ($buildInfo | ConvertTo-Json -Depth 4) + "`n"
     [IO.File]::WriteAllText((Join-Path $packageRoot 'BUILD-INFO.json'), $buildInfoJson, $utf8NoBom)
@@ -212,6 +255,19 @@ finally {
     }
     else {
         $env:SOURCE_DATE_EPOCH = $oldSourceDateEpoch
+    }
+    foreach ($entry in @(
+        @('THENDOCK_DATA_DIR', $oldDoctorDataDir),
+        @('THENDOCK_PASSPHRASE', $oldDoctorPassphrase),
+        @('THENDOCK_KEY_PROVIDER', $oldDoctorKeyProvider),
+        @('THENDOCK_TEST_FAST_KDF', $oldDoctorFastKdf)
+    )) {
+        if ($null -eq $entry[1]) {
+            Remove-Item "Env:$($entry[0])" -ErrorAction SilentlyContinue
+        }
+        else {
+            Set-Item -Path "Env:$($entry[0])" -Value $entry[1]
+        }
     }
     Pop-Location
 }

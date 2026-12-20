@@ -1,0 +1,21 @@
+//! Production composition root for ThenDock Beta.
+//!
+//! This crate owns the real encrypted persistence, privacy lifecycle, blob
+//! store, adapter assembly and shared application service used by the
+//! `thendock`, `thendock-cli` and `thendock-mcp` binaries.
+
+pub mod adapters;
+mod capture;
+pub mod cli;
+pub mod config;
+pub mod doctor;
+pub mod encrypted_store;
+pub mod grants;
+mod keyring;
+pub mod runtime;
+
+pub use config::{AppConfig, KeySource};
+pub use doctor::DoctorReport;
+pub use encrypted_store::EncryptedSqliteContextStore;
+pub use grants::{EncryptedRunMarkerStore, PersistentGrantStore};
+pub use runtime::AppRuntime;

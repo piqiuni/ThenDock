@@ -28,9 +28,15 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<String>) -> ServiceResult<()> {
     let (remaining, global) = extract_global_options(&args)?;
+    if global.scene.is_none() {
+        return Err(ServiceError::InvalidInput(
+            "thendock-mcp-fixture requires --scene FILE; production MCP is thendock-mcp.exe"
+                .to_owned(),
+        ));
+    }
     let store = Arc::new(match global.scene.as_ref() {
         Some(path) => MemoryContextStore::from_scene_file(path)?,
-        None => MemoryContextStore::new(),
+        None => unreachable!("scene presence checked above"),
     });
     let grants = Arc::new(match global.grant_file.as_ref() {
         Some(path) => GrantRegistry::open(path)?,
