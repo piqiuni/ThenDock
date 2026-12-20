@@ -1,9 +1,16 @@
+mod delete;
+mod matchutil;
+mod query;
+mod search;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use thendock_core::{
     BlobStore, ContextQuery, ContextResult, ContextStore, CoreError, CoreResult, DeleteFilter,
     DeleteReport, Gap, ImportReport, Observation, SearchQuery, SearchResult, StoreStats,
@@ -11,10 +18,36 @@ use thendock_core::{
 };
 use thendock_mcp::{ContextCatalog, ServiceError, ServiceResult};
 use thendock_privacy::{FieldCipher, KeyProvider};
-use thendock_store::{ContextRecords, SqliteContextStore};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const LEGACY_SCHEMA_VERSION: i64 = 1;
 const APPLICATION_ID: i64 = 0x5444_4B31;
+const SUPPORTED_SCENE_SCHEMA_VERSION: u32 = 1;
+const OBJECT_KEY_LEN: usize = 32;
+const KIND_OBSERVATION: &str = "observation";
+const KIND_SNAPSHOT: &str = "snapshot";
+const KIND_VISUAL_EVIDENCE: &str = "visual_evidence";
+const KIND_GAP: &str = "gap";
+const KEY_DIGEST_DOMAIN: &[u8] = b"thendock:context:v2:record-key";
+const KEY_CHECK_DOMAIN: &[u8] = b"thendock:context:v2:key-check";
+const KEY_CHECK_NAME: &str = "key_check";
+const RECORD_AAD_DOMAIN: &[u8] = b"thendock:context:v2";
+
+const V2_RECORDS_SCHEMA: &str = r#"CREATE TABLE encrypted_context_records (
+    kind TEXT NOT NULL
+        CHECK(kind IN ('observation', 'snapshot', 'visual_evidence', 'gap')),
+    object_key BLOB NOT NULL CHECK(length(object_key) = 32),
+    envelope BLOB NOT NULL,
+    PRIMARY KEY(kind, object_key)
+) WITHOUT ROWID;"#;
+
+const V2_META_SCHEMA: &str = r#"CREATE TABLE encrypted_context_meta (
+    name TEXT PRIMARY KEY NOT NULL,
+    value BLOB NOT NULL
+) WITHOUT ROWID;"#;
+
+const V2_KIND_INDEX_SCHEMA: &str =
+    "CREATE INDEX encrypted_context_records_kind_idx ON encrypted_context_records(kind);";
 
 pub struct EncryptedSqliteContextStore {
     path: PathBuf,
@@ -25,7 +58,6 @@ pub struct EncryptedSqliteContextStore {
 
 struct StoreState {
     connection: Connection,
-    memory: SqliteContextStore,
 }
 
 impl EncryptedSqliteContextStore {
@@ -45,14 +77,14 @@ impl EncryptedSqliteContextStore {
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(db_error)?;
-        initialize_schema(&mut connection, existing_bytes > 0)?;
+        let cipher = cipher_for(keys.as_ref())?;
+        initialize_schema(&mut connection, existing_bytes > 0, &cipher)?;
         verify_integrity(&connection)?;
-        let memory = load_memory(&connection, keys.as_ref())?;
         Ok(Self {
             path,
             keys,
             blobs,
-            state: Mutex::new(StoreState { connection, memory }),
+            state: Mutex::new(StoreState { connection }),
         })
     }
 
@@ -70,93 +102,8 @@ impl EncryptedSqliteContextStore {
             .map_err(|_| CoreError::Storage("encrypted store mutex is poisoned".into()))
     }
 
-    fn mutate<T>(
-        &self,
-        operation: impl FnOnce(&SqliteContextStore) -> CoreResult<(T, bool)>,
-    ) -> CoreResult<T> {
-        let mut state = self.lock_state()?;
-        let key = self.keys.current_key()?;
-        let before = state.memory.export_records()?;
-        let candidate = SqliteContextStore::from_records(&before)?;
-        let (result, changed) = operation(&candidate)?;
-        if changed {
-            let after = candidate.export_records()?;
-            let cipher = FieldCipher::new(&key);
-            persist_records(&mut state.connection, &cipher, &after)?;
-            state.memory = candidate;
-        }
-        Ok(result)
-    }
-
-    pub fn all_visual_evidence(&self) -> CoreResult<Vec<VisualEvidence>> {
-        let _ = self.keys.current_key()?;
-        let state = self.lock_state()?;
-        Ok(state.memory.export_records()?.visual_evidence)
-    }
-
-    pub fn upsert_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
-        let mut state = self.lock_state()?;
-        let key = self.keys.current_key()?;
-        let mut records = state.memory.export_records()?;
-        records
-            .visual_evidence
-            .retain(|item| item.id != evidence.id);
-        records.visual_evidence.push(evidence.clone());
-        let candidate = SqliteContextStore::from_records(&records)?;
-        let after = candidate.export_records()?;
-        persist_records(&mut state.connection, &FieldCipher::new(&key), &after)?;
-        state.memory = candidate;
-        Ok(())
-    }
-
-    pub fn delete_visual_evidence_by_id(&self, evidence_id: &str) -> CoreResult<bool> {
-        let mut state = self.lock_state()?;
-        let key = self.keys.current_key()?;
-        let before = state.memory.export_records()?;
-        let mut records = before.clone();
-        let original = records.visual_evidence.len();
-        records
-            .visual_evidence
-            .retain(|item| item.id != evidence_id);
-        if records.visual_evidence.len() == original {
-            return Ok(false);
-        }
-        let candidate = SqliteContextStore::from_records(&records)?;
-        let after = candidate.export_records()?;
-        persist_records(&mut state.connection, &FieldCipher::new(&key), &after)?;
-        state.memory = candidate;
-        self.delete_unreferenced_blobs(&before, &after)?;
-        Ok(true)
-    }
-
-    pub fn upsert_gap(&self, gap: &Gap) -> CoreResult<()> {
-        let mut state = self.lock_state()?;
-        let key = self.keys.current_key()?;
-        let mut records = state.memory.export_records()?;
-        records.gaps.retain(|item| item.id != gap.id);
-        records.gaps.push(gap.clone());
-        let candidate = SqliteContextStore::from_records(&records)?;
-        let after = candidate.export_records()?;
-        persist_records(&mut state.connection, &FieldCipher::new(&key), &after)?;
-        state.memory = candidate;
-        Ok(())
-    }
-
-    fn delete_unreferenced_blobs(
-        &self,
-        before: &ContextRecords,
-        after: &ContextRecords,
-    ) -> CoreResult<()> {
-        let Some(blobs) = self.blobs.as_ref() else {
-            return Ok(());
-        };
-        let remaining = visual_blob_ids(after);
-        for blob_id in visual_blob_ids(before) {
-            if !remaining.contains(&blob_id) {
-                blobs.delete(&blob_id)?;
-            }
-        }
-        Ok(())
+    fn cipher(&self) -> CoreResult<FieldCipher> {
+        cipher_for(self.keys.as_ref())
     }
 }
 
@@ -164,9 +111,16 @@ fn db_error(error: rusqlite::Error) -> CoreError {
     CoreError::Storage(format!("encrypted store error: {error}"))
 }
 
-fn initialize_schema(connection: &mut Connection, existing_bytes: bool) -> CoreResult<()> {
+fn initialize_schema(
+    connection: &mut Connection,
+    existing_bytes: bool,
+    cipher: &FieldCipher,
+) -> CoreResult<()> {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(db_error)?;
+    let application_id: i64 = connection
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
         .map_err(db_error)?;
     match version {
         0 => {
@@ -177,14 +131,12 @@ fn initialize_schema(connection: &mut Connection, existing_bytes: bool) -> CoreR
             }
             let transaction = connection.transaction().map_err(db_error)?;
             transaction
-                .execute_batch(
-                    "CREATE TABLE encrypted_context_records (
-                         row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                         kind TEXT NOT NULL,
-                         envelope BLOB NOT NULL
-                     );",
-                )
+                .execute_batch(&format!("{V2_RECORDS_SCHEMA}\n{V2_META_SCHEMA}"))
                 .map_err(db_error)?;
+            transaction
+                .execute_batch(V2_KIND_INDEX_SCHEMA)
+                .map_err(db_error)?;
+            write_key_check(&transaction, cipher)?;
             transaction
                 .pragma_update(None, "application_id", APPLICATION_ID)
                 .map_err(db_error)?;
@@ -193,7 +145,26 @@ fn initialize_schema(connection: &mut Connection, existing_bytes: bool) -> CoreR
                 .map_err(db_error)?;
             transaction.commit().map_err(db_error)?;
         }
-        SCHEMA_VERSION => {}
+        LEGACY_SCHEMA_VERSION => {
+            if application_id != APPLICATION_ID {
+                return Err(CoreError::Storage(format!(
+                    "unsupported encrypted store application_id {application_id}"
+                )));
+            }
+            ensure_table_columns(
+                connection,
+                "encrypted_context_records",
+                &["row_id", "kind", "envelope"],
+            )?;
+            migrate_v1_to_v2(connection, cipher)?;
+        }
+        SCHEMA_VERSION => {
+            if application_id != APPLICATION_ID {
+                return Err(CoreError::Storage(format!(
+                    "unsupported encrypted store application_id {application_id}"
+                )));
+            }
+        }
         other => {
             return Err(CoreError::Storage(format!(
                 "unsupported encrypted store schema version {other}; expected {SCHEMA_VERSION}"
@@ -208,22 +179,251 @@ fn initialize_schema(connection: &mut Connection, existing_bytes: bool) -> CoreR
             "unsupported encrypted store application_id {application_id}"
         )));
     }
-    let table_exists: bool = connection
+    ensure_table_columns(
+        connection,
+        "encrypted_context_records",
+        &["kind", "object_key", "envelope"],
+    )?;
+    ensure_table_columns(connection, "encrypted_context_meta", &["name", "value"])?;
+    verify_key_check(connection, cipher)?;
+    Ok(())
+}
+
+fn ensure_table_columns(connection: &Connection, table: &str, expected: &[&str]) -> CoreResult<()> {
+    let exists: bool = connection
         .query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM sqlite_master
-                 WHERE type = 'table' AND name = 'encrypted_context_records'
+                 WHERE type = 'table' AND name = ?1
              )",
-            [],
+            [table],
             |row| row.get(0),
         )
         .map_err(db_error)?;
-    if !table_exists {
-        return Err(CoreError::Storage(
-            "encrypted store schema is missing encrypted_context_records".into(),
+    if !exists {
+        return Err(CoreError::Storage(format!(
+            "encrypted store schema is missing {table}"
+        )));
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let mut statement = connection.prepare(&sql).map_err(db_error)?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(db_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_error)?;
+    let expected = expected
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>();
+    if columns != expected {
+        return Err(CoreError::Storage(format!(
+            "unsupported encrypted store table layout for {table}"
+        )));
+    }
+    Ok(())
+}
+
+fn write_key_check(connection: &Connection, cipher: &FieldCipher) -> CoreResult<()> {
+    let check = cipher.keyed_digest(KEY_CHECK_DOMAIN, &[])?;
+    connection
+        .execute(
+            "INSERT INTO encrypted_context_meta (name, value) VALUES (?1, ?2)",
+            params![KEY_CHECK_NAME, check.as_slice()],
+        )
+        .map_err(db_error)?;
+    Ok(())
+}
+
+fn verify_key_check(connection: &Connection, cipher: &FieldCipher) -> CoreResult<()> {
+    let stored: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM encrypted_context_meta WHERE name = ?1",
+            [KEY_CHECK_NAME],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let stored =
+        stored.ok_or_else(|| CoreError::Storage("encrypted store key check is missing".into()))?;
+    let expected = cipher.keyed_digest(KEY_CHECK_DOMAIN, &[])?;
+    if stored.len() != expected.len() || !constant_time_eq(&stored, &expected) {
+        return Err(CoreError::PermissionDenied(
+            "invalid_key_for_encrypted_store".into(),
         ));
     }
     Ok(())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
+}
+
+fn migrate_v1_to_v2(connection: &mut Connection, cipher: &FieldCipher) -> CoreResult<()> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let v2_records = V2_RECORDS_SCHEMA.replacen(
+        "encrypted_context_records",
+        "encrypted_context_records_v2",
+        1,
+    );
+    transaction
+        .execute_batch(&format!("{v2_records}\n{V2_META_SCHEMA}"))
+        .map_err(db_error)?;
+    write_key_check(&transaction, cipher)?;
+    {
+        let mut select = transaction
+            .prepare(
+                "SELECT row_id, kind, envelope
+                 FROM encrypted_context_records
+                 ORDER BY row_id ASC",
+            )
+            .map_err(db_error)?;
+        let mut insert = transaction
+            .prepare(
+                "INSERT INTO encrypted_context_records_v2 (kind, object_key, envelope)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(kind, object_key) DO NOTHING",
+            )
+            .map_err(db_error)?;
+        let mut rows = select.query([]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let row_id: i64 = row.get(0).map_err(db_error)?;
+            let kind: String = row.get(1).map_err(db_error)?;
+            let envelope: Vec<u8> = row.get(2).map_err(db_error)?;
+            if !is_record_kind(&kind) {
+                return Err(CoreError::Storage(format!(
+                    "unknown encrypted record kind `{kind}`"
+                )));
+            }
+            let plaintext = cipher
+                .decrypt(&envelope, &legacy_record_aad(&kind))
+                .map_err(|error| {
+                    CoreError::Storage(format!(
+                        "cannot decrypt {kind} legacy row {row_id}: {error}"
+                    ))
+                })?;
+            let id = legacy_record_id(&kind, plaintext.as_slice())?;
+            let object_key = record_object_key(cipher, &kind, &id)?;
+            let envelope = cipher.encrypt(plaintext.as_slice(), &record_aad(&kind, &object_key))?;
+            let inserted = insert
+                .execute(params![kind, object_key.as_slice(), envelope])
+                .map_err(db_error)?;
+            if inserted == 0 {
+                return Err(CoreError::Storage(format!(
+                    "duplicate encrypted {kind} record id"
+                )));
+            }
+        }
+    }
+    transaction
+        .execute_batch(&format!(
+            "DROP TABLE encrypted_context_records;
+             ALTER TABLE encrypted_context_records_v2 RENAME TO encrypted_context_records;
+             {V2_KIND_INDEX_SCHEMA}"
+        ))
+        .map_err(db_error)?;
+    transaction
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(db_error)?;
+    transaction.commit().map_err(db_error)
+}
+
+fn cipher_for(keys: &dyn KeyProvider) -> CoreResult<FieldCipher> {
+    let key = keys.current_key()?;
+    Ok(FieldCipher::new(&key))
+}
+
+impl EncryptedSqliteContextStore {
+    pub fn all_visual_evidence(&self) -> CoreResult<Vec<VisualEvidence>> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let mut evidence = Vec::new();
+        scan_records::<VisualEvidence, _>(&state.connection, &cipher, |item| {
+            evidence.push(item);
+            Ok(true)
+        })?;
+        evidence.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(evidence)
+    }
+
+    pub fn upsert_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        upsert_record(&state.connection, &cipher, evidence)
+    }
+
+    pub fn delete_visual_evidence_by_id(&self, evidence_id: &str) -> CoreResult<bool> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let Some(evidence) = get_record::<VisualEvidence>(&state.connection, &cipher, evidence_id)?
+        else {
+            return Ok(false);
+        };
+        if delete_record::<VisualEvidence>(&state.connection, &cipher, evidence_id)? == 0 {
+            return Ok(false);
+        }
+        delete::cleanup_removed_blobs(
+            &state.connection,
+            &cipher,
+            self.blobs.as_deref(),
+            BTreeSet::from([evidence.blob_id]),
+        )?;
+        Ok(true)
+    }
+
+    pub fn upsert_gap(&self, gap: &Gap) -> CoreResult<()> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        upsert_record(&state.connection, &cipher, gap)
+    }
+}
+
+fn is_record_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        KIND_OBSERVATION | KIND_SNAPSHOT | KIND_VISUAL_EVIDENCE | KIND_GAP
+    )
+}
+
+fn legacy_record_id(kind: &str, bytes: &[u8]) -> CoreResult<String> {
+    let decode = |error: serde_json::Error| {
+        CoreError::Storage(format!("cannot decode {kind} legacy record: {error}"))
+    };
+    match kind {
+        KIND_OBSERVATION => {
+            let value: Observation = serde_json::from_slice(bytes).map_err(decode)?;
+            validate_observation(&value)?;
+            Ok(value.id)
+        }
+        KIND_SNAPSHOT => {
+            let value: WorkspaceSnapshot = serde_json::from_slice(bytes).map_err(decode)?;
+            validate_snapshot(&value)?;
+            Ok(value.id)
+        }
+        KIND_VISUAL_EVIDENCE => {
+            let value: VisualEvidence = serde_json::from_slice(bytes).map_err(decode)?;
+            validate_visual_evidence(&value)?;
+            Ok(value.id)
+        }
+        KIND_GAP => {
+            let value: Gap = serde_json::from_slice(bytes).map_err(decode)?;
+            validate_gap(&value)?;
+            Ok(value.id)
+        }
+        other => Err(CoreError::Storage(format!(
+            "unknown encrypted record kind `{other}`"
+        ))),
+    }
 }
 
 fn verify_integrity(connection: &Connection) -> CoreResult<()> {
@@ -239,239 +439,395 @@ fn verify_integrity(connection: &Connection) -> CoreResult<()> {
     }
 }
 
-fn record_aad(kind: &str) -> Vec<u8> {
+fn record_object_key(
+    cipher: &FieldCipher,
+    kind: &str,
+    id: &str,
+) -> CoreResult<[u8; OBJECT_KEY_LEN]> {
+    let mut input = Vec::with_capacity(4 + kind.len() + id.len());
+    input.extend_from_slice(&(kind.len() as u32).to_le_bytes());
+    input.extend_from_slice(kind.as_bytes());
+    input.extend_from_slice(id.as_bytes());
+    cipher.keyed_digest(KEY_DIGEST_DOMAIN, &input)
+}
+
+fn record_aad(kind: &str, object_key: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(RECORD_AAD_DOMAIN.len() + kind.len() + object_key.len() + 2);
+    aad.extend_from_slice(RECORD_AAD_DOMAIN);
+    aad.push(0);
+    aad.extend_from_slice(kind.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(object_key);
+    aad
+}
+
+fn legacy_record_aad(kind: &str) -> Vec<u8> {
     format!("thendock:context:v1:{kind}").into_bytes()
 }
 
-fn load_memory(connection: &Connection, keys: &dyn KeyProvider) -> CoreResult<SqliteContextStore> {
-    let key = keys.current_key()?;
-    let cipher = FieldCipher::new(&key);
-    let mut statement = connection
-        .prepare(
-            "SELECT row_id, kind, envelope
-             FROM encrypted_context_records
-             ORDER BY row_id ASC",
-        )
-        .map_err(db_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })
-        .map_err(db_error)?;
-    let mut records = ContextRecords::default();
-    for row in rows {
-        let (row_id, kind, envelope) = row.map_err(db_error)?;
-        let aad = record_aad(&kind);
-        let context_error = |error: CoreError| {
-            CoreError::Storage(format!("cannot decrypt {kind} row {row_id}: {error}"))
-        };
-        match kind.as_str() {
-            "observation" => records.observations.push(
-                cipher
-                    .decrypt_json(&envelope, &aad)
-                    .map_err(context_error)?,
-            ),
-            "snapshot" => records.snapshots.push(
-                cipher
-                    .decrypt_json(&envelope, &aad)
-                    .map_err(context_error)?,
-            ),
-            "visual_evidence" => records.visual_evidence.push(
-                cipher
-                    .decrypt_json(&envelope, &aad)
-                    .map_err(context_error)?,
-            ),
-            "gap" => records.gaps.push(
-                cipher
-                    .decrypt_json(&envelope, &aad)
-                    .map_err(context_error)?,
-            ),
-            other => {
-                return Err(CoreError::Storage(format!(
-                    "unknown encrypted record kind `{other}`"
-                )));
-            }
-        }
-    }
-    ensure_unique_ids(&records)?;
-    SqliteContextStore::from_records(&records)
+trait StoredRecord: Serialize + DeserializeOwned + Sized {
+    const KIND: &'static str;
+
+    fn id(&self) -> &str;
+    fn validate(&self) -> CoreResult<()>;
 }
 
-fn ensure_unique_ids(records: &ContextRecords) -> CoreResult<()> {
-    fn check<'a>(ids: impl Iterator<Item = &'a str>, kind: &str) -> CoreResult<()> {
-        let mut seen = BTreeSet::new();
-        if ids.into_iter().any(|id| !seen.insert(id)) {
-            return Err(CoreError::Storage(format!(
-                "duplicate encrypted {kind} record id"
-            )));
-        }
-        Ok(())
+impl StoredRecord for Observation {
+    const KIND: &'static str = KIND_OBSERVATION;
+
+    fn id(&self) -> &str {
+        &self.id
     }
-    check(
-        records.observations.iter().map(|item| item.id.as_str()),
-        "observation",
-    )?;
-    check(
-        records.snapshots.iter().map(|item| item.id.as_str()),
-        "snapshot",
-    )?;
-    check(
-        records.visual_evidence.iter().map(|item| item.id.as_str()),
-        "visual_evidence",
-    )?;
-    check(records.gaps.iter().map(|item| item.id.as_str()), "gap")
+
+    fn validate(&self) -> CoreResult<()> {
+        validate_observation(self)
+    }
 }
 
-fn persist_records(
-    connection: &mut Connection,
-    cipher: &FieldCipher,
-    records: &ContextRecords,
-) -> CoreResult<()> {
-    let transaction = connection.transaction().map_err(db_error)?;
-    transaction
-        .execute("DELETE FROM encrypted_context_records", [])
-        .map_err(db_error)?;
-    for observation in &records.observations {
-        insert_encrypted(&transaction, cipher, "observation", observation)?;
+impl StoredRecord for WorkspaceSnapshot {
+    const KIND: &'static str = KIND_SNAPSHOT;
+
+    fn id(&self) -> &str {
+        &self.id
     }
-    for snapshot in &records.snapshots {
-        insert_encrypted(&transaction, cipher, "snapshot", snapshot)?;
+
+    fn validate(&self) -> CoreResult<()> {
+        validate_snapshot(self)
     }
-    for evidence in &records.visual_evidence {
-        insert_encrypted(&transaction, cipher, "visual_evidence", evidence)?;
-    }
-    for gap in &records.gaps {
-        insert_encrypted(&transaction, cipher, "gap", gap)?;
-    }
-    transaction.commit().map_err(db_error)
 }
 
-fn insert_encrypted<T: serde::Serialize>(
+impl StoredRecord for VisualEvidence {
+    const KIND: &'static str = KIND_VISUAL_EVIDENCE;
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn validate(&self) -> CoreResult<()> {
+        validate_visual_evidence(self)
+    }
+}
+
+impl StoredRecord for Gap {
+    const KIND: &'static str = KIND_GAP;
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn validate(&self) -> CoreResult<()> {
+        validate_gap(self)
+    }
+}
+
+fn insert_record<R: StoredRecord>(
     connection: &Connection,
     cipher: &FieldCipher,
-    kind: &str,
-    value: &T,
+    value: &R,
+) -> CoreResult<bool> {
+    value.validate()?;
+    let object_key = record_object_key(cipher, R::KIND, value.id())?;
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM encrypted_context_records
+                 WHERE kind = ?1 AND object_key = ?2
+             )",
+            params![R::KIND, object_key.as_slice()],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if exists {
+        return Ok(false);
+    }
+    let envelope = cipher.encrypt_json(value, &record_aad(R::KIND, &object_key))?;
+    let inserted = connection
+        .execute(
+            "INSERT INTO encrypted_context_records (kind, object_key, envelope)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(kind, object_key) DO NOTHING",
+            params![R::KIND, object_key.as_slice(), envelope],
+        )
+        .map_err(db_error)?;
+    Ok(inserted > 0)
+}
+
+fn upsert_record<R: StoredRecord>(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    value: &R,
 ) -> CoreResult<()> {
-    let envelope = cipher.encrypt_json(value, &record_aad(kind))?;
+    value.validate()?;
+    let object_key = record_object_key(cipher, R::KIND, value.id())?;
+    let envelope = cipher.encrypt_json(value, &record_aad(R::KIND, &object_key))?;
     connection
         .execute(
-            "INSERT INTO encrypted_context_records (kind, envelope) VALUES (?1, ?2)",
-            params![kind, envelope],
+            "INSERT INTO encrypted_context_records (kind, object_key, envelope)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(kind, object_key) DO UPDATE SET envelope = excluded.envelope",
+            params![R::KIND, object_key.as_slice(), envelope],
         )
         .map_err(db_error)?;
     Ok(())
 }
 
-fn visual_blob_ids(records: &ContextRecords) -> BTreeSet<String> {
-    records
-        .visual_evidence
-        .iter()
-        .map(|evidence| evidence.blob_id.clone())
-        .collect()
+fn delete_record<R: StoredRecord>(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    id: &str,
+) -> CoreResult<usize> {
+    let object_key = record_object_key(cipher, R::KIND, id)?;
+    connection
+        .execute(
+            "DELETE FROM encrypted_context_records
+             WHERE kind = ?1 AND object_key = ?2",
+            params![R::KIND, object_key.as_slice()],
+        )
+        .map_err(db_error)
+}
+
+fn get_record<R: StoredRecord>(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    id: &str,
+) -> CoreResult<Option<R>> {
+    let object_key = record_object_key(cipher, R::KIND, id)?;
+    let envelope: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT envelope FROM encrypted_context_records
+             WHERE kind = ?1 AND object_key = ?2",
+            params![R::KIND, object_key.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    envelope
+        .map(|envelope| decrypt_record(cipher, &object_key, &envelope))
+        .transpose()
+}
+
+fn scan_records<R, F>(connection: &Connection, cipher: &FieldCipher, mut visit: F) -> CoreResult<()>
+where
+    R: StoredRecord,
+    F: FnMut(R) -> CoreResult<bool>,
+{
+    let mut statement = connection
+        .prepare(
+            "SELECT object_key, envelope FROM encrypted_context_records
+             WHERE kind = ?1",
+        )
+        .map_err(db_error)?;
+    let mut rows = statement.query([R::KIND]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let object_key: Vec<u8> = row.get(0).map_err(db_error)?;
+        let envelope: Vec<u8> = row.get(1).map_err(db_error)?;
+        let value = decrypt_record::<R>(cipher, &object_key, &envelope)?;
+        if !visit(value)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn decrypt_record<R: StoredRecord>(
+    cipher: &FieldCipher,
+    object_key: &[u8],
+    envelope: &[u8],
+) -> CoreResult<R> {
+    if object_key.len() != OBJECT_KEY_LEN {
+        return Err(CoreError::Storage(
+            "invalid encrypted record object key".into(),
+        ));
+    }
+    let plaintext = cipher
+        .decrypt(envelope, &record_aad(R::KIND, object_key))
+        .map_err(|error| {
+            CoreError::Storage(format!("cannot decrypt {} record: {error}", R::KIND))
+        })?;
+    let value: R = serde_json::from_slice(plaintext.as_slice()).map_err(|error| {
+        CoreError::Storage(format!("cannot decode {} record: {error}", R::KIND))
+    })?;
+    value.validate()?;
+    let expected = record_object_key(cipher, R::KIND, value.id())?;
+    if !constant_time_eq(&expected, object_key) {
+        return Err(CoreError::Storage(format!(
+            "encrypted {} record object key mismatch",
+            R::KIND
+        )));
+    }
+    Ok(value)
+}
+
+fn require_identifier(label: &str, value: &str) -> CoreResult<()> {
+    if value.trim().is_empty() {
+        Err(CoreError::InvalidInput(format!(
+            "{label} must not be empty"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_observation(observation: &Observation) -> CoreResult<()> {
+    require_identifier("observation id", &observation.id)?;
+    require_identifier("observation device_id", &observation.device_id)?;
+    require_identifier("observation source.adapter", &observation.source.adapter)?;
+    require_identifier("observation object_id", &observation.object_id)
+}
+
+fn validate_snapshot(snapshot: &WorkspaceSnapshot) -> CoreResult<()> {
+    require_identifier("snapshot id", &snapshot.id)?;
+    require_identifier("snapshot device_id", &snapshot.device_id)
+}
+
+fn validate_visual_evidence(evidence: &VisualEvidence) -> CoreResult<()> {
+    require_identifier("visual evidence id", &evidence.id)?;
+    require_identifier("visual evidence device_id", &evidence.device_id)?;
+    require_identifier("visual evidence display_id", &evidence.display_id)?;
+    require_identifier("visual evidence blob_id", &evidence.blob_id)
+}
+
+fn validate_gap(gap: &Gap) -> CoreResult<()> {
+    require_identifier("gap id", &gap.id)?;
+    if gap.start > gap.end {
+        return Err(CoreError::InvalidInput(format!(
+            "gap {} starts after it ends",
+            gap.id
+        )));
+    }
+    Ok(())
 }
 
 impl ContextStore for EncryptedSqliteContextStore {
     fn insert_observation(&self, observation: &Observation) -> CoreResult<bool> {
-        self.mutate(|candidate| {
-            let inserted = candidate.insert_observation(observation)?;
-            Ok((inserted, inserted))
-        })
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        insert_record(&state.connection, &cipher, observation)
     }
 
     fn insert_workspace_snapshot(&self, snapshot: &WorkspaceSnapshot) -> CoreResult<bool> {
-        self.mutate(|candidate| {
-            let inserted = candidate.insert_workspace_snapshot(snapshot)?;
-            Ok((inserted, inserted))
-        })
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        insert_record(&state.connection, &cipher, snapshot)
     }
 
     fn insert_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<bool> {
-        self.mutate(|candidate| {
-            let inserted = candidate.insert_visual_evidence(evidence)?;
-            Ok((inserted, inserted))
-        })
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        insert_record(&state.connection, &cipher, evidence)
     }
 
     fn insert_gap(&self, gap: &Gap) -> CoreResult<bool> {
-        self.mutate(|candidate| {
-            let inserted = candidate.insert_gap(gap)?;
-            Ok((inserted, inserted))
-        })
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        insert_record(&state.connection, &cipher, gap)
     }
 
     fn import_scene(&self, scene: &SyntheticScene) -> CoreResult<ImportReport> {
-        self.mutate(|candidate| {
-            let report = candidate.import_scene(scene)?;
-            let changed = report.observations_inserted > 0
-                || report.snapshots_inserted > 0
-                || report.visual_evidence_inserted > 0
-                || report.gaps_inserted > 0;
-            Ok((report, changed))
-        })
-    }
-
-    fn query_context(&self, query: &ContextQuery) -> CoreResult<ContextResult> {
-        let _ = self.keys.current_key()?;
-        self.lock_state()?.memory.query_context(query)
-    }
-
-    fn search(&self, query: &SearchQuery) -> CoreResult<SearchResult> {
-        let _ = self.keys.current_key()?;
-        self.lock_state()?.memory.search(query)
-    }
-
-    fn list_gaps(&self, range: &TimeRange) -> CoreResult<Vec<Gap>> {
-        let _ = self.keys.current_key()?;
-        self.lock_state()?.memory.list_gaps(range)
-    }
-
-    fn delete(&self, filter: &DeleteFilter) -> CoreResult<DeleteReport> {
-        let mut state = self.lock_state()?;
-        let key = self.keys.current_key()?;
-        let before = state.memory.export_records()?;
-        let candidate = SqliteContextStore::from_records(&before)?;
-        let report = candidate.delete(filter)?;
-        let changed = report.observations > 0
-            || report.snapshots > 0
-            || report.visual_evidence > 0
-            || report.gaps > 0;
-        if changed {
-            let after = candidate.export_records()?;
-            persist_records(&mut state.connection, &FieldCipher::new(&key), &after)?;
-            state.memory = candidate;
-            self.delete_unreferenced_blobs(&before, &after)?;
+        let cipher = self.cipher()?;
+        if scene.schema_version != SUPPORTED_SCENE_SCHEMA_VERSION {
+            return Err(CoreError::InvalidInput(format!(
+                "unsupported scene schema_version {}; expected {SUPPORTED_SCENE_SCHEMA_VERSION}",
+                scene.schema_version
+            )));
         }
+        let state = self.lock_state()?;
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let mut report = ImportReport::default();
+        for observation in &scene.observations {
+            if insert_record(&transaction, &cipher, observation)? {
+                report.observations_inserted += 1;
+            } else {
+                report.duplicates_skipped += 1;
+            }
+        }
+        for snapshot in &scene.snapshots {
+            if insert_record(&transaction, &cipher, snapshot)? {
+                report.snapshots_inserted += 1;
+            } else {
+                report.duplicates_skipped += 1;
+            }
+        }
+        for evidence in &scene.visual_evidence {
+            if insert_record(&transaction, &cipher, evidence)? {
+                report.visual_evidence_inserted += 1;
+            } else {
+                report.duplicates_skipped += 1;
+            }
+        }
+        for gap in &scene.gaps {
+            if insert_record(&transaction, &cipher, gap)? {
+                report.gaps_inserted += 1;
+            } else {
+                report.duplicates_skipped += 1;
+            }
+        }
+        transaction.commit().map_err(db_error)?;
         Ok(report)
     }
 
-    fn stats(&self) -> CoreResult<StoreStats> {
-        let _ = self.keys.current_key()?;
-        self.lock_state()?.memory.stats()
+    fn query_context(&self, query: &ContextQuery) -> CoreResult<ContextResult> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        query::query_context(&state.connection, &cipher, query)
     }
+
+    fn search(&self, query: &SearchQuery) -> CoreResult<SearchResult> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        search::search(&state.connection, &cipher, query)
+    }
+
+    fn list_gaps(&self, range: &TimeRange) -> CoreResult<Vec<Gap>> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        query::list_gaps(&state.connection, &cipher, range)
+    }
+
+    fn delete(&self, filter: &DeleteFilter) -> CoreResult<DeleteReport> {
+        let cipher = self.cipher()?;
+        let mut state = self.lock_state()?;
+        delete::delete(
+            &mut state.connection,
+            &cipher,
+            filter,
+            self.blobs.as_deref(),
+        )
+    }
+
+    fn stats(&self) -> CoreResult<StoreStats> {
+        let _ = self.cipher()?;
+        let state = self.lock_state()?;
+        Ok(StoreStats {
+            observations: count_records(&state.connection, KIND_OBSERVATION)?,
+            snapshots: count_records(&state.connection, KIND_SNAPSHOT)?,
+            visual_evidence: count_records(&state.connection, KIND_VISUAL_EVIDENCE)?,
+            gaps: count_records(&state.connection, KIND_GAP)?,
+        })
+    }
+}
+
+fn count_records(connection: &Connection, kind: &str) -> CoreResult<usize> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM encrypted_context_records WHERE kind = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    usize::try_from(count).map_err(|_| CoreError::Storage(format!("invalid row count for {kind}")))
 }
 
 impl ContextCatalog for EncryptedSqliteContextStore {
     fn get_observation(&self, id: &str) -> ServiceResult<Option<Observation>> {
-        let _ = self.keys.current_key().map_err(ServiceError::from)?;
+        let cipher = self.cipher().map_err(ServiceError::from)?;
         let state = self.lock_state().map_err(ServiceError::from)?;
-        let records = state.memory.export_records().map_err(ServiceError::from)?;
-        Ok(records
-            .observations
-            .into_iter()
-            .find(|observation| observation.id == id))
+        get_record(&state.connection, &cipher, id).map_err(ServiceError::from)
     }
 
     fn get_visual_evidence(&self, id: &str) -> ServiceResult<Option<VisualEvidence>> {
-        let _ = self.keys.current_key().map_err(ServiceError::from)?;
+        let cipher = self.cipher().map_err(ServiceError::from)?;
         let state = self.lock_state().map_err(ServiceError::from)?;
-        let records = state.memory.export_records().map_err(ServiceError::from)?;
-        Ok(records
-            .visual_evidence
-            .into_iter()
-            .find(|evidence| evidence.id == id))
+        get_record(&state.connection, &cipher, id).map_err(ServiceError::from)
     }
 }
