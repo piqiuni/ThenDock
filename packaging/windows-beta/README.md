@@ -47,7 +47,9 @@ $env:THENDOCK_DATA_DIR = "$env:LOCALAPPDATA\ThenDock"
 .\bin\thendock.exe run
 ```
 
-首次打开 UI 时，在记录授权条中点击“同意并开始记录”才会启动采集；点击“继续不记录”会保持暂停并保留历史查看能力。也可在启动运行时前显式执行 `thendock.exe consent --grant --json` 或 `--decline --json`。暂停按钮或“恢复”不是记录授权入口。
+首次打开 UI 时，在记录授权条中点击“同意并开始记录”才会启动采集；点击“继续不记录”会保持暂停并保留历史查看能力。也可显式执行 `thendock.exe consent --grant --json` 或 `--decline --json`。暂停按钮或“恢复”不是记录授权入口。
+
+授权文件包含每次显式变更的随机 transition 标识，运行中的 scheduler 每 250 ms 监督周期重新对账：另一进程保存 `denied`、`undecided` 或损坏/未知记录后，当前进程会在一个周期内停止 activity/capture；保存新的 `granted` transition 才能重新启动。用户手动暂停后，重复读取或再次保存 `granted` 不会自动解除暂停。
 
 `doctor` 会检查数据目录可写、密钥已解锁、SQLite 加密元数据 schema、加密 blob、隐私生命周期、调度器真实运行状态、授权存储、采集/活动/恢复适配器及未接通能力。UI、CLI、MCP 读取同一加密目录、同一授权文件与同一 `ApplicationService`；运行时修改/撤销 grant 会对已启动 UI 的下一次请求生效。启动失败会返回非零状态并说明原因。
 

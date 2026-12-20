@@ -9,7 +9,10 @@ use chrono::Duration as ChronoDuration;
 use serde::{Deserialize, Serialize};
 use thendock_capture::{CaptureContext, CaptureOutcome, CaptureStatus};
 use thendock_core::{Clock, DeleteReport, RecordingState, RetentionPolicy, Timestamp};
-use thendock_privacy::RecordingController;
+use thendock_privacy::{
+    EncryptedRecordingConsentStore, RecordingConsentSnapshot, RecordingConsentState,
+    RecordingController,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -217,6 +220,16 @@ pub trait CaptureContextProvider: Send + Sync {
     fn context(&self, recording_state: RecordingState) -> Result<CaptureContext, String>;
 }
 
+pub trait ConsentSource: Send + Sync {
+    fn snapshot(&self) -> RecordingConsentSnapshot;
+}
+
+impl ConsentSource for EncryptedRecordingConsentStore {
+    fn snapshot(&self) -> RecordingConsentSnapshot {
+        EncryptedRecordingConsentStore::snapshot(self)
+    }
+}
+
 pub type ActivityFactory =
     Arc<dyn Fn() -> Result<Box<dyn SchedulerActivity>, String> + Send + Sync>;
 pub type CaptureFactory = Arc<dyn Fn() -> Result<Box<dyn SchedulerCapture>, String> + Send + Sync>;
@@ -227,6 +240,7 @@ pub struct RuntimeSchedulerHooks {
     pub capture_factory: CaptureFactory,
     pub retention: Arc<dyn SchedulerRetention>,
     pub context: Arc<dyn CaptureContextProvider>,
+    pub consent_source: Option<Arc<dyn ConsentSource>>,
 }
 
 impl RuntimeSchedulerHooks {
@@ -241,7 +255,13 @@ impl RuntimeSchedulerHooks {
             capture_factory,
             retention,
             context,
+            consent_source: None,
         }
+    }
+
+    pub fn with_consent_source(mut self, consent_source: Arc<dyn ConsentSource>) -> Self {
+        self.consent_source = Some(consent_source);
+        self
     }
 }
 
@@ -487,6 +507,7 @@ fn run_worker(
     }
     let mut live = LiveTasks::new(started_at, initial_state);
     let mut last_state = initial_state;
+    let mut last_consent_snapshot = None;
     let mut wait_for_control = false;
     let mut ready = Some(ready);
 
@@ -530,8 +551,10 @@ fn run_worker(
         }
 
         let now = context.clock.now();
+        let consent_allowed = reconcile_persisted_consent(&context, &mut last_consent_snapshot);
         let controller_ok = refresh_recording_state(&context, &mut last_state);
-        let consent_granted = sync_capture_consent(&context, &mut live, now, controller_ok);
+        let consent_granted =
+            sync_capture_consent(&context, &mut live, now, controller_ok, consent_allowed);
         check_activity_health(&context, &mut live, now);
         ensure_activity(&context, &mut live, last_state, consent_granted, now);
         ensure_capture(&context, &mut live, last_state, consent_granted, now);
@@ -579,14 +602,41 @@ fn refresh_recording_state(context: &WorkerContext, last_state: &mut RecordingSt
     }
 }
 
-fn sync_capture_consent(
+fn reconcile_persisted_consent(
     context: &WorkerContext,
-    live: &mut LiveTasks,
-    now: Timestamp,
-    controller_ok: bool,
+    last_snapshot: &mut Option<RecordingConsentSnapshot>,
 ) -> bool {
-    let granted = match context.recording.capture_consent_granted() {
-        Ok(granted) => controller_ok && granted,
+    if let Some(source) = &context.hooks.consent_source {
+        let snapshot = source.snapshot();
+        let changed = last_snapshot.as_ref() != Some(&snapshot);
+        let result = match snapshot.state {
+            RecordingConsentState::Granted if changed => context
+                .recording
+                .grant_capture_consent()
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            RecordingConsentState::Granted => Ok(()),
+            RecordingConsentState::Undecided
+            | RecordingConsentState::Denied
+            | RecordingConsentState::Unknown => context
+                .recording
+                .revoke_capture_consent()
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+        };
+        if let Err(error) = result {
+            record_global_error(
+                context,
+                format!("persistent recording consent reconcile failed: {error}"),
+            );
+            return false;
+        }
+        if snapshot.state != RecordingConsentState::Unknown {
+            *last_snapshot = Some(snapshot);
+        }
+    }
+    match context.recording.capture_consent_granted() {
+        Ok(granted) => granted,
         Err(error) => {
             record_global_error(
                 context,
@@ -594,7 +644,17 @@ fn sync_capture_consent(
             );
             false
         }
-    };
+    }
+}
+
+fn sync_capture_consent(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    now: Timestamp,
+    controller_ok: bool,
+    consent_allowed: bool,
+) -> bool {
+    let granted = controller_ok && consent_allowed;
     if granted {
         return true;
     }

@@ -66,6 +66,7 @@ cargo test -p thendock-ui --all-targets --locked
 cargo test -p thendock-app --lib --locked
 cargo test -p thendock-resource --all-targets --locked
 cargo test -p thendock-app --test alpha_privacy_consent --locked -- --test-threads=1
+cargo test --workspace --all-targets --locked
 node .cursor/skills/verify-thendock/scripts/privacy.cjs
 ```
 
@@ -74,8 +75,12 @@ The focused tests verify:
 - No-argument, `run`, `ui`, and both with `--no-runtime`, start no activity or
   capture task before consent. Denial and corrupted consent remain paused while
   synthetic history stays searchable.
-- An explicit grant persists; a manual pause is not undone by repeating grant;
-  revocation stops live tasks and remains stopped after scheduler restart.
+- Two independent `AppRuntime` instances share one encrypted store. A running
+  scheduler sees external `denied`, `undecided` and corrupted/`unknown`
+  transitions within one supervisor poll, stops activity/capture, and leaves
+  tick/runtime counters unchanged. A new `granted` transition starts once; a
+  manual pause is not undone by repeated reads or new `granted` saves. Restart
+  after denial creates no tasks.
 - A synthetic two-display sequence switches active display, flips a sensitive
   window to visibility `unknown`, locks and pauses. Masked original PNG,
   thumbnail, OCR input, metadata and serialized gaps contain no sentinel;
@@ -91,12 +96,14 @@ The focused tests verify:
 | Path | Status | Scope |
 |---|---|---|
 | Consent startup matrix, persistence, corruption and CLI/UI entries | `PASS` | Synthetic production binaries and temporary encrypted stores |
+| Two-runtime cross-store consent reconciliation and manual-pause guard | `PASS` | Two independent production `AppRuntime` objects, encrypted consent/store files, synthetic scheduler hooks |
 | Controller resume guard, revoke and scheduler non-creation | `PASS` | Synthetic controller, fake clock and scheduler hooks |
 | Activity lock/pause/idle gaps and continuous switch metadata | `PASS` | Synthetic activity engine, clock and store |
 | Dual display, switch, unknown, lock, pause, mask-before-derivatives | `PASS` | Synthetic frames, encrypted blobs and in-memory metadata sink |
 | Existing pause/resume/OCR/search UI unit suites | `PASS` | Isolated UI server and synthetic stores |
 | Resource-governor recovery preserves a user-disabled module | `PASS` | Synthetic policy clock and signals |
 | Playwright `privacy.cjs`: explicit refusal/grant, pause/resume, desktop/mobile | `PASS` | Isolated Edge, `--no-runtime`, synthetic data; scratch cleaned |
+| Complete Rust workspace/all targets | `PASS` | Synthetic unit/integration suites; one explicit long benchmark remains ignored |
 | Project skill search smoke | `FAIL` | Shared baseline UTC/default-date defect tracked by A01; run reported `cleaned: true` |
 | Real Windows record/search/image/restart and lock-screen behavior | `BLOCKED` | No separate authorization for real desktop capture |
 

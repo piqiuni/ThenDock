@@ -92,7 +92,11 @@ fn consent_is_encrypted_persistent_and_corruption_is_unknown() {
         EncryptedRecordingConsentStore::new(&root, provider.clone() as Arc<dyn KeyProvider>);
 
     assert_eq!(store.status(), RecordingConsentState::Undecided);
+    assert_eq!(store.snapshot().transition_id, "missing-v1");
     store.save(RecordingConsentState::Granted).unwrap();
+    let first_grant = store.snapshot();
+    assert_eq!(first_grant.state, RecordingConsentState::Granted);
+    assert!(!first_grant.transition_id.is_empty());
     let record_path = root.join(format!(
         "{}.tdj",
         hex::encode("recording-consent-v1".as_bytes())
@@ -100,6 +104,13 @@ fn consent_is_encrypted_persistent_and_corruption_is_unknown() {
     let ciphertext = std::fs::read(&record_path).unwrap();
     assert!(!String::from_utf8_lossy(&ciphertext).contains("granted"));
     assert_eq!(store.status(), RecordingConsentState::Granted);
+    store.save(RecordingConsentState::Granted).unwrap();
+    let repeated_grant = store.snapshot();
+    assert_eq!(repeated_grant.state, RecordingConsentState::Granted);
+    assert_ne!(
+        first_grant.transition_id, repeated_grant.transition_id,
+        "every explicit save must produce a new reconcilable transition"
+    );
 
     let reopened =
         EncryptedRecordingConsentStore::new(&root, provider.clone() as Arc<dyn KeyProvider>);
@@ -112,6 +123,17 @@ fn consent_is_encrypted_persistent_and_corruption_is_unknown() {
     ));
 
     let raw_store = EncryptedJsonStore::new(&root, provider.clone() as Arc<dyn KeyProvider>);
+    raw_store
+        .put(
+            "recording-consent-v1",
+            &serde_json::json!({"schema_version": 1, "state": "granted"}),
+        )
+        .unwrap();
+    let legacy = reopened.snapshot();
+    assert_eq!(legacy.state, RecordingConsentState::Granted);
+    assert_eq!(legacy.transition_id, "legacy-v1:granted");
+    reopened.save(RecordingConsentState::Denied).unwrap();
+
     raw_store
         .put(
             "recording-consent-v1",

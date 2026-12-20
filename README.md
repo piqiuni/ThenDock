@@ -32,6 +32,7 @@ ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust �
 - 后台监督线程统一管理 Windows `ActivityCollector`（前台、锁屏、空闲与工作区）、`CaptureEngine` 定时 tick，以及 `LifecycleService::purge_expired` 定期清理。
 - 截图 tick 默认每 5 秒检查一次（`THENDOCK_CAPTURE_TICK_INTERVAL_SECS`，1–60），到期清理默认每小时执行并在启动时立即执行一次（`THENDOCK_RETENTION_PURGE_INTERVAL_SECS`，60–86400）；历史默认保留 30 天。
 - 暂停与记录授权统一来自 `RecordingController`。未同意、拒绝、未知或暂停状态都不能恢复采集；UI 托盘的暂停/恢复会暂停活动监听并关闭抓取会话，恢复后不会补跑暂停期间的截图 tick；暂停期间过期清理继续执行。授权记录损坏或版本未知时按 `unknown` 拒绝。
+- 每次显式保存授权都会生成新的加密 transition 标识。已运行的无参数 UI/`run`/`ui` scheduler 在每个监督周期（默认 250 ms）对账该持久标识：另一进程写入 `denied`、`undecided` 或 `unknown` 后，当前进程会撤销内存授权并停止 activity/capture，不再继续写入；随后显式写入新的 `granted` transition 会启动一次。用户手动暂停后，重复读取或再次保存 `granted` 不会越过暂停自动恢复，必须由用户明确执行恢复。
 - UI 窗口关闭、Ctrl+C 或 `--duration` 到期都会停止活动监听、释放抓取会话、等待后台线程退出并注销录制状态订阅。
 
 运行时可注入合成 provider、时钟与 tick hook；自动化测试不会触碰真实屏幕或用户数据。生产默认使用 Windows Win32 活动提供器与 GDI 截图后端，但**真实 Windows 11 多屏、第三方应用、连续 8 小时和干净安装验收尚未执行，不能把合成测试视为实测通过**。

@@ -16,7 +16,9 @@ pub mod rules;
 
 pub use audit::{AuditLog, SafeAuditDetail};
 pub use blob_store::{EncryptedBlobStore, EncryptedJsonStore, EncryptedTempStore, TempArtifact};
-pub use consent::{EncryptedRecordingConsentStore, RecordingConsentState};
+pub use consent::{
+    EncryptedRecordingConsentStore, RecordingConsentSnapshot, RecordingConsentState,
+};
 pub use control::{PauseMode, RecordingController, RecordingStatus, SubscriptionId};
 pub use crypto::{
     FieldCipher, KeyProtector, KeyProvider, MasterKey, PassphraseConfig, PassphraseKeyProvider,
