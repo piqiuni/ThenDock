@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Serialize;
+use serde_json::json;
 use thendock_core::{ContextStore, CoreError, SyntheticScene};
 use thendock_mcp::{CliAction, McpServerConfig, ServiceError};
 use thendock_ui::ThemePreference;
@@ -22,6 +23,8 @@ Usage:
   thendock [--data-dir DIR] stats [--json]
   thendock [--data-dir DIR] maintenance [--json]
   thendock [--data-dir DIR] consent [--grant|--decline] [--json]
+  thendock [--data-dir DIR] agents status [--json]
+  thendock [--data-dir DIR] agents sync [--device-id ID] [--json]
   thendock [--data-dir DIR] run [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
   thendock [--data-dir DIR] ui [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
   thendock [--data-dir DIR] mcp --agent-id ID [--allow-tool-agent-id]
@@ -37,6 +40,12 @@ Environment:
   THENDOCK_UI_BIND                 loopback bind address (default: 127.0.0.1:0)
   THENDOCK_UI_AGENT_ID             UI grant principal (default: local-user)
   THENDOCK_DEVICE_ID               device id stored with new observations
+  THENDOCK_CODEX_SESSIONS_DIR      explicit authorized Codex JSONL directory
+  THENDOCK_CLAUDE_PROJECTS_DIR     explicit authorized Claude Code projects directory
+  THENDOCK_CURSOR_STORAGE_PATH     explicit authorized Cursor snapshot/database path
+  THENDOCK_CHATGPT_EXPORT_PATH     explicit authorized ChatGPT export JSON
+  THENDOCK_CODEX_EXECUTABLE        explicit native Codex executable for resume
+  THENDOCK_CLAUDE_EXECUTABLE       explicit native Claude Code executable for resume
   THENDOCK_CAPTURE_TICK_INTERVAL_SECS  capture scheduler tick interval (default: 5)
   THENDOCK_RETENTION_PURGE_INTERVAL_SECS  background purge interval (default: 3600)
 
@@ -94,6 +103,7 @@ fn run_app(raw: Vec<String>, executable: &str) -> Result<()> {
         "stats" => run_stats(data_dir, &args[1..]),
         "maintenance" => run_maintenance(data_dir, &args[1..]),
         "consent" => run_consent(data_dir, &args[1..]),
+        "agents" => run_agents(data_dir, &args[1..]),
         "run" | "ui" => run_ui_command(data_dir, args[1..].to_vec()),
         "mcp" | "serve" => run_mcp_command(data_dir, &args[1..]),
         _ => run_application_cli(data_dir, &args),
@@ -193,6 +203,75 @@ fn run_stats(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
             stats.observations, stats.snapshots, stats.visual_evidence, stats.gaps
         );
         Ok(())
+    }
+}
+
+fn run_agents(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
+    let action = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!("agents requires status or sync"))?;
+    if !matches!(action, "status" | "sync") {
+        bail!("unknown agents action `{action}`; expected status or sync");
+    }
+    let json = args.iter().any(|arg| arg == "--json");
+    let mut device_id = None;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => index += 1,
+            "--device-id" if action == "sync" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| anyhow!("--device-id requires a non-empty value"))?;
+                if value.len() > 128 || value.chars().any(char::is_control) {
+                    bail!("--device-id must be at most 128 characters without control characters");
+                }
+                device_id = Some(value.clone());
+                index += 1;
+            }
+            option => bail!("unknown option `{option}` for agents {action}"),
+        }
+    }
+    let runtime = AppRuntime::open(build_config(data_dir)?)?;
+    if action == "status" {
+        let sources = runtime.agent_capability_matrix();
+        if json {
+            print_json(&json!({ "sources": sources }))
+        } else {
+            for source in sources {
+                println!(
+                    "{} access={:?} entry={:?} adapter_version={} application_version={}",
+                    source.source,
+                    source.access,
+                    source.session_entry,
+                    source.adapter_version.value,
+                    source
+                        .application_version
+                        .as_ref()
+                        .map(|version| version.value.as_str())
+                        .unwrap_or("unknown")
+                );
+            }
+            Ok(())
+        }
+    } else {
+        let device_id = device_id.unwrap_or_else(|| runtime.config().device_id.clone());
+        let (refresh, import) = runtime.sync_agent_observations(&device_id)?;
+        if json {
+            print_json(&json!({
+                "refresh": refresh,
+                "import": import,
+            }))
+        } else {
+            println!(
+                "agent metadata imported: observations={} duplicates_skipped={}",
+                import.observations_inserted, import.duplicates_skipped
+            );
+            Ok(())
+        }
     }
 }
 

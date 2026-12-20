@@ -2,7 +2,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::{minimal_session, ready_status, ts, FakeAdapter, FakeOpener};
 use serde_json::{json, Value};
@@ -30,6 +30,7 @@ fn codex_lines(session_id: &str, prompt: &str) -> String {
             "payload": {
                 "id": session_id,
                 "title": "Codex synthetic",
+                "project": "codex-synthetic-project",
                 "cwd": "/synthetic/codex",
                 "app_version": "codex-synthetic-1"
             }
@@ -56,7 +57,9 @@ fn claude_lines(session_id: &str, text: &str) -> String {
         json!({
             "type": "user",
             "sessionId": session_id,
+            "project": "claude-synthetic-project",
             "cwd": "/synthetic/claude",
+            "app_version": "claude-synthetic-2",
             "timestamp": "2026-12-20T11:00:00Z",
             "message": {"role": "user", "content": text}
         }),
@@ -77,6 +80,8 @@ fn chatgpt_export(id: &str, prompt: &str) -> Value {
     json!({
         "id": id,
         "title": "ChatGPT synthetic",
+        "project": "chatgpt-synthetic-project",
+        "app_version": "chatgpt-synthetic-3",
         "create_time": 1797670000,
         "update_time": 1797670300,
         "mapping": {
@@ -122,6 +127,28 @@ fn four_sources_report_authorization_entry_and_unknown_degradation() {
     assert_eq!(loaded.status.access_state(), SourceAccessState::Ready);
     assert_eq!(loaded.status.session_entry, SessionEntryState::Supported);
     assert_eq!(loaded.sessions.len(), 1);
+    assert_eq!(loaded.sessions[0].id, "codex-1");
+    assert_eq!(loaded.sessions[0].source, AgentSource::Codex);
+    assert_eq!(
+        loaded.sessions[0].project.as_deref(),
+        Some("codex-synthetic-project")
+    );
+    assert_eq!(
+        loaded.sessions[0].app_version.as_deref(),
+        Some("codex-synthetic-1")
+    );
+    assert_eq!(codex.load().sessions[0].id, loaded.sessions[0].id);
+    let codex_observation = session_observation(
+        &loaded.sessions[0],
+        &loaded.status,
+        "device-synthetic",
+        ts(2026, 12, 20, 12, 30),
+    )
+    .unwrap();
+    assert_eq!(
+        codex_observation.version.as_ref().unwrap().value,
+        "codex-synthetic-1"
+    );
 
     write_text(&codex_dir, "broken.jsonl", "{not-json");
     let degraded = codex.load();
@@ -156,6 +183,28 @@ fn four_sources_report_authorization_entry_and_unknown_degradation() {
     assert_eq!(loaded.status.access_state(), SourceAccessState::Ready);
     assert_eq!(loaded.status.session_entry, SessionEntryState::Supported);
     assert_eq!(loaded.sessions[0].messages.len(), 2);
+    assert_eq!(loaded.sessions[0].id, "claude-1");
+    assert_eq!(loaded.sessions[0].source, AgentSource::ClaudeCode);
+    assert_eq!(
+        loaded.sessions[0].project.as_deref(),
+        Some("claude-synthetic-project")
+    );
+    assert_eq!(
+        loaded.sessions[0].app_version.as_deref(),
+        Some("claude-synthetic-2")
+    );
+    assert_eq!(claude.load().sessions[0].id, loaded.sessions[0].id);
+    let claude_observation = session_observation(
+        &loaded.sessions[0],
+        &loaded.status,
+        "device-synthetic",
+        ts(2026, 12, 20, 12, 30),
+    )
+    .unwrap();
+    assert_eq!(
+        claude_observation.version.as_ref().unwrap().value,
+        "claude-synthetic-2"
+    );
     write_text(&claude_dir, "broken.jsonl", "[]");
     assert_eq!(
         claude.load().status.access_state(),
@@ -193,6 +242,28 @@ fn four_sources_report_authorization_entry_and_unknown_degradation() {
         CapabilitySupport::ViewOnly
     );
     assert_eq!(loaded.sessions.len(), 1);
+    assert_eq!(loaded.sessions[0].id, "cursor-1");
+    assert_eq!(loaded.sessions[0].source, AgentSource::Cursor);
+    assert_eq!(
+        loaded.sessions[0].project.as_deref(),
+        Some("synthetic-project")
+    );
+    assert_eq!(
+        loaded.sessions[0].app_version.as_deref(),
+        Some("1.0-synthetic")
+    );
+    assert_eq!(cursor.load().sessions[0].id, loaded.sessions[0].id);
+    let cursor_observation = session_observation(
+        &loaded.sessions[0],
+        &loaded.status,
+        "device-synthetic",
+        ts(2026, 12, 20, 12, 30),
+    )
+    .unwrap();
+    assert_eq!(
+        cursor_observation.version.as_ref().unwrap().value,
+        "1.0-synthetic"
+    );
 
     let unknown_cursor = write_text(root, "unknown.json", r#"{"schema":"other"}"#);
     let unknown = CursorAdapter::new_json(&unknown_cursor).load();
@@ -213,6 +284,28 @@ fn four_sources_report_authorization_entry_and_unknown_degradation() {
     assert_eq!(loaded.status.session_entry, SessionEntryState::ViewOnly);
     assert_eq!(loaded.sessions.len(), 1);
     assert_eq!(loaded.sessions[0].messages.len(), 2);
+    assert_eq!(loaded.sessions[0].id, "chatgpt-1");
+    assert_eq!(loaded.sessions[0].source, AgentSource::ChatGptWeb);
+    assert_eq!(
+        loaded.sessions[0].project.as_deref(),
+        Some("chatgpt-synthetic-project")
+    );
+    assert_eq!(
+        loaded.sessions[0].app_version.as_deref(),
+        Some("chatgpt-synthetic-3")
+    );
+    assert_eq!(chatgpt.load().sessions[0].id, loaded.sessions[0].id);
+    let chatgpt_observation = session_observation(
+        &loaded.sessions[0],
+        &loaded.status,
+        "device-synthetic",
+        ts(2026, 12, 20, 12, 30),
+    )
+    .unwrap();
+    assert_eq!(
+        chatgpt_observation.version.as_ref().unwrap().value,
+        "chatgpt-synthetic-3"
+    );
     assert_eq!(
         chatgpt.with_authorization(false).describe().access_state(),
         SourceAccessState::Unauthorized
@@ -483,6 +576,94 @@ fn session_open_requires_fresh_explicit_confirmation_and_never_replays_actions()
     let blocked = gate.preview(&web_session, &view_only);
     assert!(!blocked.can_open);
     assert!(blocked.reason.unwrap().contains("view-only"));
+
+    let mut unknown_version = minimal_session(
+        AgentSource::Codex,
+        "codex-unknown-version",
+        "Unknown version",
+        "Synthetic prompt",
+        "Synthetic reply",
+        now,
+    );
+    unknown_version.app_version = None;
+    let blocked = gate.preview(&unknown_version, &supported);
+    assert!(!blocked.can_open);
+    assert!(blocked.reason.unwrap().contains("version is unknown"));
+}
+
+#[test]
+fn reopen_rechecks_live_source_access_and_consumes_revoked_previews() {
+    let now = ts(2026, 12, 20, 14, 30);
+    let session = minimal_session(
+        AgentSource::Codex,
+        "codex-recheck-1",
+        "Recheck live access",
+        "Synthetic prompt",
+        "Synthetic reply",
+        now,
+    );
+    let registry = Arc::new(Mutex::new(AgentSourceRegistry::new().with_adapter(
+        FakeAdapter::new(
+            AgentSource::Codex,
+            SessionEntryState::Supported,
+            vec![session.clone()],
+        ),
+    )));
+    assert_eq!(registry.lock().unwrap().refresh().entries[0].sessions, 1);
+    let opener = FakeOpener::supported();
+    let gate = SessionOpenGate::with_status_source(Arc::new(opener.clone()), registry.clone());
+    let status = registry
+        .lock()
+        .unwrap()
+        .source_status(AgentSource::Codex)
+        .unwrap();
+    let preview = gate.preview(&session, &status);
+    assert!(preview.can_open);
+    let confirmation = ConfirmedSessionOpen::confirm(&preview, now);
+    let request = SessionOpenRequest {
+        source: AgentSource::Codex,
+        session_id: session.id.clone(),
+        uri: session.uri.clone(),
+    };
+
+    registry
+        .lock()
+        .unwrap()
+        .disable_source(AgentSource::Codex)
+        .unwrap();
+    let denied = gate.open(&request, &confirmation);
+    assert_eq!(denied.result, SessionOpenResult::Denied);
+    assert!(denied.message.contains("withdrawn"));
+    assert_eq!(opener.call_count(), 0);
+    assert!(gate.preview_for(&preview.id).is_none());
+
+    registry
+        .lock()
+        .unwrap()
+        .enable_source(AgentSource::Codex)
+        .unwrap();
+    let consumed = gate.open(&request, &confirmation);
+    assert_eq!(consumed.result, SessionOpenResult::Denied);
+    assert!(consumed.message.contains("already consumed"));
+    assert_eq!(opener.call_count(), 0);
+
+    let status = registry
+        .lock()
+        .unwrap()
+        .source_status(AgentSource::Codex)
+        .unwrap();
+    let revoked_preview = gate.preview(&session, &status);
+    let revoked_confirmation = ConfirmedSessionOpen::confirm(&revoked_preview, now);
+    registry
+        .lock()
+        .unwrap()
+        .revoke_source(AgentSource::Codex)
+        .unwrap();
+    assert_eq!(
+        gate.open(&request, &revoked_confirmation).result,
+        SessionOpenResult::Denied
+    );
+    assert_eq!(opener.call_count(), 0);
 }
 
 #[test]
