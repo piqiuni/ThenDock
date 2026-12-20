@@ -20,7 +20,8 @@ pub use hotkey::{
     HotkeyKey, HotkeyModifier, HotkeyRegistration, UnsupportedHotkeyRegistrar,
 };
 pub use lifecycle::{
-    ResolvedTheme, ThemePreference, TrayControl, TrayRuntime, TrayStatus, UiLifecycle,
+    RecordingConsentState, ResolvedTheme, ThemePreference, TrayControl, TrayRuntime, TrayStatus,
+    UiLifecycle,
 };
 pub use ocr::{
     DisabledOcr, OcrAction, OcrEngine, OcrIndexStore, OcrPhase, OcrProgress, OcrService, OcrStatus,

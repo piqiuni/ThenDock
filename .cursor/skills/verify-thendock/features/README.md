@@ -13,8 +13,10 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Timeline](timeline.md): granularity, filter reset and inspector.
 - [Settings](settings.md): application-persisted themes, same-origin reload,
   real close-button shutdown, new-port restart and empty/abnormal recovery.
-- [Privacy](privacy.md): pause controls and negative capture checks.
+- [Privacy](privacy.md): explicit consent, pause controls and negative capture checks.
 - [Restore](restore.md): preview boundaries; no external launches.
+- [Authorization and audit](authorization.md): production CLI/MCP/UI grants,
+  confirmations, revocation, prompt safety and metadata-only audit evidence.
 
 Record PASS, FAIL, BLOCKED, SKIPPED or NOT_IMPLEMENTED per path. Missing required
 fixture data fails the journey; document it in Gotchas. A blocked environment

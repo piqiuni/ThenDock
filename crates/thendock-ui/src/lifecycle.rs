@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use thendock_core::CoreResult;
+use thendock_core::{CoreError, CoreResult};
 use tokio::sync::watch;
 
 /// Bridge used by the production UI to pause and resume the same recording
@@ -15,6 +15,34 @@ use tokio::sync::watch;
 pub trait TrayControl: Send + Sync {
     fn paused(&self) -> CoreResult<bool>;
     fn set_paused(&self, paused: bool) -> CoreResult<()>;
+
+    /// Existing pause-only controls remain valid and represent an already
+    /// consented process. Production controls override all three methods.
+    fn consent(&self) -> CoreResult<RecordingConsentState> {
+        Ok(RecordingConsentState::Granted)
+    }
+
+    fn grant_consent(&self) -> CoreResult<RecordingConsentState> {
+        Err(CoreError::Unavailable(
+            "recording_consent_control_unavailable".into(),
+        ))
+    }
+
+    fn decline_consent(&self) -> CoreResult<RecordingConsentState> {
+        Err(CoreError::Unavailable(
+            "recording_consent_control_unavailable".into(),
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingConsentState {
+    #[default]
+    Undecided,
+    Granted,
+    Denied,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,6 +77,8 @@ pub struct TrayStatus {
     pub running: bool,
     pub paused: bool,
     pub active_devices: usize,
+    #[serde(default)]
+    pub consent: RecordingConsentState,
 }
 
 pub struct TrayRuntime {
@@ -93,16 +123,38 @@ impl TrayRuntime {
         Ok(())
     }
 
-    pub fn status(&self) -> TrayStatus {
-        let paused = self
-            .control
+    pub fn try_grant_consent(&self) -> CoreResult<()> {
+        self.control
             .as_ref()
-            .and_then(|control| control.paused().ok())
-            .unwrap_or_else(|| self.paused.load(Ordering::SeqCst));
+            .ok_or_else(|| CoreError::Unavailable("recording_consent_control_unavailable".into()))?
+            .grant_consent()
+            .map(|_| ())
+    }
+
+    pub fn try_decline_consent(&self) -> CoreResult<()> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| CoreError::Unavailable("recording_consent_control_unavailable".into()))?
+            .decline_consent()
+            .map(|_| ())
+    }
+
+    pub fn status(&self) -> TrayStatus {
+        let (paused, consent) = match &self.control {
+            Some(control) => (
+                control.paused().unwrap_or(true),
+                control.consent().unwrap_or(RecordingConsentState::Unknown),
+            ),
+            None => (
+                self.paused.load(Ordering::SeqCst),
+                RecordingConsentState::Granted,
+            ),
+        };
         TrayStatus {
             running: self.running.load(Ordering::SeqCst),
             paused,
             active_devices: self.active_devices.load(Ordering::SeqCst),
+            consent,
         }
     }
 }

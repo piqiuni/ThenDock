@@ -5,7 +5,7 @@ use serde_json::Value;
 use thendock_core::{
     AgentGrant, AuditAction, AuditOutcome, BlobStore, ContextQuery, ContextResult, ContextStore,
     Gap, Observation, PermissionScope, Principal, SearchQuery, SearchResult, SourceKind, TimeRange,
-    VisualEvidence,
+    Timestamp, VisualEvidence,
 };
 
 use crate::{
@@ -27,6 +27,37 @@ pub struct EvidencePayload {
     pub mime_type: String,
     pub bytes_base64: String,
     pub deep_link: String,
+}
+
+pub struct EvidenceAccess {
+    pub evidence: VisualEvidence,
+    pub bytes: Option<Vec<u8>>,
+    pub related_observations: Vec<Observation>,
+}
+
+impl std::fmt::Debug for EvidenceAccess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EvidenceAccess")
+            .field("evidence_id", &self.evidence.id)
+            .field("byte_len", &self.bytes.as_ref().map(Vec::len))
+            .field(
+                "related_observation_count",
+                &self.related_observations.len(),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EvidenceReadOptions {
+    tool: &'static str,
+    query_at: Option<Timestamp>,
+    include_bytes: bool,
+    include_related: bool,
+    require_search_metadata: bool,
+    map_scope_denial_to_not_found: bool,
+    missing_blob_is_unavailable: bool,
 }
 
 #[derive(Clone)]
@@ -420,66 +451,233 @@ impl QueryService {
         principal: &Principal,
         evidence_id: &str,
     ) -> ServiceResult<EvidencePayload> {
+        let access = self.access_evidence(
+            principal,
+            evidence_id,
+            EvidenceReadOptions {
+                tool: "get_evidence",
+                query_at: None,
+                include_bytes: true,
+                include_related: false,
+                require_search_metadata: false,
+                map_scope_denial_to_not_found: false,
+                missing_blob_is_unavailable: false,
+            },
+        )?;
+        let bytes = access.bytes.expect("evidence byte access requested");
+        Ok(EvidencePayload {
+            mime_type: access.evidence.mime_type.clone(),
+            deep_link: evidence_deep_link(&access.evidence.id),
+            evidence: access.evidence,
+            bytes_base64: base64_encode(&bytes),
+        })
+    }
+
+    pub(crate) fn get_evidence_detail_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.access_evidence(
+            principal,
+            evidence_id,
+            EvidenceReadOptions {
+                tool: "ui_evidence_detail",
+                query_at: Some(query_at),
+                include_bytes: false,
+                include_related: true,
+                require_search_metadata: true,
+                map_scope_denial_to_not_found: true,
+                missing_blob_is_unavailable: false,
+            },
+        )
+    }
+
+    pub(crate) fn get_evidence_content_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.access_evidence(
+            principal,
+            evidence_id,
+            EvidenceReadOptions {
+                tool: "ui_evidence_content",
+                query_at: Some(query_at),
+                include_bytes: true,
+                include_related: false,
+                require_search_metadata: true,
+                map_scope_denial_to_not_found: true,
+                missing_blob_is_unavailable: true,
+            },
+        )
+    }
+
+    fn access_evidence(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        options: EvidenceReadOptions,
+    ) -> ServiceResult<EvidenceAccess> {
         let grant = match self
             .access
             .authorize(principal, PermissionScope::ReadScreenshot)
         {
             Ok(grant) => grant,
             Err(error) => {
-                self.record(
-                    &principal.id,
-                    AuditAction::ReadScreenshot,
-                    AuditOutcome::Denied,
-                    vec![evidence_id.to_owned()],
-                    |details| {
-                        details.code("tool", "get_evidence");
-                        details.code("reason_code", error.code());
-                    },
+                self.record_evidence_error(
+                    principal,
+                    evidence_id,
+                    options.tool,
+                    error.audit_outcome(),
+                    error.code(),
                 )?;
                 return Err(error);
             }
         };
-        match self.read_evidence_raw_with_grant(&grant, evidence_id) {
-            Ok((evidence, bytes)) => {
-                let payload = EvidencePayload {
-                    mime_type: evidence.mime_type.clone(),
-                    deep_link: evidence_deep_link(&evidence.id),
-                    evidence,
-                    bytes_base64: base64_encode(&bytes),
-                };
-                self.record(
-                    &principal.id,
-                    AuditAction::ReadScreenshot,
-                    AuditOutcome::Allowed,
-                    vec![evidence_id.to_owned()],
-                    |details| {
-                        details.code("tool", "get_evidence");
-                        details.count("bytes", bytes.len());
-                    },
-                )?;
-                Ok(payload)
-            }
+        if options.require_search_metadata
+            && !grant.allows(PermissionScope::SearchMetadata, self.access.now())
+        {
+            let error =
+                ServiceError::PermissionDenied("search metadata permission is required".to_owned());
+            self.record_evidence_error(
+                principal,
+                evidence_id,
+                options.tool,
+                AuditOutcome::Denied,
+                error.code(),
+            )?;
+            return Err(error);
+        }
+        let evidence = match self.resolve_evidence_for_grant(&grant, evidence_id) {
+            Ok(evidence) => evidence,
             Err(error) => {
-                self.record(
-                    &principal.id,
-                    AuditAction::ReadScreenshot,
+                self.record_evidence_error(
+                    principal,
+                    evidence_id,
+                    options.tool,
                     error.audit_outcome(),
-                    vec![evidence_id.to_owned()],
-                    |details| {
-                        details.code("tool", "get_evidence");
-                        details.code("reason_code", error.code());
-                    },
+                    error.code(),
                 )?;
-                Err(error)
+                if options.map_scope_denial_to_not_found
+                    && matches!(error, ServiceError::PermissionDenied(_))
+                {
+                    return Err(ServiceError::NotFound(format!("evidence `{evidence_id}`")));
+                }
+                return Err(error);
+            }
+        };
+        if let Some(query_at) = options.query_at {
+            if evidence.captured_at > query_at {
+                let error = ServiceError::NotFound("evidence is later than query_at".to_owned());
+                self.record_evidence_error(
+                    principal,
+                    evidence_id,
+                    options.tool,
+                    error.audit_outcome(),
+                    error.code(),
+                )?;
+                return Err(error);
             }
         }
+        let related_observations = if options.include_related {
+            match self.related_observations_for_grant(&grant, &evidence) {
+                Ok(observations) => observations,
+                Err(error) => {
+                    self.record_evidence_error(
+                        principal,
+                        evidence_id,
+                        options.tool,
+                        error.audit_outcome(),
+                        error.code(),
+                    )?;
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let bytes = if options.include_bytes {
+            let result = if options.missing_blob_is_unavailable {
+                match self.blobs.as_ref() {
+                    Some(blobs) if blobs.exists(&evidence.blob_id).unwrap_or(false) => {
+                        blobs.get(&evidence.blob_id).map_err(ServiceError::from)
+                    }
+                    _ => Err(ServiceError::Unavailable(
+                        "evidence content unavailable".to_owned(),
+                    )),
+                }
+            } else {
+                match self.blobs.as_ref() {
+                    Some(blobs) => blobs.get(&evidence.blob_id).map_err(ServiceError::from),
+                    None => Err(ServiceError::Unavailable(
+                        "encrypted blob store is not configured".to_owned(),
+                    )),
+                }
+            };
+            match result {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    self.record_evidence_error(
+                        principal,
+                        evidence_id,
+                        options.tool,
+                        error.audit_outcome(),
+                        error.code(),
+                    )?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let byte_count = bytes.as_ref().map(Vec::len);
+        self.record(
+            &principal.id,
+            AuditAction::ReadScreenshot,
+            AuditOutcome::Allowed,
+            vec![evidence_id.to_owned()],
+            |details| {
+                details.code("tool", options.tool);
+                if let Some(byte_count) = byte_count {
+                    details.count("bytes", byte_count);
+                }
+            },
+        )?;
+        Ok(EvidenceAccess {
+            evidence,
+            bytes,
+            related_observations,
+        })
     }
 
-    pub(crate) fn read_evidence_raw_with_grant(
+    fn record_evidence_error(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        tool: &str,
+        outcome: AuditOutcome,
+        reason_code: &str,
+    ) -> ServiceResult<()> {
+        self.record(
+            &principal.id,
+            AuditAction::ReadScreenshot,
+            outcome,
+            vec![evidence_id.to_owned()],
+            |details| {
+                details.code("tool", tool);
+                details.code("reason_code", reason_code);
+            },
+        )
+    }
+
+    fn resolve_evidence_for_grant(
         &self,
         grant: &AgentGrant,
         evidence_id: &str,
-    ) -> ServiceResult<(VisualEvidence, Vec<u8>)> {
+    ) -> ServiceResult<VisualEvidence> {
         let catalog = self.catalog.as_ref().ok_or_else(|| {
             ServiceError::Unavailable("evidence catalog is not configured".to_owned())
         })?;
@@ -496,11 +694,41 @@ impl QueryService {
                 "screenshot permission is required".to_owned(),
             ));
         }
-        let blobs = self.blobs.as_ref().ok_or_else(|| {
-            ServiceError::Unavailable("encrypted blob store is not configured".to_owned())
-        })?;
-        let bytes = blobs.get(&evidence.blob_id)?;
-        Ok((evidence, bytes))
+        Ok(evidence)
+    }
+
+    fn related_observations_for_grant(
+        &self,
+        grant: &AgentGrant,
+        evidence: &VisualEvidence,
+    ) -> ServiceResult<Vec<Observation>> {
+        if evidence.related_observation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let result = self.search_with_grant(
+            grant,
+            &SearchQuery {
+                limit: None,
+                ..SearchQuery::default()
+            },
+        )?;
+        let mut observations = result
+            .observations
+            .into_iter()
+            .filter(|hit| {
+                evidence
+                    .related_observation_ids
+                    .contains(&hit.observation.id)
+            })
+            .map(|hit| hit.observation)
+            .collect::<Vec<_>>();
+        observations.sort_by(|left, right| {
+            right
+                .observed_at
+                .cmp(&left.observed_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(observations)
     }
 
     pub(crate) fn resolve_observations(

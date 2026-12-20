@@ -3,7 +3,7 @@ mod common;
 use common::{grant, principal, Harness, ADMIN, AGENT_A, AGENT_B};
 use thendock_core::{AuditAction, DeleteFilter, PermissionScope, PrincipalKind};
 use thendock_mcp::{
-    ConfirmRestoreRequest, DeleteHistoryRequest, PreviewRestoreRequest, ServiceError,
+    ConfirmRestoreRequest, DeleteHistoryRequest, GrantStore, PreviewRestoreRequest, ServiceError,
 };
 
 #[test]
@@ -124,4 +124,53 @@ fn revoke_cancels_only_target_agent_pending_work() {
         1
     );
     assert_eq!(app.pending_count().unwrap(), 0);
+}
+
+#[test]
+fn grant_store_revocation_cancels_pending_restore_without_local_notification() {
+    let h = Harness::new();
+    let perms = [
+        PermissionScope::SearchMetadata,
+        PermissionScope::Restore,
+        PermissionScope::ReadFileContent,
+    ];
+    h.put_grant(grant(AGENT_A, &perms, &[], &["proj-a"]));
+    let app = h.app();
+    let a = principal(AGENT_A, PrincipalKind::Mcp);
+    let preview = app
+        .preview_restore(
+            &a,
+            PreviewRestoreRequest {
+                observation_ids: vec!["obs-file-a".into()],
+                overwrite: false,
+            },
+        )
+        .unwrap();
+
+    // Simulate another process updating the persistent grant store. The
+    // session-local pending registry is not notified directly.
+    assert!(h.grants.revoke(AGENT_A).unwrap());
+    assert_eq!(app.pending_count().unwrap(), 1);
+    let error = app
+        .confirm_restore(
+            &a,
+            ConfirmRestoreRequest {
+                plan_id: preview.plan.id,
+                approved_item_ids: vec!["item-obs-file-a".into()],
+                second_confirmation: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, ServiceError::Cancelled(_)), "{error:?}");
+    assert_eq!(app.pending_count().unwrap(), 0);
+    assert_eq!(
+        h.backend
+            .execute_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(h
+        .audit_events()
+        .iter()
+        .any(|event| event.outcome == thendock_core::AuditOutcome::Cancelled));
 }

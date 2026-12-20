@@ -23,7 +23,7 @@ pub use encrypted_store::EncryptedSqliteContextStore;
 pub use grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 pub use runtime::{AppRuntime, UiRunOptions};
 pub use scheduler::{
-    ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeScheduler,
+    ActivityFactory, CaptureContextProvider, CaptureFactory, ConsentSource, RuntimeScheduler,
     RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks, RuntimeSchedulerStatus,
     RuntimeTaskStatus, SchedulerActivity, SchedulerCapture, SchedulerCaptureSummary,
     SchedulerRetention,

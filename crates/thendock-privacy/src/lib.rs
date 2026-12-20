@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod blob_store;
+pub mod consent;
 pub mod control;
 pub mod crypto;
 #[cfg(windows)]
@@ -15,6 +16,9 @@ pub mod rules;
 
 pub use audit::{AuditLog, SafeAuditDetail};
 pub use blob_store::{EncryptedBlobStore, EncryptedJsonStore, EncryptedTempStore, TempArtifact};
+pub use consent::{
+    EncryptedRecordingConsentStore, RecordingConsentSnapshot, RecordingConsentState,
+};
 pub use control::{PauseMode, RecordingController, RecordingStatus, SubscriptionId};
 pub use crypto::{
     FieldCipher, KeyProtector, KeyProvider, MasterKey, PassphraseConfig, PassphraseKeyProvider,

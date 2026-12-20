@@ -21,6 +21,7 @@ Usage:
   thendock [--data-dir DIR] import SCENE.json [--json]
   thendock [--data-dir DIR] stats [--json]
   thendock [--data-dir DIR] maintenance [--json]
+  thendock [--data-dir DIR] consent [--grant|--decline] [--json]
   thendock [--data-dir DIR] run [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
   thendock [--data-dir DIR] ui [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
   thendock [--data-dir DIR] mcp --agent-id ID [--allow-tool-agent-id]
@@ -92,6 +93,7 @@ fn run_app(raw: Vec<String>, executable: &str) -> Result<()> {
         "import" => run_import(data_dir, &args[1..]),
         "stats" => run_stats(data_dir, &args[1..]),
         "maintenance" => run_maintenance(data_dir, &args[1..]),
+        "consent" => run_consent(data_dir, &args[1..]),
         "run" | "ui" => run_ui_command(data_dir, args[1..].to_vec()),
         "mcp" | "serve" => run_mcp_command(data_dir, &args[1..]),
         _ => run_application_cli(data_dir, &args),
@@ -205,6 +207,40 @@ fn run_maintenance(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
             "purged {} observations, {} snapshots, {} visual evidence, {} gaps",
             report.observations, report.snapshots, report.visual_evidence, report.gaps
         );
+        Ok(())
+    }
+}
+
+fn run_consent(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
+    let mut grant = false;
+    let mut decline = false;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--grant" => grant = true,
+            "--decline" => decline = true,
+            "--json" => json = true,
+            _ => bail!("unknown option `{arg}` for consent"),
+        }
+    }
+    if grant && decline {
+        bail!("--grant and --decline cannot be used together");
+    }
+    let runtime = AppRuntime::open(build_config(data_dir)?)?;
+    let consent = if grant {
+        runtime.grant_recording_consent()?
+    } else if decline {
+        runtime.decline_recording_consent()?
+    } else {
+        runtime.recording_consent()
+    };
+    if json {
+        print_json(&serde_json::json!({
+            "consent": consent,
+            "capture_consent_granted": runtime.recording().capture_consent_granted()?,
+        }))
+    } else {
+        println!("recording consent: {}", consent.as_str());
         Ok(())
     }
 }
