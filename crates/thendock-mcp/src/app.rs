@@ -13,8 +13,8 @@ use crate::{
         validate_confirmation_ids, validate_preview_request, validate_restore_plan, PendingRestore,
     },
     AccessController, AskRequest, AskResult, AskService, AuditDetails, AuditLog, AuditRecorder,
-    CloudAiProvider, ConfirmRestoreRequest, ContextCatalog, DeleteHistoryRequest, EvidencePayload,
-    GrantRegistry, GrantStore, InMemoryAuditLog, PendingKind, PendingRegistry,
+    CloudAiProvider, ConfirmRestoreRequest, ContextCatalog, DeleteHistoryRequest, EvidenceAccess,
+    EvidencePayload, GrantRegistry, GrantStore, InMemoryAuditLog, PendingKind, PendingRegistry,
     PreviewRestoreRequest, QueryService, RestoreBackend, RestoreConfirmationResult, RestorePreview,
     ServiceError, ServiceResult,
 };
@@ -200,6 +200,30 @@ impl ApplicationService {
     ) -> ServiceResult<EvidencePayload> {
         self.ensure_enabled()?;
         self.inner.query.get_evidence(principal, evidence_id)
+    }
+
+    pub fn read_evidence_detail_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: thendock_core::Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.ensure_enabled()?;
+        self.inner
+            .query
+            .get_evidence_detail_at(principal, evidence_id, query_at)
+    }
+
+    pub fn read_evidence_content_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: thendock_core::Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.ensure_enabled()?;
+        self.inner
+            .query
+            .get_evidence_content_at(principal, evidence_id, query_at)
     }
 
     pub fn ask_ai(&self, principal: &Principal, request: AskRequest) -> ServiceResult<AskResult> {
@@ -514,6 +538,7 @@ impl ApplicationService {
             PendingRestore {
                 plan: plan.clone(),
                 overwrite: request.overwrite,
+                restore_was_allowed: grant.allows(PermissionScope::Restore, self.inner.clock.now()),
             },
         ) {
             self.record_restore_error(
@@ -850,7 +875,23 @@ impl ApplicationService {
         let Ok(Some(pending)) = self.inner.pending.get(plan_id) else {
             return false;
         };
-        if pending.principal_id() != principal_id || !pending.is_cancelled() {
+        if pending.principal_id() != principal_id {
+            return false;
+        }
+        let already_cancelled = pending.is_cancelled();
+        // Another process can withdraw the persistent grant without notifying
+        // this session's in-memory pending registry.
+        let grant_withdrawn = if pending.value().restore_was_allowed {
+            match self.inner.access.store().get(principal_id) {
+                Ok(grant) => !grant.is_some_and(|grant| {
+                    grant.allows(PermissionScope::Restore, self.inner.clock.now())
+                }),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if !already_cancelled && !(grant_withdrawn && pending.cancel()) {
             return false;
         }
         let _ = self.inner.pending.remove(plan_id);

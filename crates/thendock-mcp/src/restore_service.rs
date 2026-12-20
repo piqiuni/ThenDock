@@ -68,6 +68,7 @@ pub trait RestoreBackend: Send + Sync {
 pub(crate) struct PendingRestore {
     pub plan: RestorePlan,
     pub overwrite: bool,
+    pub restore_was_allowed: bool,
 }
 
 pub(crate) fn validate_preview_request(request: &PreviewRestoreRequest) -> ServiceResult<()> {

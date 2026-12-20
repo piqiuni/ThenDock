@@ -20,7 +20,7 @@ use thendock_core::{
     DeleteFilter, DeleteReport, PermissionScope, PermissionSet, Principal, SearchQuery,
     SearchResult, SourceKind, StoreStats, SystemClock, Timestamp, VisualEvidence,
 };
-use thendock_mcp::{ApplicationService, DeleteHistoryRequest, ServiceError};
+use thendock_mcp::{ApplicationService, DeleteHistoryRequest, EvidenceAccess, ServiceError};
 use thiserror::Error;
 
 use crate::{
@@ -647,12 +647,11 @@ async fn evidence(
     Path(evidence_id): Path<String>,
     Query(params): Query<EvidenceParams>,
 ) -> ApiResult<Json<EvidenceDetail>> {
-    let grant = state.service.current_grant()?;
-    Ok(Json(state.service.evidence_detail(
-        &evidence_id,
-        params.at,
-        &grant,
-    )?))
+    Ok(Json(
+        state
+            .service
+            .evidence_detail_for_current(&evidence_id, params.at)?,
+    ))
 }
 
 async fn evidence_content(
@@ -660,10 +659,9 @@ async fn evidence_content(
     Path(evidence_id): Path<String>,
     Query(params): Query<EvidenceParams>,
 ) -> ApiResult<Response> {
-    let grant = state.service.current_grant()?;
     let (mime_type, bytes) = state
         .service
-        .evidence_content(&evidence_id, params.at, &grant)?;
+        .evidence_content_for_current(&evidence_id, params.at)?;
     let content_type = if mime_type.starts_with("image/")
         && !mime_type.contains('\r')
         && !mime_type.contains('\n')
@@ -997,6 +995,24 @@ impl UiService {
         Ok(result)
     }
 
+    pub fn evidence_detail_for_current(
+        &self,
+        evidence_id: &str,
+        at: Option<Timestamp>,
+    ) -> CoreResult<EvidenceDetail> {
+        let query_at = at.unwrap_or_else(|| self.clock.now());
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            let access = application
+                .read_evidence_detail_at(principal, evidence_id, query_at)
+                .map_err(service_to_core)?;
+            return self.evidence_detail_from_access(access, query_at);
+        }
+        let grant = self.current_grant()?;
+        self.evidence_detail(evidence_id, at, &grant)
+    }
+
     pub fn evidence_detail(
         &self,
         evidence_id: &str,
@@ -1039,6 +1055,22 @@ impl UiService {
             .map(|hit| hit.observation)
             .collect();
         let query_at = at.unwrap_or(now);
+        self.evidence_detail_from_access(
+            EvidenceAccess {
+                evidence,
+                bytes: None,
+                related_observations,
+            },
+            query_at,
+        )
+    }
+
+    fn evidence_detail_from_access(
+        &self,
+        access: EvidenceAccess,
+        query_at: Timestamp,
+    ) -> CoreResult<EvidenceDetail> {
+        let evidence = access.evidence;
         if evidence.captured_at > query_at {
             return Err(CoreError::NotFound(
                 "evidence is later than query_at".to_owned(),
@@ -1061,7 +1093,7 @@ impl UiService {
         };
         Ok(EvidenceDetail {
             content_path: canonical_evidence_path(&evidence.id),
-            related_observations,
+            related_observations: access.related_observations,
             evidence,
             observed_at: query_at - chrono::Duration::seconds(delta_seconds),
             query_at,
@@ -1069,6 +1101,27 @@ impl UiService {
             validity,
             validity_reason,
         })
+    }
+
+    pub fn evidence_content_for_current(
+        &self,
+        evidence_id: &str,
+        at: Option<Timestamp>,
+    ) -> CoreResult<(String, Vec<u8>)> {
+        let query_at = at.unwrap_or_else(|| self.clock.now());
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            let access = application
+                .read_evidence_content_at(principal, evidence_id, query_at)
+                .map_err(service_to_core)?;
+            let bytes = access
+                .bytes
+                .ok_or_else(|| CoreError::Unavailable("evidence content unavailable".to_owned()))?;
+            return Ok((access.evidence.mime_type, bytes));
+        }
+        let grant = self.current_grant()?;
+        self.evidence_content(evidence_id, at, &grant)
     }
 
     pub fn evidence_content(

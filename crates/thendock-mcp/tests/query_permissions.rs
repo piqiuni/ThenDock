@@ -1,8 +1,10 @@
 mod common;
 
 use common::{grant, principal, query_time, Harness, AGENT_A, AGENT_B};
-use thendock_core::{ContextQuery, PermissionScope, PrincipalKind, SearchQuery, SourceKind};
-use thendock_mcp::{base64_decode, ServiceError};
+use thendock_core::{
+    BlobStore, ContextQuery, PermissionScope, PrincipalKind, SearchQuery, SourceKind,
+};
+use thendock_mcp::{base64_decode, base64_encode, ServiceError};
 
 #[test]
 fn metadata_search_redacts_content_and_requires_matching_content_scope() {
@@ -277,4 +279,72 @@ fn evidence_bytes_require_screenshot_scope_and_trace_to_the_right_project() {
             && event.outcome == thendock_core::AuditOutcome::Allowed
             && event.object_ids.iter().any(|id| id == "ev-1")
     }));
+}
+
+#[test]
+fn ui_evidence_access_is_audited_once_without_eager_byte_payloads() {
+    let h = Harness::new();
+    h.put_grant(grant(
+        AGENT_A,
+        &[
+            PermissionScope::SearchMetadata,
+            PermissionScope::ReadScreenshot,
+        ],
+        &[],
+        &["proj-a"],
+    ));
+    let app = h.app();
+    let caller = principal(AGENT_A, PrincipalKind::User);
+
+    let detail = app
+        .read_evidence_detail_at(&caller, "ev-1", query_time())
+        .unwrap();
+    assert_eq!(detail.evidence.id, "ev-1");
+    assert!(detail.bytes.is_none());
+    assert_eq!(
+        detail
+            .related_observations
+            .iter()
+            .map(|observation| observation.id.as_str())
+            .collect::<Vec<_>>(),
+        ["obs-file-a"]
+    );
+
+    let content = app
+        .read_evidence_content_at(&caller, "ev-1", query_time())
+        .unwrap();
+    assert_eq!(content.evidence.mime_type, "image/png");
+    assert_eq!(
+        content.bytes.as_deref(),
+        Some(b"PNG_SECRET_BYTES".as_slice())
+    );
+    assert!(content.related_observations.is_empty());
+    assert!(!format!("{content:?}").contains("PNG_SECRET_BYTES"));
+
+    let out_of_scope = app
+        .read_evidence_detail_at(&caller, "ev-b", query_time())
+        .unwrap_err();
+    assert!(matches!(out_of_scope, ServiceError::NotFound(_)));
+
+    h.blobs.delete("blob-1").unwrap();
+    let unavailable = app
+        .read_evidence_content_at(&caller, "ev-1", query_time())
+        .unwrap_err();
+    assert!(matches!(unavailable, ServiceError::Unavailable(_)));
+
+    let events = h.audit_events();
+    assert!(events.iter().any(|event| {
+        event.detail.as_deref() == Some("tool=ui_evidence_detail") && event.object_ids == ["ev-1"]
+    }));
+    assert!(events.iter().any(|event| {
+        event.detail.as_deref() == Some("tool=ui_evidence_content;bytes=16")
+            && event.object_ids == ["ev-1"]
+    }));
+    assert!(events.iter().any(|event| {
+        event.detail.as_deref() == Some("tool=ui_evidence_detail;reason_code=permission_denied")
+            && event.object_ids == ["ev-b"]
+    }));
+    let serialized = serde_json::to_string(&events).unwrap();
+    assert!(!serialized.contains("PNG_SECRET_BYTES"));
+    assert!(!serialized.contains(&base64_encode(b"PNG_SECRET_BYTES")));
 }
