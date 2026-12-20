@@ -82,6 +82,13 @@ impl<T> PendingHandle<T> {
             .is_ok()
     }
 
+    pub(crate) fn cancel(&self) -> bool {
+        self.entry
+            .state
+            .compare_exchange(PENDING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
     pub fn value(&self) -> &T {
         &self.entry.value
     }

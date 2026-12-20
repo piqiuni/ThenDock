@@ -636,9 +636,13 @@ async function deleteSelected() {
   const item = state.selected;
   if (!item) return;
   if (!window.confirm("确认删除所选记录及其派生文本和待处理项？")) return;
+  if (!window.confirm("再次确认：删除后无法恢复，是否继续？")) return;
   const filter = { from: item.observed_at, to: item.observed_at };
   try {
-    const report = await api("/api/delete", { method: "POST", body: { filter, confirm: true } });
+    const report = await api("/api/delete", {
+      method: "POST",
+      body: { filter, confirm: true, second_confirmation: true },
+    });
     clearSelection();
     await refreshStats();
     await loadTimeline();

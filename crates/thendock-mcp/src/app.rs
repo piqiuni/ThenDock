@@ -514,6 +514,7 @@ impl ApplicationService {
             PendingRestore {
                 plan: plan.clone(),
                 overwrite: request.overwrite,
+                restore_was_allowed: grant.allows(PermissionScope::Restore, self.inner.clock.now()),
             },
         ) {
             self.record_restore_error(
@@ -850,7 +851,23 @@ impl ApplicationService {
         let Ok(Some(pending)) = self.inner.pending.get(plan_id) else {
             return false;
         };
-        if pending.principal_id() != principal_id || !pending.is_cancelled() {
+        if pending.principal_id() != principal_id {
+            return false;
+        }
+        let already_cancelled = pending.is_cancelled();
+        // Another process can withdraw the persistent grant without notifying
+        // this session's in-memory pending registry.
+        let grant_withdrawn = if pending.value().restore_was_allowed {
+            match self.inner.access.store().get(principal_id) {
+                Ok(grant) => !grant.is_some_and(|grant| {
+                    grant.allows(PermissionScope::Restore, self.inner.clock.now())
+                }),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if !already_cancelled && !(grant_withdrawn && pending.cancel()) {
             return false;
         }
         let _ = self.inner.pending.remove(plan_id);
