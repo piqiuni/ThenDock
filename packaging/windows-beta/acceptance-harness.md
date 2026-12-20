@@ -1,0 +1,131 @@
+# ThenDock Beta Windows 实测采集与验收工具
+
+状态日期：2026-12-20
+
+本目录新增的 PowerShell 7 工具用于真实采集、脱敏转换与被动验收检查。工具存在和短时冒烟通过只证明脚本逻辑可运行；**真实 ThenDock 长时运行、连续 8 小时、真实多屏/办公与干净 Windows 11 安装均未在本轮实测，仍不得标记为达标**。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/windows-beta-common.ps1` | 写前路径校验、脱敏写入、错误原因码与 JSON 日期保留 |
+| `scripts/measure-windows-beta.ps1` | 按 PID/名称采集进程树，输出脱敏 `windows_beta_measurement` JSON |
+| `scripts/convert-windows-beta-measurement.ps1` | 把基线与采集 JSON 转成 `BenchmarkDataset` |
+| `scripts/check-windows11-beta-acceptance.ps1` | 被动检查安装包哈希、进程状态、卸载残留与系统预检 |
+| `scripts/test-windows-beta-acceptance-harness.ps1` | 短时合成进程冒烟；不是 Beta 验收证据 |
+| `clean-windows11-acceptance-checklist.md` | 干净 Windows 11 安装/启动/退出/卸载人工清单 |
+
+## 运行命令
+
+先测无采集基线，再测采集阶段。脚本不会替你切换 ThenDock 的采集开关：运行 `Baseline` 时由操作者确保采集关闭，运行 `Collection` 时确保采集开启。
+
+```powershell
+# 无采集基线（示例时长 600 秒，切勿用短时结果冒充 8 小时）
+pwsh -NoProfile -File scripts/measure-windows-beta.ps1 `
+  -Stage Baseline -ProcessId 1234 `
+  -DurationSeconds 600 -SampleIntervalSeconds 60 `
+  -ScenarioName baseline_no_collection `
+  -Policy balanced -OutputPath dist/baseline.json
+
+# 连续办公采集（仅真实运行完成时才有效）
+pwsh -NoProfile -File scripts/measure-windows-beta.ps1 `
+  -Stage Collection -ProcessId 1234 `
+  -DurationSeconds 28800 -SampleIntervalSeconds 60 `
+  -ScenarioKind eight_hour_office -ScenarioName office_8h `
+  -Policy balanced -OutputPath dist/office-8h.json
+```
+
+`-ProcessName` 可替代 `-ProcessId`。若同时提供，会合并两类根进程并递归包含当前子进程。`-DurationSeconds` 表示首尾样本跨度下限：脚本在首个采样间隔后取第一点，并持续到样本跨度达到请求值，因此实际墙钟时间至少为请求时长加一个采样间隔与查询开销。请求 8 小时时不会提前结束或用短跑标成完成。
+
+```powershell
+# 转换并调用现有报告 CLI
+pwsh -NoProfile -File scripts/convert-windows-beta-measurement.ps1 `
+  -BaselinePath dist/baseline.json -RunPath dist/office-8h.json `
+  -OutputPath dist/dataset.json
+
+cargo run --locked -p thendock-resource --bin thendock-resource-report -- `
+  --input dist/dataset.json --preset balanced `
+  --output dist/report.json --markdown dist/report.md
+```
+
+`-RunPath` 为字符串数组；在已打开的 pwsh 会话中可用 `@('dist/a.json','dist/b.json')` 一次转换多个采集文件（上面的 `pwsh -File` 示例为单文件）。基线、各采集文件的 Windows/硬件/GPU/策略/采样间隔/进程组必须一致，否则转换器拒绝混合数据。
+
+转换器还支持 `-OfficeHoursPerDay`、`-WorkdaysPerMonth` 与安全 ASCII 标签 `-ReportTitle`，用于月增外推和报告元数据。
+
+短时冒烟只运行合成进程并调用现有报告 CLI：
+
+```powershell
+pwsh -NoProfile -File scripts/test-windows-beta-acceptance-harness.ps1 `
+  -OutputDirectory dist/acceptance-smoke
+```
+
+冒烟通常需约 1–2 分钟（取决于 WMI 冷启动，首次 Cargo 构建另计），输出只位于指定目录，产物标记 `not_acceptance_evidence=true`。
+
+## 原始 JSON 字段
+
+顶层包含 `schema_version`、`kind`、`data_origin: automated_harness`、`stage`、`scenario`、`policy`、`status`、`requested_duration_seconds`、`sample_interval_seconds`、`wall_duration_seconds`、`measured_span_seconds`、`timing_complete`、`max_sample_gap_seconds`、`max_sample_jitter_ms`、`target`、`environment`、`summary`、`samples`、`limitations`。
+
+每个样本字段：
+
+| 采集字段 | 含义 | 转成 `BenchmarkDataset` |
+|---|---|---|
+| `timestamp` | UTC RFC3339 采样时刻，严格递增 | `timestamp` |
+| `private_working_set_mb` | 当前观察到的进程树私有工作集合计 MB | `private_working_set_mb` |
+| `commit_mb` | 进程树私有提交字节合计 MB | `commit_mb` |
+| `cpu_pct` | 区间 CPU 时间除以墙钟与逻辑处理器数，0–100% | `cpu_pct` |
+| `gpu_pct` | 进程树 GPU Engine 利用率合计代理，封顶 100%；不可用为 `null` | 有值才写入 `gpu_pct` |
+| `gpu_engine_utilization_sum_pct` | 封顶前原始合计，仅用于审计 | 不写入 |
+| `disk_write_bytes_delta` | 本采样区间进程树写入 I/O 增量字节 | `disk_write_bytes` |
+| `ui_unresponsive_pct` | 有主窗口进程中 `Get-Process.Responding=false` 的比例；无窗口为 `null` | 有值才写入 `frame_jank_pct` |
+| `sample_jitter_ms` | 采样相对计划时刻的延迟 | 不写入 |
+| `metric_status` | 每项为 `measured` 或 `unknown:<reason>` | 转换器按规则拒绝或略过可选项 |
+
+`summary.metrics` 保存覆盖率和统计值，均值/峰值在无已知样本时为 `null`。`gpu_pct`、`ui_unresponsive_pct` 是可选指标；删去它们会生成报告中的 GPU/卡顿“未实测”告警，而不是 0。`on_demand_working_set_mb` 在数据集 schema 中可选，但本采集器未单独测按需任务峰值，不会伪造该值。
+
+## 未知、失败与未达标判定
+
+- 计数器失败、权限不足、进程退出、新进程跨采样间隙或样本不足时，字段保持 `null`，并附 `unknown:<reason>`；不得补 0。
+- `collection_complete=true` 要求：至少 2 个样本；实测跨度达到请求值；相邻样本间隔不超过 `max(5s, 1.25 × 采样间隔 + 2s)`；私有工作集、提交内存、CPU、磁盘增量在所有样本均为已知；目标进程未丢失。
+- GPU/UI 代理缺失不阻断原始 JSON 转换，状态为 `completed_with_unknowns`；报告会把对应预算项判为未实测并未通过。
+- 转换器遇到必填指标 `null`、样本不足或非递增时间戳时拒绝生成数据集。`eight_hour_office` 必须是 `Collection`、请求时长不少于 28800 秒、实际样本跨度不少于 28800 秒且 `timing_complete=true`。
+- 采集脚本退出码：`0` 采集完整（可含可选未知）；`3` 未完成/目标丢失/必填未知；`2` 参数或路径无效。转换脚本退出码：`0` 成功；`3` 数据未完成或 8 小时条件不满足；`2` 格式、元数据或路径错误。
+- 报告工具 `passed=true` 只表示给定预算检查通过，不等于 Beta 整体验收；干净安装、真实应用能力与人工证据仍须单独取证。
+
+## 代理指标与限制
+
+- 内存、提交与 CPU 来自 `Win32_PerfRawData_PerfProc_Process` 与进程树快照；进程树变化时跨间隙无法精确归属的 CPU/写入 I/O 标为未知。
+- GPU 使用匹配进程树的 `Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine` 利用率合计并封顶 100%；更新或不可用时为未知，不是驱动级独占显存指标。
+- 卡顿字段是“交互主窗口未响应样本比例”代理，`sample_jitter_ms` 另记采集调度延迟；两者都不是帧同步或显示帧节奏测量。
+- 磁盘增量是采样瞬间可见进程树的写入 I/O 差值，采样间出现又消失的短命进程可能不可见；月增仍由报告工具按办公时长外推，必须人工审查适用性。
+
+## 隐私与写前路径校验
+
+- 输出不记录真实路径、用户名、主机名、窗口标题、命令行、屏幕内容、会话正文、令牌或完整 PID 列表；只写安全进程基名、时间、通用硬件/显示模式与指标原因码。操作者输入的 `-ProcessName`、场景名与报告标题会先做基名化或安全标签校验。
+- 每个脚本要求显式 `-OutputPath`（冒烟为 `-OutputDirectory`），写入前拒绝目录、重解析点、通配符、非法文件名和 ADS 路径；不会写额外日志或临时证据文件。相对路径以当前目录解析。
+- 原始 JSON 仍含硬件型号、GPU 型号、时间戳与进程基名；公开前需按报告模板人工复查，必要时仅发布报告工具生成的脱敏报告。
+
+## 干净 Windows 11 与生命周期检查
+
+```powershell
+pwsh -NoProfile -File scripts/check-windows11-beta-acceptance.ps1 `
+  -Stage Preflight -OutputPath dist/clean-preflight.json
+
+pwsh -NoProfile -File scripts/check-windows11-beta-acceptance.ps1 `
+  -Stage InstallerIntegrity -InstallerPath C:\artifacts\ThenDock-Setup.exe `
+  -ExpectedInstallerSha256 <64-hex-sha256> -OutputPath dist/installer.json
+```
+
+脚本还支持 `ProcessRunning`、`ProcessStopped` 与 `PostUninstall`：分别观测进程存在/退出和检查安装目录、卸载注册表项、进程残留。它只做被动检查，不会启动安装器、触发安装、发送退出信号或卸载；这些步骤及选择性重开、权限授权、真实应用能力必须按 `clean-windows11-acceptance-checklist.md` 人工执行并留证。
+
+```powershell
+pwsh -NoProfile -File scripts/check-windows11-beta-acceptance.ps1 `
+  -Stage ProcessRunning -ProcessName thendock -OutputPath dist/running.json
+pwsh -NoProfile -File scripts/check-windows11-beta-acceptance.ps1 `
+  -Stage ProcessStopped -ProcessName thendock -OutputPath dist/stopped.json
+pwsh -NoProfile -File scripts/check-windows11-beta-acceptance.ps1 `
+  -Stage PostUninstall -InstallDirectory C:\ProgramData\ThenDock `
+  -ProcessName thendock -ProductDisplayName ThenDock `
+  -OutputPath dist/post-uninstall.json
+```
+
+所有检查输出都固定 `clean_windows11_acceptance_claimed=false` 与 `manual_attestation_required=true`，未提供参数或不能验证时返回 `unmeasured`/`unknown`，不会把当前机器宣称为干净环境。退出码：`0` 自动检查通过；`3` 检查失败；`4` 未知或未实测；`2` 路径/输入无效。
