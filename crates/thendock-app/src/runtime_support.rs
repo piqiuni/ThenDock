@@ -16,7 +16,8 @@ use thendock_core::{
     RetentionPolicy, Timestamp, WindowSnapshot,
 };
 use thendock_privacy::{
-    EncryptedBlobStore, ExclusionPolicy, LifecycleService, RecordingController,
+    EncryptedBlobStore, EncryptedRecordingConsentStore, ExclusionPolicy, LifecycleService,
+    RecordingController,
 };
 
 use crate::capture;
@@ -24,7 +25,7 @@ use crate::config::AppConfig;
 use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::grants::EncryptedRunMarkerStore;
 use crate::scheduler::{
-    ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeScheduler,
+    ActivityFactory, CaptureContextProvider, CaptureFactory, ConsentSource, RuntimeScheduler,
     RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks, SchedulerActivity,
     SchedulerCapture, SchedulerRetention,
 };
@@ -493,6 +494,7 @@ pub(crate) struct ProductionRuntimeDependencies {
     pub store: Arc<EncryptedSqliteContextStore>,
     pub blobs: Arc<EncryptedBlobStore>,
     pub recording: Arc<RecordingController>,
+    pub consent_store: Arc<EncryptedRecordingConsentStore>,
     pub policy: Arc<RwLock<ExclusionPolicy>>,
     pub lifecycle: Arc<LifecycleService>,
     pub markers: Arc<EncryptedRunMarkerStore>,
@@ -507,6 +509,7 @@ pub(crate) fn build_production_scheduler(
         store,
         blobs,
         recording,
+        consent_store,
         policy,
         lifecycle,
         markers,
@@ -585,6 +588,7 @@ pub(crate) fn build_production_scheduler(
         idle_threshold,
     ));
     let retention = Arc::new(StoreLifecycleRetention::new(store, blobs, lifecycle));
+    let consent_source: Arc<dyn ConsentSource> = consent_store;
     RuntimeScheduler::new(
         RuntimeSchedulerConfig {
             capture_tick_interval: Duration::from_secs(config.capture_tick_interval_secs),
@@ -593,7 +597,8 @@ pub(crate) fn build_production_scheduler(
         },
         clock,
         recording,
-        RuntimeSchedulerHooks::new(activity_factory, capture_factory, retention, context),
+        RuntimeSchedulerHooks::new(activity_factory, capture_factory, retention, context)
+            .with_consent_source(consent_source),
     )
 }
 

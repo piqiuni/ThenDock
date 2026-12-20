@@ -42,6 +42,29 @@ fn static_assets_expose_theme_filters_ocr_and_lifecycle_controls() {
 }
 
 #[test]
+fn browser_delete_requires_two_confirmations_before_posting() {
+    let start = APP_JS
+        .find("async function deleteSelected()")
+        .expect("delete handler");
+    let body = &APP_JS[start..];
+    let end = body
+        .find("async function closeWindow")
+        .expect("next handler");
+    let handler = &body[..end];
+    let first_confirm = handler.find("window.confirm(").expect("first confirmation");
+    let second_confirm = handler[first_confirm + 1..]
+        .find("window.confirm(")
+        .map(|offset| first_confirm + 1 + offset)
+        .expect("second confirmation");
+    let request = handler.find("api(\"/api/delete\"").expect("delete request");
+    assert_eq!(handler.matches("if (!window.confirm(").count(), 2);
+    assert!(first_confirm < second_confirm);
+    assert!(second_confirm < request);
+    assert!(handler.contains("confirm: true"));
+    assert!(handler.contains("second_confirmation: true"));
+}
+
+#[test]
 fn canonical_evidence_path_encodes_path_segments() {
     assert_eq!(
         canonical_evidence_path("shot/demo 1?"),
@@ -185,6 +208,36 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
         .iter()
         .flat_map(|lane| &lane.items)
         .all(|item| item.id != "obs-future"));
+
+    let local_day_query = [
+        ("date", "2026-12-18".to_owned()),
+        ("granularity", "hour".to_owned()),
+        ("timezone_offset_minutes", "480".to_owned()),
+    ];
+    let local_day: TimelineResult = client
+        .get(format!("{base}/api/timeline"))
+        .query(&local_day_query)
+        .send()
+        .await
+        .expect("local day response")
+        .error_for_status()
+        .expect("local day status")
+        .json()
+        .await
+        .expect("local day json");
+    let local_day_start = Utc
+        .with_ymd_and_hms(2026, 12, 17, 16, 0, 0)
+        .single()
+        .expect("valid local day start");
+    assert_eq!(local_day.timezone_offset_minutes, 480);
+    assert_eq!(local_day.from, local_day_start);
+    assert_eq!(local_day.to, at(16, 0, 0));
+    assert_eq!(local_day.query_at, local_day.to);
+    assert!(local_day
+        .lanes
+        .iter()
+        .flat_map(|lane| &lane.items)
+        .any(|item| item.id == "obs-browser-review"));
 
     let search_query = [
         ("q", "ERR_42: [连接] 超时!".to_owned()),

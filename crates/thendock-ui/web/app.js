@@ -92,6 +92,18 @@ function parseDate(value) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function localDateValue(value) {
+  const date = parseDate(value);
+  if (!date) return "";
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function sessionDefaultDate() {
+  return localDateValue(state.session?.reference_at) || state.session?.default_date || "";
+}
+
 function formatTime(value, withDate = false) {
   const date = parseDate(value);
   if (!date) return "未知";
@@ -147,7 +159,7 @@ function applySession(session) {
   state.session = session;
   state.tray = session.tray;
   state.ocr = session.ocr;
-  $("date-filter").value = session.default_date;
+  $("date-filter").value = sessionDefaultDate();
   fillSelect("source-filter", session.sources, "全部来源", (value) => SOURCE_LABEL[value] || value);
   fillSelect("app-filter", session.apps, "全部应用");
   fillSelect("project-filter", session.projects, "全部项目");
@@ -194,7 +206,7 @@ function resetFilters() {
   $("project-filter").value = "";
   $("from-filter").value = "";
   $("to-filter").value = "";
-  $("date-filter").value = state.session?.default_date || "";
+  $("date-filter").value = sessionDefaultDate();
   $("search-input").value = "";
   state.mode = "timeline";
   loadTimeline();
@@ -596,16 +608,50 @@ async function controlOcr(action) {
 
 function applyTray(status) {
   state.tray = status;
-  $("tray-dot").className = `dot ${!status.running ? "invalid" : status.paused ? "stale" : "valid"}`;
-  $("tray-label").textContent = !status.running ? "托盘未运行" : status.paused ? "托盘已暂停" : "托盘运行中";
-  $("tray-pause").textContent = status.paused ? "恢复" : "暂停";
-  $("tray-pause").disabled = !status.running;
+  const granted = status.consent === "granted";
+  const labels = {
+    undecided: "尚未同意记录",
+    denied: "已拒绝记录",
+    unknown: "授权状态未知",
+  };
+  $("tray-dot").className = `dot ${!status.running || !granted ? "invalid" : status.paused ? "stale" : "valid"}`;
+  $("tray-label").textContent = !status.running
+    ? "托盘未运行"
+    : granted
+      ? status.paused ? "托盘已暂停" : "托盘运行中"
+      : labels[status.consent] || "尚未同意记录";
+  $("tray-pause").textContent = granted && status.paused ? "恢复" : "暂停";
+  $("tray-pause").disabled = !status.running || !granted;
+
+  const consentPanel = $("consent-panel");
+  consentPanel.hidden = granted;
+  if (!granted) {
+    const copy = {
+      undecided: "首次使用：允许 ThenDock 在隐私规则生效后记录本机工作现场？",
+      denied: "记录已停止，历史记录仍可查看。",
+      unknown: "无法确认记录授权，当前保持暂停。",
+    };
+    $("consent-status").textContent = copy[status.consent] || copy.unknown;
+    $("consent-grant").disabled = false;
+    $("consent-decline").disabled = status.consent === "denied";
+  }
 }
 
 async function toggleTray() {
   if (!state.tray) return;
   try {
     applyTray(await api("/api/tray", { method: "POST", body: { paused: !state.tray.paused } }));
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function controlConsent(decision) {
+  try {
+    const status = await api("/api/consent", { method: "POST", body: { decision } });
+    applyTray(status);
+    toast(decision === "grant" ? "记录授权已保存" : "已拒绝记录，未启动后台采集");
+    await refreshStats();
   } catch (error) {
     toast(error.message, true);
   }
@@ -636,9 +682,13 @@ async function deleteSelected() {
   const item = state.selected;
   if (!item) return;
   if (!window.confirm("确认删除所选记录及其派生文本和待处理项？")) return;
+  if (!window.confirm("再次确认：删除后无法恢复，是否继续？")) return;
   const filter = { from: item.observed_at, to: item.observed_at };
   try {
-    const report = await api("/api/delete", { method: "POST", body: { filter, confirm: true } });
+    const report = await api("/api/delete", {
+      method: "POST",
+      body: { filter, confirm: true, second_confirmation: true },
+    });
     clearSelection();
     await refreshStats();
     await loadTimeline();
@@ -696,6 +746,8 @@ function bindEvents() {
   $("ocr-toggle").addEventListener("click", () => controlOcr(state.ocr?.enabled ? "disable" : "enable"));
   $("ocr-cancel").addEventListener("click", () => controlOcr("cancel"));
   $("tray-pause").addEventListener("click", toggleTray);
+  $("consent-grant").addEventListener("click", () => controlConsent("grant"));
+  $("consent-decline").addEventListener("click", () => controlConsent("decline"));
   $("close-window").addEventListener("click", closeWindow);
   document.addEventListener("keydown", (event) => {
     if (event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {

@@ -497,8 +497,28 @@ dd { margin: 0; font-size: 12px; overflow-wrap: anywhere; line-height: 18px; }
   font-size: 12px;
 }
 .text-button:hover { background: var(--surface-2); border-color: var(--line-strong); }
+.text-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.text-button.primary:hover { background: var(--accent); border-color: var(--accent); filter: brightness(1.08); }
 .text-button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
 .text-button.danger:hover { background: var(--danger-soft); border-color: var(--danger); }
+.text-button:disabled { opacity: 0.5; cursor: default; pointer-events: none; }
+
+.consent-panel {
+  min-height: 50px;
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  background: var(--blue-soft);
+  border-top: 1px solid var(--line-strong);
+  flex: 0 0 auto;
+}
+.consent-panel[hidden] { display: none; }
+.consent-copy { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
+.consent-copy strong { color: var(--ink); font-size: 12px; }
+.consent-copy span { color: var(--ink-2); font-size: 11px; }
+.consent-actions { display: flex; align-items: center; flex: 0 0 auto; gap: 8px; }
 
 .statusbar {
   min-height: 58px;
@@ -566,6 +586,7 @@ dd { margin: 0; font-size: 12px; overflow-wrap: anywhere; line-height: 18px; }
   .compare-grid { grid-template-columns: 1fr 1fr; }
   .visual-panel { border-right: 1px solid var(--line); border-bottom: 0; }
   .statusbar { flex-wrap: wrap; }
+  .consent-panel { align-items: flex-start; flex-wrap: wrap; }
   .ocr-copy { width: 230px; }
 }
 @media (max-width: 540px) {
@@ -576,6 +597,8 @@ dd { margin: 0; font-size: 12px; overflow-wrap: anywhere; line-height: 18px; }
   .ocr-cluster { min-width: 0; width: 100%; }
   .ocr-copy { flex: 1; width: auto; }
   .runtime-stats { justify-content: flex-start; }
+  .consent-panel { padding-left: 10px; padding-right: 10px; }
+  .consent-actions { width: 100%; justify-content: flex-end; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; scroll-behavior: auto !important; }

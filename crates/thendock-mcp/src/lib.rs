@@ -38,7 +38,7 @@ pub use grants::{parse_permission, scope_name, AccessController, GrantRegistry, 
 pub use mcp::{McpServer, McpServerConfig};
 pub use memory_store::{MemoryBlobStore, MemoryContextStore};
 pub use pending::{PendingHandle, PendingKind, PendingRegistry};
-pub use query_service::{ContextCatalog, EvidencePayload, QueryService};
+pub use query_service::{ContextCatalog, EvidenceAccess, EvidencePayload, QueryService};
 pub use restore_service::{
     ConfirmRestoreRequest, DeleteHistoryRequest, PreviewRestoreRequest, RestoreBackend,
     RestoreConfirmationResult, RestorePreview,

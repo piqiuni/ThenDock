@@ -1,0 +1,12 @@
+{
+  "name": "thendock-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pinned browser tooling for isolated ThenDock verification",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "playwright-core": "1.56.1"
+  }
+}
