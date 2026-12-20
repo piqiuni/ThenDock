@@ -1347,6 +1347,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "thendock-restore"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thendock-core",
+]
+
+[[package]]
 name = "thendock-store"
 version = "0.1.0"
 dependencies = [
