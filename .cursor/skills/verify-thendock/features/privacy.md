@@ -81,6 +81,10 @@ The focused tests verify:
   tick/runtime counters unchanged. A new `granted` transition starts once; a
   manual pause is not undone by repeated reads or new `granted` saves. Restart
   after denial creates no tasks.
+- Two high-frequency readers contend with 64 explicit consent transitions
+  on the real Windows encrypted file. Every write must complete without
+  `Access is denied`, every observed snapshot must belong to a saved transition,
+  and no reader may observe corruption or state regression.
 - A synthetic two-display sequence switches active display, flips a sensitive
   window to visibility `unknown`, locks and pauses. Masked original PNG,
   thumbnail, OCR input, metadata and serialized gaps contain no sentinel;
@@ -97,13 +101,14 @@ The focused tests verify:
 |---|---|---|
 | Consent startup matrix, persistence, corruption and CLI/UI entries | `PASS` | Synthetic production binaries and temporary encrypted stores |
 | Two-runtime cross-store consent reconciliation and manual-pause guard | `PASS` | Two independent production `AppRuntime` objects, encrypted consent/store files, synthetic scheduler hooks |
+| High-contention consent reads/writes and Windows atomic replace bounds | `PASS` | Two concurrent readers, 64 transitions, real held-file failure and 20 repeated rounds; synthetic scheduler hooks |
 | Controller resume guard, revoke and scheduler non-creation | `PASS` | Synthetic controller, fake clock and scheduler hooks |
 | Activity lock/pause/idle gaps and continuous switch metadata | `PASS` | Synthetic activity engine, clock and store |
 | Dual display, switch, unknown, lock, pause, mask-before-derivatives | `PASS` | Synthetic frames, encrypted blobs and in-memory metadata sink |
 | Existing pause/resume/OCR/search UI unit suites | `PASS` | Isolated UI server and synthetic stores |
 | Resource-governor recovery preserves a user-disabled module | `PASS` | Synthetic policy clock and signals |
 | Playwright `privacy.cjs`: explicit refusal/grant, pause/resume, desktop/mobile | `PASS` | Isolated Edge, `--no-runtime`, synthetic data; scratch cleaned |
-| Complete Rust workspace/all targets | `PASS` | Synthetic unit/integration suites; one explicit long benchmark remains ignored |
+| Complete Rust workspace/all targets | `PASS` | Three consecutive clean rounds; one explicit long benchmark remains ignored |
 | Project skill search smoke | `FAIL` | Shared baseline UTC/default-date defect tracked by A01; run reported `cleaned: true` |
 | Real Windows record/search/image/restart and lock-screen behavior | `BLOCKED` | No separate authorization for real desktop capture |
 
