@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, TransactionBehavior};
+use thendock_capture::thumbnail_blob_id;
 use thendock_core::{
     BlobStore, CoreResult, DeleteFilter, DeleteReport, Gap, Observation, VisualEvidence,
     WorkspaceSnapshot,
@@ -194,20 +195,26 @@ pub(super) fn cleanup_removed_blobs(
     connection: &Connection,
     cipher: &FieldCipher,
     blobs: Option<&dyn BlobStore>,
-    mut candidates: BTreeSet<String>,
+    removed_blob_ids: BTreeSet<String>,
 ) -> CoreResult<()> {
     let Some(blobs) = blobs else {
         return Ok(());
     };
-    if candidates.is_empty() {
+    if removed_blob_ids.is_empty() {
         return Ok(());
+    }
+    let mut candidates = BTreeSet::new();
+    for blob_id in removed_blob_ids {
+        candidates.insert(thumbnail_blob_id(&blob_id));
+        candidates.insert(blob_id);
     }
     scan_records::<VisualEvidence, _>(connection, cipher, |evidence| {
         candidates.remove(&evidence.blob_id);
+        candidates.remove(&thumbnail_blob_id(&evidence.blob_id));
         Ok(!candidates.is_empty())
     })?;
-    for blob_id in candidates {
-        blobs.delete(&blob_id)?;
+    for id in candidates {
+        blobs.delete(&id)?;
     }
     Ok(())
 }

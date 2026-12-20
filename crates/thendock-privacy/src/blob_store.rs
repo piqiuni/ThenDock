@@ -74,6 +74,43 @@ impl BlobStore for EncryptedBlobStore {
     }
 }
 
+impl EncryptedBlobStore {
+    /// Lists top-level encrypted blob identifiers without reading or decrypting
+    /// file contents. Invalid names and non-regular entries are ignored.
+    pub fn list_ids(&self) -> CoreResult<Vec<String>> {
+        self.keys.current_key()?;
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_file()
+                || path.extension().and_then(|value| value.to_str()) != Some("tdf")
+            {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Ok(bytes) = hex::decode(stem) else {
+                continue;
+            };
+            let Ok(id) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if validate_id(&id, "blob_id").is_ok() {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+}
+
 pub(crate) fn validate_id(id: &str, field: &str) -> CoreResult<()> {
     let valid = !id.is_empty()
         && id.len() <= 128

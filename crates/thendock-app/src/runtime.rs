@@ -36,7 +36,9 @@ use crate::doctor::{
 use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 use crate::keyring;
-use crate::runtime_support::{build_production_scheduler, ProductionRuntimeDependencies};
+use crate::runtime_support::{
+    build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
+};
 use crate::scheduler::{RuntimeScheduler, RuntimeSchedulerError, RuntimeSchedulerStatus};
 
 pub struct AppRuntime {
@@ -148,7 +150,7 @@ impl AppRuntime {
             ProductionRuntimeDependencies {
                 clock: clock.clone(),
                 store: store.clone(),
-                blobs: blob_trait,
+                blobs: blobs.clone(),
                 recording: recording.clone(),
                 consent_store: consent_store.clone(),
                 policy: policy.clone(),
@@ -195,6 +197,11 @@ impl AppRuntime {
     }
 
     pub fn blobs(&self) -> Arc<dyn BlobStore> {
+        self.blobs.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encrypted_blobs(&self) -> Arc<EncryptedBlobStore> {
         self.blobs.clone()
     }
 
@@ -313,9 +320,13 @@ impl AppRuntime {
     }
 
     pub fn purge_expired(&self) -> Result<thendock_core::DeleteReport> {
-        self.lifecycle
-            .purge_expired(self.clock.now())
-            .context("retention purge failed")
+        purge_expired_and_reconcile_blobs(
+            &self.store,
+            &self.blobs,
+            &self.lifecycle,
+            self.clock.now(),
+        )
+        .context("retention purge failed")
     }
 
     pub fn doctor(&self) -> Result<DoctorReport> {

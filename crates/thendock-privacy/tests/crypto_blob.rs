@@ -70,9 +70,18 @@ fn unlocked_provider(passphrase: &str) -> Arc<PassphraseKeyProvider> {
 }
 
 fn assert_directory_has_no_secret(root: &std::path::Path, secret: &[u8]) {
-    for entry in std::fs::read_dir(root).unwrap() {
-        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
-        assert!(!bytes.windows(secret.len()).any(|window| window == secret));
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                assert!(!bytes.windows(secret.len()).any(|window| window == secret));
+            }
+        }
     }
 }
 
@@ -128,15 +137,25 @@ fn encrypted_blob_store_requires_key_and_hides_plaintext_on_disk() {
     provider.unlock(passphrase).unwrap();
     store.put("shot-001", SECRET).unwrap();
     assert!(store.exists("shot-001").unwrap());
+    assert_eq!(store.list_ids().unwrap(), vec!["shot-001"]);
     assert_directory_has_no_secret(&root, SECRET);
     assert_eq!(store.get("shot-001").unwrap(), SECRET);
     let replacement = b"SYNTHETIC-REPLACEMENT-73";
     store.put("shot-001", replacement).unwrap();
     assert_eq!(store.get("shot-001").unwrap(), replacement);
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::write(root.join("not-hex.tdf"), b"synthetic-unmanaged").unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("shot-002.tdf"), b"synthetic-nested").unwrap();
+    assert_eq!(store.list_ids().unwrap(), vec!["shot-001"]);
     provider.lock();
     assert!(matches!(
         store.get("shot-001"),
+        Err(CoreError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        store.list_ids(),
         Err(CoreError::PermissionDenied(_))
     ));
     assert!(store.exists("shot-001").unwrap());
@@ -144,10 +163,13 @@ fn encrypted_blob_store_requires_key_and_hides_plaintext_on_disk() {
     assert_directory_has_no_secret(&root, replacement);
     let blob_path = std::fs::read_dir(&root)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension().and_then(|value| value.to_str()) == Some("tdf")
+                && path.file_stem().and_then(|value| value.to_str()) != Some("not-hex")
+        })
+        .unwrap();
     let mut tampered = std::fs::read(&blob_path).unwrap();
     *tampered.last_mut().unwrap() ^= 0x01;
     std::fs::write(&blob_path, tampered).unwrap();
@@ -155,8 +177,10 @@ fn encrypted_blob_store_requires_key_and_hides_plaintext_on_disk() {
         store.get("shot-001"),
         Err(CoreError::PermissionDenied(_))
     ));
+    assert_eq!(store.list_ids().unwrap(), vec!["shot-001"]);
     store.delete("shot-001").unwrap();
     assert!(!store.exists("shot-001").unwrap());
+    assert!(store.list_ids().unwrap().is_empty());
     store.delete("shot-001").unwrap();
     store.put("shot-001", SECRET).unwrap();
     let wrong = unlocked_provider("different synthetic passphrase");
