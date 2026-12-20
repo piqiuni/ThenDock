@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "quick": [
+      "search"
+    ],
+    "ci": [
+      "search",
+      "local-date"
+    ]
+  },
+  "required_features": [
+    "search",
+    "local-date"
+  ],
+  "features": {
+    "search": {
+      "runner": "features/search.cjs",
+      "synthetic": true
+    },
+    "local-date": {
+      "runner": "features/local-date.cjs",
+      "synthetic": true
+    }
+  }
+}

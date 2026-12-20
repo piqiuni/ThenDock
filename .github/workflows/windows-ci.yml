@@ -38,6 +38,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install Node 22 for verification tooling
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
         with:
@@ -65,6 +70,18 @@ jobs:
         shell: pwsh
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run required isolated UI verification
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run isolated Edge verification and harness negative tests
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-verify.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows Beta package

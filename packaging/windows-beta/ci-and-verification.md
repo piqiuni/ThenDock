@@ -11,11 +11,19 @@
 1. `cargo fmt --all -- --check`
 2. `cargo test --workspace --all-targets --locked`
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-4. `pwsh -NoProfile -File scripts/build-windows-beta.ps1`
-5. 对生成的 zip 运行 `scripts/verify-windows-beta-package.ps1`
-6. 运行 `scripts/test-windows-beta-package-verifier.ps1 -PackageZipPath <真实生成包>`
+4. `pwsh -NoProfile -File scripts/verify.ps1 -Mode CI`
+5. `pwsh -NoProfile -File scripts/test-verify.ps1`
+6. `pwsh -NoProfile -File scripts/build-windows-beta.ps1`
+7. 对生成的 zip 运行 `scripts/verify-windows-beta-package.ps1`
+8. 运行 `scripts/test-windows-beta-package-verifier.ps1 -PackageZipPath <真实生成包>`
 
-Cargo 缓存可选，键包含 `Cargo.lock` 的哈希。
+工作流固定 Node 22，并让验证入口从 `tests/e2e/package-lock.json` 安装
+`playwright-core@1.56.1`。该开发依赖位于忽略目录，不进入发布包。第 4 步运行
+CI 必测的 UTC 搜索与 `Asia/Shanghai` 本地日期/UTC 边界闭环；第 5 步同时启动
+两次正常搜索和一次模拟启动失败，使用本机 Edge、独立浏览器配置和
+`--no-runtime`，核对进程归属、报告、清理与缺必测项非零退出。
+
+Cargo 与 npm 缓存可选；Cargo 缓存键包含 `Cargo.lock` 的哈希。
 
 ## 包验证器检查项
 
@@ -46,6 +54,12 @@ pwsh -NoProfile -File scripts/test-windows-beta-package-verifier.ps1 `
 
 ## 不等于 Beta 验收
 
-Windows runner 自动通过只证明：当前提交的格式、测试、Clippy、可复现打包接线、zip/清单完整性、构建元数据与临时目录 `doctor` 冒烟可用。
+Windows runner 自动通过只证明：当前提交的格式、测试、Clippy、合成搜索与验证
+隔离负例、可复现打包接线、zip/清单完整性、构建元数据与临时目录 `doctor`
+冒烟可用。
 
-它不证明也不替代：真实显示与采集、UI 交互、真实第三方应用重开/定位、连续 8 小时办公、资源预算实测、安装器执行、干净 Windows 11 安装/卸载或人工证据。未在 GitHub 实际触发的 workflow 也仍只是可运行配置；相关缺口继续按 `capability-matrix.md` 与 `clean-windows11-acceptance-checklist.md` 保持“未实测（未达标）”。
+它不证明也不替代：真实显示与采集、真实第三方应用重开/定位、连续 8 小时
+办公、资源预算实测、安装器执行、干净 Windows 11 安装/卸载或人工证据。未在
+GitHub 实际触发的 workflow 也仍只是可运行配置；相关缺口继续按
+`capability-matrix.md` 与 `clean-windows11-acceptance-checklist.md` 保持“未实测
+（未达标）”。

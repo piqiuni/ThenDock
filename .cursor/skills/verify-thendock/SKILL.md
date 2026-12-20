@@ -9,15 +9,23 @@ user browser, personal history or Agent store. No live recording or restore exec
 
 ## Launch
 
-Requires Git, Rust MSVC, Node 22+, npm and installed Edge. Once per checkout:
+Requires Git, Rust MSVC, Node 22+, npm and installed Edge. The unified entry
+installs the pinned `playwright-core` dependency from
+`tests/e2e/package-lock.json`; it stays outside the Windows Beta package.
 
 ```powershell
-npm install --prefix ./artifacts/verify-tools --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+pwsh -NoProfile -File scripts/verify.ps1 -Mode Quick
+pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
+pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature search
 ```
 
-Run the self-contained search smoke:
+`Quick` is the developer search subset, `CI` requires the manifest's search and
+`Asia/Shanghai` local-date coverage, and `Feature` chooses a single indexed
+journey. Missing required runners and failed steps exit nonzero. The direct
+search wrapper uses the same shared harness:
 
 ```powershell
+npm ci --prefix ./tests/e2e --ignore-scripts --no-audit --no-fund
 node .cursor/skills/verify-thendock/scripts/search.cjs
 ```
 
@@ -47,21 +55,28 @@ cargo test --locked -p thendock-app --test beta_app production_binaries_share_en
 
 ## Evidence
 
-Check exit 0, `PASS`, `cleaned: true`, unchanged record counts, both PNGs and
-ARIA text in the printed `artifacts/verification/<uuid>/` alongside `report.json`.
-Report the revision, action, observed state and independent readback per entry.
-Only synthetic artifacts may be shared after review. Never publish keys, paths,
-raw stores or private screenshots. This is not native, release or resource evidence.
+Check exit 0, the printed `PASS`, unchanged record counts and retained evidence
+under `artifacts/verification/<uuid>/`. Unified runs contain aggregate
+`report.json` and `report.md` plus `<feature>/report.json`, both PNGs and ARIA
+text. Feature runs must identify `thendock.verification_feature`; suite runs
+must identify `thendock.verification_suite`. Report the revision, action,
+observed state and independent readback per entry. Only synthetic artifacts may
+be shared after review. Never publish keys, paths, raw stores or private
+screenshots. This is not native, release or resource evidence.
 
 ## Cleanup
 
-The helper closes its browser, stops only its child and removes its verified
-`tmp/verify-<uuid>` directory even on assertion failures. Do not delete evidence.
-On interruption wait for the bounded server to exit, verify ownership and inspect
-that exact scratch path. Report residue or policy blocks; never kill by name.
+The harness closes only its fresh Edge profile, stops only its child handle and
+removes only its verified `tmp/verify-<uuid>[-<feature>]` directory even on
+assertion failures. Evidence is outside scratch and is retained. On interruption
+wait for the bounded server to exit, verify ownership and inspect that exact
+scratch path. Report residue or policy blocks; never kill by name.
 
 ## Helpers
 
-[search.cjs](scripts/search.cjs) owns the full run above. Its temporary test
-passphrase and fast test KDF are for synthetic input only. Do not use this
+[search.cjs](scripts/search.cjs) is a compatibility wrapper over
+[`tests/e2e/features/search.cjs`](../../../tests/e2e/features/search.cjs).
+The shared lifecycle and report contract live in
+[`tests/e2e/README.md`](../../../tests/e2e/README.md). Temporary test
+passphrases and the fast test KDF are for synthetic input only. Do not use this
 run for encryption performance measurements or as proof of graceful shutdown.
