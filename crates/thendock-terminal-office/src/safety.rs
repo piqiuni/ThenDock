@@ -84,7 +84,7 @@ fn looks_credential_bearing(value: &str) -> bool {
             return true;
         }
     }
-    if let Some(index) = value.find(|ch| matches!(ch, '?' | '#')) {
+    if let Some(index) = value.find(['?', '#']) {
         for pair in value[index + 1..].split(['&', ';', '#']) {
             let key = pair
                 .split_once('=')
