@@ -10,6 +10,7 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Settings](settings.md): theme selection and reload.
 - [Privacy](privacy.md): pause controls and negative capture checks.
 - [Restore](restore.md): preview boundaries; no external launches.
+- [Storage lifecycle](storage.md): synthetic migration, retention and blob cleanup.
 
 Record PASS, FAIL, BLOCKED, SKIPPED or NOT_IMPLEMENTED per path. Missing required
 fixture data fails the journey; document it in Gotchas. A blocked environment

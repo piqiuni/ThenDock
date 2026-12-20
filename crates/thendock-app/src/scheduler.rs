@@ -1029,7 +1029,7 @@ mod tests {
         ProviderSample, WorkspaceState,
     };
     use thendock_core::{
-        Capabilities, ContextStore, Observation, SearchQuery, SourceKind, SourceRef,
+        Capabilities, ContextStore, Observation, SearchQuery, SourceKind, SourceRef, StoreStats,
         SyntheticScene, VisualEvidence,
     };
     use thendock_privacy::{LifecycleService, NoopPendingTasks};
@@ -1648,9 +1648,7 @@ mod tests {
         assert_eq!(capture.stops.load(Ordering::SeqCst), 1);
     }
 
-    fn retention_scene(now: Timestamp) -> (SyntheticScene, Timestamp, Timestamp) {
-        let old = now - ChronoDuration::days(31);
-        let fresh = now - ChronoDuration::days(29);
+    fn retention_scene(now: Timestamp) -> SyntheticScene {
         let observation = |id: &str, at: Timestamp, secret: &str| Observation {
             id: id.to_owned(),
             device_id: "synthetic-device".to_owned(),
@@ -1684,39 +1682,107 @@ mod tests {
             ocr_text: Some(format!("derived-{id}")),
             related_observation_ids: Vec::new(),
         };
-        (
-            SyntheticScene {
-                schema_version: 1,
-                observations: vec![
-                    observation("obs-old", old, "OLD-RETENTION-SECRET"),
-                    observation("obs-fresh", fresh, "FRESH-RETENTION-SECRET"),
-                ],
-                snapshots: Vec::new(),
-                visual_evidence: vec![
-                    evidence("ve-old", old, "blob-old"),
-                    evidence("ve-fresh", fresh, "blob-fresh"),
-                ],
-                gaps: Vec::new(),
-            },
-            old,
-            fresh,
-        )
+        SyntheticScene {
+            schema_version: 1,
+            observations: vec![
+                observation(
+                    "obs-old",
+                    now - ChronoDuration::days(31),
+                    "OLD-RETENTION-SECRET",
+                ),
+                observation(
+                    "obs-boundary30",
+                    now - ChronoDuration::days(30),
+                    "BOUNDARY30-SECRET",
+                ),
+                observation(
+                    "obs-fresh",
+                    now - ChronoDuration::hours(1),
+                    "FRESH-RETENTION-SECRET",
+                ),
+                observation(
+                    "obs-shared-old",
+                    now - ChronoDuration::days(8),
+                    "SHARED-OLD-SECRET",
+                ),
+                observation(
+                    "obs-shared-fresh",
+                    now - ChronoDuration::hours(1),
+                    "SHARED-FRESH-SECRET",
+                ),
+                observation(
+                    "obs-unique-old",
+                    now - ChronoDuration::days(8),
+                    "UNIQUE-OLD-SECRET",
+                ),
+                observation(
+                    "obs-boundary7",
+                    now - ChronoDuration::days(7),
+                    "BOUNDARY7-SECRET",
+                ),
+                observation("obs-keep6", now - ChronoDuration::days(6), "KEEP6-SECRET"),
+            ],
+            snapshots: Vec::new(),
+            visual_evidence: vec![
+                evidence("ve-old", now - ChronoDuration::days(31), "blob-old"),
+                evidence(
+                    "ve-boundary30",
+                    now - ChronoDuration::days(30),
+                    "blob-boundary30",
+                ),
+                evidence("ve-fresh", now - ChronoDuration::hours(1), "blob-fresh"),
+                evidence(
+                    "ve-shared-old",
+                    now - ChronoDuration::days(8),
+                    "blob-shared",
+                ),
+                evidence(
+                    "ve-shared-fresh",
+                    now - ChronoDuration::hours(1),
+                    "blob-shared",
+                ),
+                evidence(
+                    "ve-unique-old",
+                    now - ChronoDuration::days(8),
+                    "blob-unique",
+                ),
+                evidence(
+                    "ve-boundary7",
+                    now - ChronoDuration::days(7),
+                    "blob-boundary7",
+                ),
+                evidence("ve-keep6", now - ChronoDuration::days(6), "blob-keep6"),
+            ],
+            gaps: Vec::new(),
+        }
     }
 
     #[test]
-    fn scheduled_retention_purges_records_indexes_and_associated_blobs() {
+    fn scheduled_retention_reconciles_boundaries_custom_policy_shared_blobs_and_restart() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let config = AppConfig::isolated(temp.path().join("data"))
             .with_passphrase("synthetic-retention-passphrase", true);
         let runtime = AppRuntime::open(config.clone()).expect("open runtime");
         let now = t0();
-        let (scene, _old, _fresh) = retention_scene(now);
+        let scene = retention_scene(now);
         runtime.store().import_scene(&scene).expect("import scene");
         for blob_id in [
             "blob-old",
             "blob-old-thumb",
+            "blob-boundary30",
+            "blob-boundary30-thumb",
             "blob-fresh",
             "blob-fresh-thumb",
+            "blob-shared",
+            "blob-shared-thumb",
+            "blob-unique",
+            "blob-unique-thumb",
+            "blob-boundary7",
+            "blob-boundary7-thumb",
+            "blob-keep6",
+            "blob-keep6-thumb",
+            "orphan-main",
+            "orphan-main-thumb",
         ] {
             runtime
                 .blobs()
@@ -1732,8 +1798,8 @@ mod tests {
         );
         let retention = Arc::new(StoreLifecycleRetention::new(
             runtime.store(),
-            runtime.blobs(),
-            lifecycle,
+            runtime.encrypted_blobs(),
+            lifecycle.clone(),
         ));
         let recording = Arc::new(RecordingController::with_clock(clock.clone()));
         let activity = Arc::new(ActivityState::default());
@@ -1770,20 +1836,29 @@ mod tests {
             scheduler.status().retention.runs >= 1 && scheduler.status().last_purge.is_some()
         });
         let report = scheduler.status().last_purge.expect("purge report");
-        assert_eq!(report.observations, 1);
-        assert_eq!(report.visual_evidence, 1);
-        assert!(report.derived_items >= 2);
-        assert_eq!(runtime.store().stats().expect("stats").observations, 1);
-        assert_eq!(runtime.store().stats().expect("stats").visual_evidence, 1);
-        let old_search = runtime
-            .store()
-            .search(&SearchQuery {
-                text: Some("OLD-RETENTION-SECRET".to_owned()),
-                ..SearchQuery::default()
-            })
-            .expect("search old");
-        assert!(old_search.observations.is_empty());
-        assert!(old_search.visual_evidence.is_empty());
+        assert_eq!(report.observations, 2);
+        assert_eq!(report.visual_evidence, 2);
+        assert!(report.derived_items >= 4);
+        assert_eq!(
+            runtime.store().stats().expect("stats"),
+            StoreStats {
+                observations: 6,
+                snapshots: 0,
+                visual_evidence: 6,
+                gaps: 0,
+            }
+        );
+        for secret in ["OLD-RETENTION-SECRET", "BOUNDARY30-SECRET"] {
+            let result = runtime
+                .store()
+                .search(&SearchQuery {
+                    text: Some(secret.to_owned()),
+                    ..SearchQuery::default()
+                })
+                .expect("search default boundary");
+            assert!(result.observations.is_empty(), "{secret}");
+            assert!(result.visual_evidence.is_empty(), "{secret}");
+        }
         let fresh_search = runtime
             .store()
             .search(&SearchQuery {
@@ -1792,10 +1867,85 @@ mod tests {
             })
             .expect("search fresh");
         assert_eq!(fresh_search.observations.len(), 1);
-        assert!(!runtime.blobs().exists("blob-old").expect("exists"));
-        assert!(!runtime.blobs().exists("blob-old-thumb").expect("exists"));
-        assert!(runtime.blobs().exists("blob-fresh").expect("exists"));
-        assert!(runtime.blobs().exists("blob-fresh-thumb").expect("exists"));
+        for missing in ["blob-old", "blob-boundary30", "orphan-main"] {
+            assert!(
+                !runtime.blobs().exists(missing).expect("exists"),
+                "{missing}"
+            );
+            assert!(
+                !runtime
+                    .blobs()
+                    .exists(&format!("{missing}-thumb"))
+                    .expect("thumbnail exists"),
+                "{missing}-thumb"
+            );
+        }
+        let first_blob_ids = runtime.encrypted_blobs().list_ids().expect("list blobs");
+        assert!(first_blob_ids.contains(&"blob-shared".to_owned()));
+        assert!(first_blob_ids.contains(&"blob-shared-thumb".to_owned()));
+        assert!(!first_blob_ids.contains(&"orphan-main".to_owned()));
+        assert!(!first_blob_ids.contains(&"orphan-main-thumb".to_owned()));
+
+        lifecycle
+            .set_retention_days(7)
+            .expect("set custom retention policy");
+        clock.advance(ChronoDuration::hours(1));
+        wait_until("custom scheduled purge", || {
+            scheduler.status().retention.runs >= 2
+        });
+        assert_eq!(
+            runtime.store().stats().expect("stats after custom purge"),
+            StoreStats {
+                observations: 3,
+                snapshots: 0,
+                visual_evidence: 3,
+                gaps: 0,
+            }
+        );
+        for secret in ["SHARED-OLD-SECRET", "UNIQUE-OLD-SECRET", "BOUNDARY7-SECRET"] {
+            let result = runtime
+                .store()
+                .search(&SearchQuery {
+                    text: Some(secret.to_owned()),
+                    ..SearchQuery::default()
+                })
+                .expect("search custom boundary");
+            assert!(result.observations.is_empty(), "{secret}");
+            assert!(result.visual_evidence.is_empty(), "{secret}");
+        }
+        for kept in [
+            "blob-fresh",
+            "blob-fresh-thumb",
+            "blob-shared",
+            "blob-shared-thumb",
+            "blob-keep6",
+            "blob-keep6-thumb",
+        ] {
+            assert!(runtime.blobs().exists(kept).expect("exists"), "{kept}");
+        }
+        for removed in [
+            "blob-unique",
+            "blob-unique-thumb",
+            "blob-boundary7",
+            "blob-boundary7-thumb",
+        ] {
+            assert!(
+                !runtime.blobs().exists(removed).expect("exists"),
+                "{removed}"
+            );
+        }
+        let expected_blob_ids = runtime.encrypted_blobs().list_ids().expect("list blobs");
+        assert_eq!(
+            expected_blob_ids,
+            vec![
+                "blob-fresh",
+                "blob-fresh-thumb",
+                "blob-keep6",
+                "blob-keep6-thumb",
+                "blob-shared",
+                "blob-shared-thumb",
+            ]
+        );
         let connection = rusqlite::Connection::open(runtime.store().path()).expect("sqlite");
         let rows: i64 = connection
             .query_row(
@@ -1804,7 +1954,47 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("row count");
-        assert_eq!(rows, 2);
+        assert_eq!(rows, 6);
+        drop(connection);
         scheduler.stop().expect("stop");
+        drop(scheduler);
+        drop(runtime);
+
+        let restarted = AppRuntime::open(config).expect("restart runtime");
+        assert_eq!(
+            restarted.store().stats().expect("restart stats"),
+            StoreStats {
+                observations: 3,
+                snapshots: 0,
+                visual_evidence: 3,
+                gaps: 0,
+            }
+        );
+        assert_eq!(
+            restarted
+                .encrypted_blobs()
+                .list_ids()
+                .expect("restart blobs"),
+            expected_blob_ids
+        );
+        let restarted_search = restarted
+            .store()
+            .search(&SearchQuery {
+                text: Some("KEEP6-SECRET".to_owned()),
+                ..SearchQuery::default()
+            })
+            .expect("search after restart");
+        assert_eq!(restarted_search.observations.len(), 1);
+        assert_eq!(restarted_search.observations[0].observation.id, "obs-keep6");
+        let deleted = restarted
+            .store()
+            .search(&SearchQuery {
+                text: Some("UNIQUE-OLD-SECRET".to_owned()),
+                ..SearchQuery::default()
+            })
+            .expect("search deleted after restart");
+        assert!(deleted.observations.is_empty());
+        assert!(deleted.visual_evidence.is_empty());
+        drop(restarted);
     }
 }
