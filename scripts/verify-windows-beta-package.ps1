@@ -597,7 +597,7 @@ function Test-DoctorReport {
         $null -eq $report.metadata.PSObject.Properties['schema_version'] -or
         (-not ($report.metadata.schema_version -is [int] -or
             $report.metadata.schema_version -is [long])) -or
-        [long]$report.metadata.schema_version -ne 1) {
+        [long]$report.metadata.schema_version -ne 2) {
         Fail-Verification 'doctor_report_unhealthy' 'Packaged doctor report did not pass expected checks.'
     }
     $expectedDataDir = [IO.Path]::TrimEndingDirectorySeparator(
@@ -613,7 +613,7 @@ function Test-DoctorReport {
         status = 'ok'
         key_provider = 'passphrase-argon2id'
         key_unlocked = $true
-        schema_version = 1
+        schema_version = 2
     }
 }
 

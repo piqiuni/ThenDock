@@ -131,7 +131,7 @@ try {
             throw "Packaged thendock.exe doctor failed with exit code $LASTEXITCODE"
         }
         $doctor = ($doctorLines -join "`n") | ConvertFrom-Json
-        if ($doctor.status -ne 'ok' -or $doctor.metadata.schema_version -ne 1) {
+        if ($doctor.status -ne 'ok' -or $doctor.metadata.schema_version -ne 2) {
             throw 'Packaged thendock.exe doctor returned an unhealthy report.'
         }
     }

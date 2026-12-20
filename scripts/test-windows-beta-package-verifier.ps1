@@ -244,7 +244,7 @@ try {
     Assert-Test ($positive.manifest_entries_verified -eq 11) 'manifest entry count'
     Assert-Test ($positive.checksum_file_verified -eq $true) 'checksum verification flag'
     Assert-Test ($positive.doctor.status -ceq 'ok') 'isolated doctor status'
-    Assert-Test ($positive.doctor.schema_version -eq 1) 'isolated doctor schema'
+Assert-Test ($positive.doctor.schema_version -eq 2) 'isolated doctor schema'
     Assert-Test ($positive.not_full_beta_acceptance -eq $true) 'acceptance disclaimer'
     Assert-Test (@($positive.limitations).Count -ge 2) 'limitations missing'
 
