@@ -1,6 +1,6 @@
 # `thendock-ui`
 
-Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权查询与静态 UI，默认仅绑定 `127.0.0.1:0`，并使用合成演示数据。
+Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权查询与静态 UI，默认仅绑定 `127.0.0.1:0`。生产 UI 入口是 `thendock.exe ui`（由 `thendock-app` 装配加密存储、共享授权与 `ApplicationService`）；本 crate 的 `UiService::demo()` 只供合成测试。
 
 ## 功能
 
@@ -16,5 +16,5 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 
 ## 未实测限制
 
-- 当前可执行文件只加载合成演示服务，生产采集、加密存储和真实托盘仍须通过共享应用服务接入。
+- 本 crate 不再提供独立的演示可执行文件；生产应使用 `thendock.exe ui`。真实采集、OCR worker 与原生 Windows 托盘仍未接通。
 - 未在真实 Windows 11 桌面与多显示器环境验收全局快捷键、托盘图标和真实截图。

@@ -2,7 +2,7 @@
 
 > Return to where you left off. 找到上次停下的地方，接着做。
 
-ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust 实现。目前已有可运行的本地工作上下文存储与 CLI（合成数据、离线验证）；真实采集、截图落盘、恢复执行、GUI 与 MCP 仍属后续任务。
+ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust 实现。当前已有生产组合根与 `thendock` UI/CLI/MCP 入口、逐条加密的 SQLite 元数据与 blob、隐私生命周期、`doctor` 健康检查，以及预览优先的恢复适配器装配；自动化验收仍只用临时目录与合成数据，真实屏幕/活动采集和第三方应用恢复尚未完成真实 Windows 验收。
 
 想象一下：周五你在改实验代码，周一只记得当时查过一个报错。搜索错误文本，在时间轴上找到周五下午的记录，核对当时打开的网页、VS Code 工作区和 Agent 会话。勾选需要的几项，再恢复到今天的屏幕上。
 
@@ -19,11 +19,11 @@ ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust �
 - [路线图](docs/ROADMAP.md)
 - [公开边界与忽略规则](docs/PUBLICATION.md)
 
-## 本地工作上下文
+## 生产入口与本地工作上下文
 
-已完成 Issue #2 的最小离线闭环：SQLite 持久化、点时刻查询、时间范围与关键词检索、幂等导入和带确认的删除。用法、合成场景格式与查询语义见[本地工作上下文 CLI](docs/LOCAL_CONTEXT.md)。
+`thendock.exe` 是主应用入口，`thendock-cli.exe` 与 `thendock-mcp.exe` 复用同一加密存储、授权与 `ApplicationService`。数据目录通过 `THENDOCK_DATA_DIR` 隔离；Windows 默认用 DPAPI 保护主密钥，也可用 `THENDOCK_PASSPHRASE` 口令模式。用法与边界见 [Windows Beta 打包与验证](packaging/windows-beta/README.md) 和[本地工作上下文](docs/LOCAL_CONTEXT.md)。
 
-该闭环只使用合成数据，不启动真实采集或访问网络；自动化测试在临时目录运行，不读取真实的屏幕、浏览器历史、Agent 会话或本机工作记录。
+自动化测试在临时目录运行，不读取真实的屏幕、浏览器历史、Agent 会话或本机工作记录，也不访问外网。真实采集、截图策略、系统托盘、第三方应用会话检查与恢复执行仍明确列为未接通或未实测能力。
 
 ## 开源状态
 

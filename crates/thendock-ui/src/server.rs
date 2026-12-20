@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thendock_core::{
     AgentGrant, BlobStore, Clock, ContextQuery, ContextResult, ContextStore, CoreError, CoreResult,
-    DeleteFilter, DeleteReport, PermissionScope, PermissionSet, SearchQuery, SearchResult,
-    SourceKind, StoreStats, SystemClock, Timestamp, VisualEvidence,
+    DeleteFilter, DeleteReport, PermissionScope, PermissionSet, Principal, SearchQuery,
+    SearchResult, SourceKind, StoreStats, SystemClock, Timestamp, VisualEvidence,
 };
+use thendock_mcp::{ApplicationService, DeleteHistoryRequest, ServiceError};
 use thiserror::Error;
 
 use crate::{
@@ -94,6 +95,13 @@ pub struct UiService {
     lifecycle: Arc<UiLifecycle>,
     options: UiServerOptions,
     theme: ThemePreference,
+    application: Option<Arc<ApplicationService>>,
+    principal: Option<Principal>,
+    health: Option<Arc<dyn UiHealthProvider>>,
+}
+
+pub trait UiHealthProvider: Send + Sync {
+    fn snapshot(&self) -> serde_json::Value;
 }
 
 impl UiService {
@@ -111,6 +119,9 @@ impl UiService {
             lifecycle,
             options: UiServerOptions::default(),
             theme: ThemePreference::System,
+            application: None,
+            principal: None,
+            health: None,
         }
     }
 
@@ -139,6 +150,64 @@ impl UiService {
     pub fn with_theme(mut self, theme: ThemePreference) -> Self {
         self.theme = theme;
         self
+    }
+
+    pub fn with_application(
+        mut self,
+        application: Arc<ApplicationService>,
+        principal: Principal,
+    ) -> Self {
+        self.application = Some(application);
+        self.principal = Some(principal);
+        self
+    }
+
+    pub fn with_health_provider(mut self, provider: Arc<dyn UiHealthProvider>) -> Self {
+        self.health = Some(provider);
+        self
+    }
+
+    pub fn health_json(&self) -> serde_json::Value {
+        match &self.health {
+            Some(provider) => provider.snapshot(),
+            None => json!({"status": "ok"}),
+        }
+    }
+
+    pub fn current_grant(&self) -> CoreResult<AgentGrant> {
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            let grant = application
+                .access()
+                .store()
+                .get(&principal.id)
+                .map_err(service_to_core)?
+                .ok_or_else(|| {
+                    CoreError::PermissionDenied(format!(
+                        "no grant exists for principal `{}`",
+                        principal.id
+                    ))
+                })?;
+            if grant.revoked {
+                return Err(CoreError::PermissionDenied(format!(
+                    "grant for `{}` is revoked",
+                    principal.id
+                )));
+            }
+            if grant
+                .expires_at
+                .is_some_and(|expiry| expiry <= self.clock.now())
+            {
+                return Err(CoreError::PermissionDenied(format!(
+                    "grant for `{}` is expired",
+                    principal.id
+                )));
+            }
+            Ok(grant)
+        } else {
+            Ok(self.options.access.clone())
+        }
     }
 
     pub fn lifecycle(&self) -> Arc<UiLifecycle> {
@@ -175,6 +244,54 @@ impl UiService {
         grant: &AgentGrant,
     ) -> CoreResult<SearchResult> {
         self.authorized_search(query, grant)
+    }
+
+    pub fn search_for_current(&self, query: &SearchQuery) -> CoreResult<SearchResult> {
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            return application
+                .search(principal, query.clone())
+                .map_err(service_to_core);
+        }
+        let grant = self.current_grant()?;
+        self.authorized_search(query, &grant)
+    }
+
+    pub fn context_for_current(&self, query: &ContextQuery) -> CoreResult<ContextResult> {
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            return application
+                .context_at(principal, query.clone())
+                .map_err(service_to_core);
+        }
+        let grant = self.current_grant()?;
+        self.context_with_grant(query, &grant)
+    }
+
+    pub fn delete_for_current(
+        &self,
+        filter: &DeleteFilter,
+        confirm: bool,
+        second_confirmation: bool,
+    ) -> CoreResult<DeleteReport> {
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            return application
+                .delete_history(
+                    principal,
+                    DeleteHistoryRequest {
+                        filter: filter.clone(),
+                        confirm,
+                        second_confirmation,
+                    },
+                )
+                .map_err(service_to_core);
+        }
+        let grant = self.current_grant()?;
+        self.delete(filter, confirm, &grant)
     }
 
     pub fn authorized_search(
@@ -432,6 +549,8 @@ struct DeleteRequest {
     filter: DeleteFilter,
     #[serde(default)]
     confirm: bool,
+    #[serde(default)]
+    second_confirmation: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -479,8 +598,14 @@ fn asset_response(body: &'static str, content_type: &'static str) -> Response {
         .expect("valid static response")
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({"status": "ok"}))
+async fn health(State(state): State<AppState>) -> Response {
+    let body = state.service.health_json();
+    let status = if body.get("status").and_then(serde_json::Value::as_str) == Some("ok") {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(body)).into_response()
 }
 
 async fn session(State(state): State<AppState>) -> ApiResult<Json<SessionSnapshot>> {
@@ -492,11 +617,7 @@ async fn quick_search(
     Query(params): Query<SearchParams>,
 ) -> ApiResult<Json<SearchResult>> {
     let query = params.into_query(state.service.options.max_limit);
-    Ok(Json(
-        state
-            .service
-            .quick_search(&query, &state.service.options.access)?,
-    ))
+    Ok(Json(state.service.search_for_current(&query)?))
 }
 
 async fn management_search(
@@ -504,10 +625,7 @@ async fn management_search(
     Query(params): Query<SearchParams>,
 ) -> ApiResult<Json<SearchResult>> {
     let query = params.into_query(state.service.options.max_limit);
-    Ok(Json(state.service.management_search(
-        &query,
-        &state.service.options.access,
-    )?))
+    Ok(Json(state.service.search_for_current(&query)?))
 }
 
 async fn timeline(
@@ -521,10 +639,7 @@ async fn context(
     State(state): State<AppState>,
     Query(query): Query<ContextQuery>,
 ) -> ApiResult<Json<ContextResult>> {
-    Ok(Json(state.service.context_with_grant(
-        &query,
-        &state.service.options.access,
-    )?))
+    Ok(Json(state.service.context_for_current(&query)?))
 }
 
 async fn evidence(
@@ -532,10 +647,11 @@ async fn evidence(
     Path(evidence_id): Path<String>,
     Query(params): Query<EvidenceParams>,
 ) -> ApiResult<Json<EvidenceDetail>> {
+    let grant = state.service.current_grant()?;
     Ok(Json(state.service.evidence_detail(
         &evidence_id,
         params.at,
-        &state.service.options.access,
+        &grant,
     )?))
 }
 
@@ -544,10 +660,10 @@ async fn evidence_content(
     Path(evidence_id): Path<String>,
     Query(params): Query<EvidenceParams>,
 ) -> ApiResult<Response> {
-    let (mime_type, bytes) =
-        state
-            .service
-            .evidence_content(&evidence_id, params.at, &state.service.options.access)?;
+    let grant = state.service.current_grant()?;
+    let (mime_type, bytes) = state
+        .service
+        .evidence_content(&evidence_id, params.at, &grant)?;
     let content_type = if mime_type.starts_with("image/")
         && !mime_type.contains('\r')
         && !mime_type.contains('\n')
@@ -573,20 +689,18 @@ async fn ocr_control(
     State(state): State<AppState>,
     Json(request): Json<OcrControlRequest>,
 ) -> ApiResult<Json<OcrStatus>> {
-    Ok(Json(state.service.ocr_control(
-        request.action,
-        &state.service.options.access,
-    )?))
+    let grant = state.service.current_grant()?;
+    Ok(Json(state.service.ocr_control(request.action, &grant)?))
 }
 
 async fn delete(
     State(state): State<AppState>,
     Json(request): Json<DeleteRequest>,
 ) -> ApiResult<Json<DeleteReport>> {
-    Ok(Json(state.service.delete(
+    Ok(Json(state.service.delete_for_current(
         &request.filter,
         request.confirm,
-        &state.service.options.access,
+        request.second_confirmation,
     )?))
 }
 
@@ -598,12 +712,8 @@ async fn tray_control(
     State(state): State<AppState>,
     Json(request): Json<TrayRequest>,
 ) -> ApiResult<Json<TrayStatus>> {
-    if !state
-        .service
-        .options
-        .access
-        .allows(PermissionScope::Manage, state.service.clock.now())
-    {
+    let grant = state.service.current_grant()?;
+    if !grant.allows(PermissionScope::Manage, state.service.clock.now()) {
         return Err(
             CoreError::PermissionDenied("tray control permission is required".to_owned()).into(),
         );
@@ -613,14 +723,21 @@ async fn tray_control(
     Ok(Json(tray.status()))
 }
 
-async fn close_window(State(state): State<AppState>) -> Json<serde_json::Value> {
+async fn close_window(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let grant = state.service.current_grant()?;
+    if !grant.allows(PermissionScope::Manage, state.service.clock.now()) {
+        return Err(CoreError::PermissionDenied(
+            "manage permission is required to close the UI".to_owned(),
+        )
+        .into());
+    }
     let tray_status = state.service.lifecycle.tray().status();
     let lifecycle = state.service.lifecycle();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(25)).await;
         lifecycle.request_close();
     });
-    Json(json!({"closing": true, "tray": tray_status}))
+    Ok(Json(json!({"closing": true, "tray": tray_status})))
 }
 
 pub struct UiServer {
@@ -737,7 +854,8 @@ pub struct SessionSnapshot {
 
 impl UiService {
     pub fn timeline(&self, request: &TimelineRequest) -> CoreResult<TimelineResult> {
-        self.timeline_with_grant(request, &self.options.access)
+        let grant = self.current_grant()?;
+        self.timeline_with_grant(request, &grant)
     }
 
     pub fn timeline_with_grant(
@@ -1010,14 +1128,10 @@ impl UiService {
 
     pub fn session_snapshot(&self) -> CoreResult<SessionSnapshot> {
         let now = self.clock.now();
-        let grant = &self.options.access;
-        let result = self.authorized_search(
-            &SearchQuery {
-                limit: None,
-                ..SearchQuery::default()
-            },
-            grant,
-        )?;
+        let result = self.search_for_current(&SearchQuery {
+            limit: None,
+            ..SearchQuery::default()
+        })?;
         let stats = self.store.stats()?;
         let mut sources = BTreeSet::new();
         let mut apps = BTreeSet::new();
@@ -1064,5 +1178,21 @@ impl UiService {
             reference_at,
             max_limit: self.options.max_limit,
         })
+    }
+}
+
+fn service_to_core(error: ServiceError) -> CoreError {
+    match error {
+        ServiceError::PermissionDenied(message) => CoreError::PermissionDenied(message),
+        ServiceError::InvalidInput(message) | ServiceError::SecondConfirmationRequired(message) => {
+            CoreError::InvalidInput(message)
+        }
+        ServiceError::NotFound(message) => CoreError::NotFound(message),
+        ServiceError::Cancelled(message) | ServiceError::Unavailable(message) => {
+            CoreError::Unavailable(message)
+        }
+        ServiceError::Storage(message) => CoreError::Storage(message),
+        ServiceError::Io(error) => CoreError::Io(error),
+        ServiceError::Serialization(message) => CoreError::Serialization(message),
     }
 }

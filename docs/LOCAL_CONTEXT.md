@@ -1,14 +1,14 @@
 # 本地工作上下文 CLI
 
-本页说明 Issue #2 的最小离线闭环：用 SQLite 持久化合成现场，通过 `thendock` CLI 导入、按目标时刻查询并按关键词检索。它不启动采集器、不访问网络，也不执行恢复。
+本页说明合成场景格式与查询语义。生产入口 `thendock.exe` / `thendock-cli.exe` 使用 `thendock-app` 组合根、逐条加密的 SQLite 元数据、加密授权与 `ApplicationService`；`thendock-cli-fixture` 仅保留为直接 SQLite 合成夹具，不得当作生产入口。
 
 ## 边界与数据
 
 - 所有输入都应是合成 `SyntheticScene` JSON；不要放入真实截图、浏览器历史、Agent 会话或本机工作记录。
-- SQLite 文件由 `--store <path>` 或环境变量 `THENDOCK_STORE` 指定，默认是 `data/thendock-context.sqlite3`。父目录不存在时自动创建。
-- 每次命令都重新打开数据库，因此进程退出后数据仍可读取。
+- 生产存储由 `THENDOCK_DATA_DIR` 指定，不读取真实用户数据；fixture 的明文 SQLite 才使用 `--store <path>`。
+- 每次生产命令都重新解锁并打开加密数据库，因此进程退出后数据仍可读取，未解锁时读取失败。
 - `VisualEvidence.blob_id` 只是证据引用；本任务不写入或加密图片文件。`RestoreTarget` 只描述恢复入口，不会打开应用或修改文件。
-- 当前只用合成临时目录验证自动化流程。真实 Windows 采集、OCR、加密 blob、权限、恢复执行、GUI 和 MCP 属于后续任务。
+- 自动化测试只用合成临时目录，不访问真实屏幕、浏览器历史、Agent 会话或外网；真实 Windows 采集、系统托盘和第三方应用验收仍未完成。
 
 ## 记录分层
 
@@ -20,21 +20,22 @@
 ## 命令
 
 ```pwsh
-cargo run -p thendock-cli --bin thendock -- --store data/demo.sqlite3 import synthetic-scene.json --json
-cargo run -p thendock-cli --bin thendock -- --store data/demo.sqlite3 context --at 2026-12-18T15:32:00Z --json
-cargo run -p thendock-cli --bin thendock -- --store data/demo.sqlite3 search quartz --from 2026-12-18T15:30:00Z --to 2026-12-18T15:32:00Z --json
+$env:THENDOCK_DATA_DIR = "$env:TEMP\thendock-synthetic"
+thendock.exe import synthetic-scene.json --json
+thendock-cli.exe search --agent-id agent-a --query quartz --json
+thendock.exe doctor --json
 ```
 
 所有时间使用带时区的 RFC3339；输入偏移会归一化为 UTC 存储和输出。
 
 | 命令 | 用途 |
 |---|---|
-| `import <scene.json> [--json]` | 在一个事务中导入合成场景，重复 ID 跳过 |
-| `context --at <time> [--device id] [--source kind] [--json]` | 查询目标时刻可见的各层证据与时间差 |
-| `search [text] [--from t] [--to t] [--source kind] [--app name] [--project name] [--limit n] [--json]` | 按包含边界的时间范围和关键词检索 |
-| `gaps --from <time> --to <time> [--json]` | 列出与时间范围重叠的缺口 |
-| `stats [--json]` | 查看各层记录数 |
-| `delete [filters] --confirm [--json]` | 明确确认后删除匹配记录及派生索引 |
+| `import <scene.json> [--json]` | 解锁加密库并在事务中导入合成场景，重复 ID 跳过 |
+| `context --agent-id ID --at <time> [--device-id id] [--source kind] [--json]` | 经共享授权查询目标时刻可见的各层证据与时间差 |
+| `search --agent-id ID [--query text] [--from t] [--to t] ... [--json]` | 按授权、包含边界的时间范围和关键词检索 |
+| `gaps --agent-id ID --from <time> --to <time> [--json]` | 列出与时间范围重叠的缺口 |
+| `stats [--json]` | 查看各层记录数（不解密内容） |
+| `delete-history --agent-id ID [filters] --confirm --second-confirmation` | 明确确认后经共享应用服务删除匹配记录及 blob |
 
 `--source` 接受 `activity`、`workspace`、`screen`、`browser`、`editor`、`terminal`、`office`、`agent`、`file`、`other`。`delete` 支持 `--from`、`--to`、`--app`、`--site`（别名 `--website`）、`--device`；没有 `--confirm` 时直接失败且不删除任何记录。
 
@@ -143,6 +144,6 @@ cargo run -p thendock-cli --bin thendock -- --store data/demo.sqlite3 search qua
 ### 幂等、重启与删除
 
 - 各类记录分别按 `id` 去重；重复导入同一场景会跳过已有记录，并在 `ImportReport.duplicates_skipped` 中报告数量。
-- 导入在一个事务中执行；任何校验错误都会整批回滚。
-- SQLite 文件跨进程持久化，重启 CLI 后记录仍可读取。
-- 删除会在同一事务中清理结构化/视觉搜索索引；报告包含各层删除数量与 `derived_items`。
+- 加密适配先在隔离内存副本上完成校验与导入，再以一个 SQLite 事务重写密文记录；校验失败不改动原库。
+- 加密 SQLite 跨进程持久化；重启后需先成功解锁，未解锁或密文认证失败时读取直接拒绝。
+- 删除经共享应用服务要求 `delete` 权限与二次确认，更新加密记录并清理不再被引用的加密 blob；审计不记录正文。

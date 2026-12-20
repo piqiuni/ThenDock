@@ -11,22 +11,15 @@ use thendock_core::{
 };
 use thendock_store::SqliteContextStore;
 
-const DEFAULT_STORE: &str = "data/thendock-context.sqlite3";
-
 #[derive(Debug, Parser)]
 #[command(
-    name = "thendock",
+    name = "thendock-cli-fixture",
     version,
-    about = "Offline local work-context store and query CLI"
+    about = "Synthetic/dev direct-store fixture CLI; production uses thendock-cli"
 )]
 struct Cli {
-    /// SQLite store path. Defaults to a workspace-local synthetic/dev path.
-    #[arg(
-        long,
-        global = true,
-        env = "THENDOCK_STORE",
-        default_value = DEFAULT_STORE
-    )]
+    /// Fixture-only SQLite store path; production uses THENDOCK_DATA_DIR.
+    #[arg(long, env = "THENDOCK_STORE")]
     store: PathBuf,
 
     #[command(subcommand)]

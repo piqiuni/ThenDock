@@ -35,7 +35,7 @@ impl Drop for TempDir {
 }
 
 fn run_bin(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_thendock-mcp"))
+    Command::new(env!("CARGO_BIN_EXE_thendock-mcp-fixture"))
         .args(args)
         .output()
         .unwrap()
@@ -138,7 +138,7 @@ fn binary_cli_and_mcp_share_synthetic_service_and_safe_audit() {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_thendock-mcp"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thendock-mcp-fixture"))
         .args(&serve_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

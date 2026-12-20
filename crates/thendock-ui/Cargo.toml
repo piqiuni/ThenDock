@@ -11,6 +11,7 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thendock-core = { path = "../thendock-core" }
+thendock-mcp = { path = "../thendock-mcp" }
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 

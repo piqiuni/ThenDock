@@ -14,5 +14,5 @@ thendock-core = { path = "../thendock-core" }
 thiserror.workspace = true
 
 [[bin]]
-name = "thendock-mcp"
+name = "thendock-mcp-fixture"
 path = "src/bin/thendock-mcp.rs"
