@@ -3,7 +3,9 @@
 Find one editor observation, distinguish a miss and return to the timeline.
 
 ## Sub-features
-- `hit`, `miss`, `clear`: automated. `shortcut`, `cli`: separate paths.
+- `hit`, `miss`, `clear`, `shortcut`, `combined-filter`, `cli`: automated by
+  [timeline-search](timeline-search.md) through
+  `pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature timeline-search`.
 
 ## How to get to it (user POV)
 Use the header search box, Ctrl+Alt+K, or the search command.
@@ -19,8 +21,17 @@ Preconditions: both observations imported and the UI doctor passed.
 - **Shortcut:** `await page.keyboard.press('Control+Alt+k')` must focus the box; repeat the hit.
 - **CLI:** `cli('search','--agent-id','verify','--query','Quartz')` must return only `obs-0` in observation hits.
 
+The expanded fixture also searches a Chinese title, a synthetic URL, a filename,
+and the literal punctuated error `ERR_42: [连接] 超时!`; each must match its one
+intended observation. A missing term must return the explicit empty state.
+Searching `Synthetic` with source, application and project filters must narrow
+to the browser observation, then filter reset must restore the full timeline.
+
 ## Gotchas
 Wait for the new query summary. An empty grid during loading is not a miss.
 The synthetic browser context is fixed to UTC so the date filter is independent
 of the host timezone. Give the two fixture observations distinct source
 adapters; the timeline keeps the latest observation for each adapter.
+Grant `search_metadata` plus the applicable content scope for content-field
+searches. Do not make a restricted search look broken merely by omitting that
+scope.

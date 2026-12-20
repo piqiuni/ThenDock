@@ -12,6 +12,7 @@ Run from the repository root with PowerShell 7:
 pwsh -NoProfile -File scripts/verify.ps1 -Mode Quick
 pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
 pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature search
+pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature timeline-search
 ```
 
 `Quick` runs the short developer profile, `CI` runs every feature required by
@@ -62,10 +63,15 @@ verification entry owner.
 - `requiredEvidence`, a list of non-empty files that must exist in the proof
   directory.
 
-Callbacks receive `cli`, `writeScratchJson`, `writeScratchText`,
+Callbacks receive `cli`, `putBlob`, `writeScratchJson`, `writeScratchText`,
 `writeScratchBytes`, `savePageEvidence`, `restartUi`, `recordStep` and
 `assert`. `cli` always invokes the freshly built `thendock` binary with
 `--json`; its command name, not arguments or environment, is recorded.
+`putBlob(id, bytes)` runs the source-only `thendock-app` example
+`thendock-e2e-seed` against the same isolated data directory and passphrase, so
+a journey can import genuine PNG bytes through the production encrypted blob
+store. The example is not a production CLI command and is not copied into the
+Windows Beta payload.
 `savePageEvidence` writes a PNG and Playwright ARIA snapshot. `restartUi`
 stops only the current UI child, verifies its listener is released, and starts
 a new `--no-runtime` UI on the same data directory with a fresh dynamic port;
@@ -117,10 +123,12 @@ Feature reports live under `<run-id>/<feature>/report.json`, use schema version
 timestamp, step and cleanup fields plus the sanitized `failure` code. The
 aggregate `report.md` is generated from the same data.
 
-The CI profile currently runs `search` (deterministic UTC text smoke) and
-`local-date` (Asia/Shanghai default/reset plus UTC boundary). `Quick` remains
-the short `search` profile; both required CI features are checked for manifest
-coverage.
+The CI profile currently runs `search` (deterministic UTC text smoke),
+`local-date` (Asia/Shanghai default/reset plus UTC boundary) and
+`timeline-search` (granularity, filters, cross-day records, real synthetic PNG
+selection, intentional missing-image isolation and independent CLI readback).
+`Quick` remains the short `search` profile; all required CI features are checked
+for manifest coverage.
 
 These results are synthetic automation evidence. They do not establish real
 recording, lock-screen behavior, native tray operation, third-party restore,
