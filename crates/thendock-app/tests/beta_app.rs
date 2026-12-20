@@ -77,6 +77,8 @@ fn test_command(binary: &str, data_dir: &Path) -> Command {
         "THENDOCK_TEST_FAST_KDF",
         "THENDOCK_MCP_AGENT_ID",
         "THENDOCK_UI_AGENT_ID",
+        "THENDOCK_CAPTURE_TICK_INTERVAL_SECS",
+        "THENDOCK_RETENTION_PURGE_INTERVAL_SECS",
         "THENDOCK_CODEX_SESSIONS_DIR",
         "THENDOCK_CLAUDE_PROJECTS_DIR",
         "THENDOCK_CURSOR_STORAGE_PATH",
@@ -393,8 +395,14 @@ async fn production_binaries_share_encrypted_state_and_authorization() {
     assert_eq!(doctor["key_unlocked"], true);
     assert_eq!(doctor["metadata"]["schema_version"], 1);
     assert_eq!(doctor["metadata"]["records"]["observations"], 1);
-    assert_eq!(doctor["capture"]["status"], "assembled_on_demand");
-    assert_eq!(doctor["activity"]["status"], "assembled_on_demand");
+    let expected_backend_status = if cfg!(windows) {
+        "configured"
+    } else {
+        "unavailable_on_platform"
+    };
+    assert_eq!(doctor["capture"]["status"], expected_backend_status);
+    assert_eq!(doctor["activity"]["status"], expected_backend_status);
+    assert_eq!(doctor["runtime"]["status"], "stopped");
     assert!(!doctor["unknown_capabilities"]
         .as_array()
         .unwrap()
@@ -444,6 +452,7 @@ async fn production_binaries_share_encrypted_state_and_authorization() {
             "agent-full",
             "--ready-file",
             ready_path.to_str().unwrap(),
+            "--no-runtime",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -568,4 +577,53 @@ async fn production_binaries_share_encrypted_state_and_authorization() {
         "sensitive plaintext found in data directory"
     );
     temp.close().expect("UI and stores released data directory");
+}
+
+#[test]
+fn run_command_accepts_finite_duration_and_reports_stopped_status() {
+    let temp = TempDir::new().unwrap();
+    let data_dir = temp.path().join("data");
+    let grant = test_command(env!("CARGO_BIN_EXE_thendock"), &data_dir)
+        .args([
+            "grant",
+            "--bootstrap-admin",
+            "--agent-id",
+            "local-user",
+            "--permission",
+            "manage,search_metadata",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&grant, "bootstrap local UI grant");
+
+    let ready_path = temp.path().join("run-ready.txt");
+    let output = test_command(env!("CARGO_BIN_EXE_thendock"), &data_dir)
+        .args([
+            "run",
+            "--duration",
+            "1",
+            "--no-runtime",
+            "--agent-id",
+            "local-user",
+            "--ready-file",
+            ready_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run finite duration");
+    assert!(
+        output.status.success(),
+        "run failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let status_line = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .expect("JSON runtime status line");
+    assert_eq!(status_line["event"], "disabled");
+    assert_eq!(status_line["runtime"]["running"], false);
+    assert!(ready_path.exists(), "UI readiness file should be written");
 }

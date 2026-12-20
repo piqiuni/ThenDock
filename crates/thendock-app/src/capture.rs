@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use thendock_capture::{
     CaptureEngine, CapturePolicy, DisplayPrivacy, EvidenceRemovalReason, EvidenceSink, PrivacyGate,
@@ -128,14 +128,14 @@ pub fn build_capture_engine(
     blobs: Arc<dyn BlobStore>,
     recording: Arc<RecordingController>,
     policy: Arc<RwLock<ExclusionPolicy>>,
-) -> CoreResult<Mutex<Option<CaptureEngine>>> {
+) -> CoreResult<CaptureEngine> {
     let privacy_gate: Arc<dyn PrivacyGate> = Arc::new(RuntimePrivacyGate::new(recording, policy));
     let sink: Arc<dyn EvidenceSink> = Arc::new(RuntimeEvidenceSink::new(store, blobs.clone()));
     #[cfg(windows)]
     {
         let source: Arc<dyn thendock_capture::ScreenSource> =
             Arc::new(thendock_capture::WindowsScreenSource::new());
-        let mut engine = CaptureEngine::new(
+        CaptureEngine::new(
             device_id,
             CapturePolicy::default(),
             clock,
@@ -143,14 +143,14 @@ pub fn build_capture_engine(
             privacy_gate,
             blobs,
             sink,
-        )?;
-        engine.stop()?;
-        Ok(Mutex::new(Some(engine)))
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = (device_id, clock, privacy_gate, blobs, sink);
-        Ok(Mutex::new(None))
+        Err(thendock_core::CoreError::Unavailable(
+            "screen capture is unavailable on this platform".into(),
+        ))
     }
 }
 

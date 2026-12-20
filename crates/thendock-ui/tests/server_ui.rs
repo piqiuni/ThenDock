@@ -1,9 +1,15 @@
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
+use thendock_core::CoreResult;
 use thendock_ui::{
-    canonical_evidence_path, EvidenceDetail, ResolvedTheme, SessionSnapshot, ThemePreference,
-    TimelineResult, UiServer, UiServerConfig, UiService, APP_JS, INDEX_HTML, STYLES_CSS,
+    canonical_evidence_path, DisabledOcr, EvidenceDetail, MemoryBlobStore, MemoryContextStore,
+    ResolvedTheme, SessionSnapshot, ThemePreference, TimelineResult, TrayControl, UiLifecycle,
+    UiServer, UiServerConfig, UiService, APP_JS, INDEX_HTML, STYLES_CSS,
 };
 
 fn at(hour: u32, minute: u32, second: u32) -> chrono::DateTime<Utc> {
@@ -322,4 +328,79 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
         .expect("server should exit")
         .expect("server task");
     assert!(server_result.is_ok());
+}
+
+struct SharedTrayControl {
+    paused: AtomicBool,
+    updates: AtomicUsize,
+}
+
+impl TrayControl for SharedTrayControl {
+    fn paused(&self) -> CoreResult<bool> {
+        Ok(self.paused.load(Ordering::SeqCst))
+    }
+
+    fn set_paused(&self, paused: bool) -> CoreResult<()> {
+        self.paused.store(paused, Ordering::SeqCst);
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tray_control_reads_and_updates_shared_recording_state() {
+    let control = Arc::new(SharedTrayControl {
+        paused: AtomicBool::new(false),
+        updates: AtomicUsize::new(0),
+    });
+    let lifecycle = Arc::new(UiLifecycle::with_control(control.clone()));
+    let service = UiService::new(
+        Arc::new(MemoryContextStore::demo()),
+        Arc::new(MemoryBlobStore::demo()),
+        Arc::new(DisabledOcr),
+        lifecycle.clone(),
+    );
+    let server = UiServer::bind(service, UiServerConfig::default())
+        .await
+        .expect("bind server");
+    let base = format!("http://{}", server.local_addr().expect("local address"));
+    let join = tokio::spawn(server.run());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+
+    let paused: serde_json::Value = client
+        .post(format!("{base}/api/tray"))
+        .json(&serde_json::json!({"paused": true}))
+        .send()
+        .await
+        .expect("tray response")
+        .error_for_status()
+        .expect("tray status")
+        .json()
+        .await
+        .expect("tray json");
+    assert_eq!(paused["paused"], true);
+    assert!(control.paused.load(Ordering::SeqCst));
+    assert_eq!(control.updates.load(Ordering::SeqCst), 1);
+
+    control.paused.store(false, Ordering::SeqCst);
+    let current: serde_json::Value = client
+        .get(format!("{base}/api/tray"))
+        .send()
+        .await
+        .expect("tray get")
+        .error_for_status()
+        .expect("tray get status")
+        .json()
+        .await
+        .expect("tray get json");
+    assert_eq!(current["paused"], false);
+    lifecycle.request_close();
+    let result = tokio::time::timeout(Duration::from_secs(4), join)
+        .await
+        .expect("server should exit")
+        .expect("server task");
+    assert!(result.is_ok());
 }

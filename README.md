@@ -23,7 +23,18 @@ ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust �
 
 `thendock.exe` 是主应用入口，`thendock-cli.exe` 与 `thendock-mcp.exe` 复用同一加密存储、授权与 `ApplicationService`。数据目录通过 `THENDOCK_DATA_DIR` 隔离；Windows 默认用 DPAPI 保护主密钥，也可用 `THENDOCK_PASSPHRASE` 口令模式。用法与边界见 [Windows Beta 打包与验证](packaging/windows-beta/README.md) 和[本地工作上下文](docs/LOCAL_CONTEXT.md)。
 
-自动化测试在临时目录运行，不读取真实的屏幕、浏览器历史、Agent 会话或本机工作记录，也不访问外网。真实采集、截图策略、系统托盘、第三方应用会话检查与恢复执行仍明确列为未接通或未实测能力。
+自动化测试在临时目录运行，不读取真实的屏幕、浏览器历史、Agent 会话或本机工作记录，也不访问外网。Windows 活动监听与 GDI 截图后端已接入生产默认运行时，但真实桌面、多屏、系统托盘图标、第三方应用会话检查与恢复执行仍未完成真实 Windows 验收。
+
+## 持续运行与后台生命周期
+
+`thendock run`、`thendock ui` 与无参数启动都会启动同一个本地 UI 和后台运行时；`thendock run --duration 30`（或 `ui --duration 30`）会在指定秒数后正常退出。`--no-runtime` 只用于隔离的 UI 测试或不采集的冒烟，不能用于验收真实采集。
+
+- 后台监督线程统一管理 Windows `ActivityCollector`（前台、锁屏、空闲与工作区）、`CaptureEngine` 定时 tick，以及 `LifecycleService::purge_expired` 定期清理。
+- 截图 tick 默认每 5 秒检查一次（`THENDOCK_CAPTURE_TICK_INTERVAL_SECS`，1–60），到期清理默认每小时执行并在启动时立即执行一次（`THENDOCK_RETENTION_PURGE_INTERVAL_SECS`，60–86400）；历史默认保留 30 天。
+- 暂停状态统一来自 `RecordingController`。UI 托盘的暂停/恢复会暂停活动监听并关闭抓取会话，恢复后不会补跑暂停期间的截图 tick；暂停期间过期清理继续执行。
+- UI 窗口关闭、Ctrl+C 或 `--duration` 到期都会停止活动监听、释放抓取会话、等待后台线程退出并注销录制状态订阅。
+
+运行时可注入合成 provider、时钟与 tick hook；自动化测试不会触碰真实屏幕或用户数据。生产默认使用 Windows Win32 活动提供器与 GDI 截图后端，但**真实 Windows 11 多屏、第三方应用、连续 8 小时和干净安装验收尚未执行，不能把合成测试视为实测通过**。
 
 ## 开源状态
 

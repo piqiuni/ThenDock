@@ -1,16 +1,16 @@
 use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
 use serde_json::json;
-use thendock_activity::{ActivityCollector, CollectorConfig, ContextStoreSink};
-use thendock_capture::{CaptureContext, CaptureEngine, CaptureOutcome, CaptureStatus};
+use thendock_capture::CaptureStatus;
 use thendock_core::{
     BlobStore, Clock, ContextStore, CoreError, CoreResult, PermissionScope, Principal,
-    PrincipalKind, RetentionPolicy, StoreStats, SystemClock,
+    PrincipalKind, RecordingState, RetentionPolicy, StoreStats, SystemClock,
 };
 use thendock_mcp::{
     ApplicationService, AuditLog as McpAuditLog, GrantStore, JsonlAuditLog, McpServer,
@@ -21,7 +21,7 @@ use thendock_privacy::{
     LifecycleService, NoopPendingTasks, RecordingController,
 };
 use thendock_ui::{
-    DisabledOcr, ThemePreference, TrayRuntime, UiHealthProvider, UiLifecycle, UiServer,
+    DisabledOcr, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
     UiServerConfig, UiServerOptions, UiService,
 };
 
@@ -35,6 +35,8 @@ use crate::doctor::{
 use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 use crate::keyring;
+use crate::runtime_support::{build_production_scheduler, ProductionRuntimeDependencies};
+use crate::scheduler::{RuntimeScheduler, RuntimeSchedulerError, RuntimeSchedulerStatus};
 
 pub struct AppRuntime {
     config: AppConfig,
@@ -52,8 +54,7 @@ pub struct AppRuntime {
     policy: Arc<RwLock<ExclusionPolicy>>,
     lifecycle: Arc<LifecycleService>,
     adapters: AdapterAssembly,
-    capture_engine: Mutex<Option<CaptureEngine>>,
-    markers: Arc<EncryptedRunMarkerStore>,
+    runtime_scheduler: Arc<RuntimeScheduler>,
 }
 
 impl AppRuntime {
@@ -128,19 +129,23 @@ impl AppRuntime {
                 .restore_backend(adapters.restore.clone())
                 .build(),
         );
-        let capture_engine = capture::build_capture_engine(
-            config.device_id.clone(),
-            clock.clone(),
-            store.clone(),
-            blob_trait,
-            recording.clone(),
-            policy.clone(),
-        )
-        .context("failed to assemble capture engine")?;
         let markers = Arc::new(EncryptedRunMarkerStore::new(
             config.markers_dir(),
             loaded_key.provider.clone(),
         ));
+        let runtime_scheduler = build_production_scheduler(
+            &config,
+            ProductionRuntimeDependencies {
+                clock: clock.clone(),
+                store: store.clone(),
+                blobs: blob_trait,
+                recording: recording.clone(),
+                policy: policy.clone(),
+                lifecycle: lifecycle.clone(),
+                markers: markers.clone(),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("failed to assemble runtime scheduler: {error}"))?;
         Ok(Self {
             config,
             key_provider: loaded_key.provider,
@@ -157,8 +162,7 @@ impl AppRuntime {
             policy,
             lifecycle,
             adapters,
-            capture_engine,
-            markers,
+            runtime_scheduler: Arc::new(runtime_scheduler),
         })
     }
 
@@ -211,54 +215,44 @@ impl AppRuntime {
     }
 
     pub fn capture_assembled(&self) -> bool {
-        self.capture_engine
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
+        cfg!(windows)
     }
 
     pub fn capture_status(&self) -> Option<CaptureStatus> {
-        self.capture_engine
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(CaptureEngine::status))
+        self.runtime_scheduler
+            .status()
+            .capture_status
+            .map(|summary| CaptureStatus {
+                running: summary.running,
+                known_displays: summary.known_displays,
+                enabled_displays: summary.enabled_displays,
+                open_sessions: summary.open_sessions,
+                buffered_frame_bytes: summary.buffered_frame_bytes,
+            })
     }
 
-    pub fn start_capture(&self) -> CoreResult<bool> {
-        let mut guard = self
-            .capture_engine
-            .lock()
-            .map_err(|_| CoreError::Unavailable("capture engine mutex is poisoned".into()))?;
-        if let Some(engine) = guard.as_mut() {
-            engine.start();
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+    pub fn scheduler(&self) -> Arc<RuntimeScheduler> {
+        self.runtime_scheduler.clone()
     }
 
-    pub fn stop_capture(&self) -> CoreResult<bool> {
-        let mut guard = self
-            .capture_engine
-            .lock()
-            .map_err(|_| CoreError::Unavailable("capture engine mutex is poisoned".into()))?;
-        if let Some(engine) = guard.as_mut() {
-            engine.stop()?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+    pub fn start_runtime(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        self.runtime_scheduler.start()
     }
 
-    pub fn tick_capture(&self, context: &CaptureContext) -> CoreResult<Option<CaptureOutcome>> {
-        let mut guard = self
-            .capture_engine
-            .lock()
-            .map_err(|_| CoreError::Unavailable("capture engine mutex is poisoned".into()))?;
-        guard
-            .as_mut()
-            .map(|engine| engine.tick(context))
-            .transpose()
+    pub fn stop_runtime(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        self.runtime_scheduler.stop()
+    }
+
+    pub fn pause_runtime(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        self.runtime_scheduler.pause()
+    }
+
+    pub fn resume_runtime(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        self.runtime_scheduler.resume()
+    }
+
+    pub fn runtime_status(&self) -> RuntimeSchedulerStatus {
+        self.runtime_scheduler.status()
     }
 
     pub fn ensure_grant(&self, principal_id: &str) -> Result<thendock_core::AgentGrant> {
@@ -324,17 +318,34 @@ impl AppRuntime {
             .len();
         let data_dir_writable = probe_writable(&self.config.data_dir);
         let platform_available = cfg!(windows);
-        let capture_status = if self.capture_assembled() {
-            "assembled_on_demand"
-        } else if platform_available {
-            "not_assembled"
-        } else {
-            "unavailable_on_platform"
+        let runtime_status = self.runtime_scheduler.status();
+        let task_state = |live: bool, failed: bool| {
+            if !platform_available {
+                "unavailable_on_platform"
+            } else if runtime_status.running && live {
+                "running"
+            } else if failed {
+                "error"
+            } else {
+                "configured"
+            }
         };
-        let activity_status = if platform_available {
-            "assembled_on_demand"
+        let capture_status = task_state(
+            runtime_status.capture.live,
+            runtime_status.capture.last_error.is_some(),
+        );
+        let activity_status = task_state(
+            runtime_status.activity.live,
+            runtime_status.activity.last_error.is_some(),
+        );
+        let runtime_state = if runtime_status.running {
+            if runtime_status.paused {
+                "paused"
+            } else {
+                "running"
+            }
         } else {
-            "unavailable_on_platform"
+            "stopped"
         };
         let agent_sources = self
             .adapters
@@ -379,10 +390,11 @@ impl AppRuntime {
                 detail: Some("XChaCha20-Poly1305 authenticated blobs".to_owned()),
             },
             privacy: PrivacyReport {
-                recording_state,
+                recording_state: recording_state.clone(),
                 retention_days: retention.days,
                 policy_rules,
-                lifecycle_backend: "lifecycle-service+encrypted-policy".to_owned(),
+                lifecycle_backend: "lifecycle-service+encrypted-policy+scheduled-purge"
+                    .to_owned(),
             },
             grants: GrantReport {
                 backend: "encrypted-json-per-document+atomic-lock".to_owned(),
@@ -394,10 +406,24 @@ impl AppRuntime {
                 backend: "jsonl-metadata-only".to_owned(),
                 path: self.config.audit_path().display().to_string(),
             },
+            runtime: crate::doctor::RuntimeReport {
+                backend: "single-supervisor-scheduler".to_owned(),
+                status: runtime_state.to_owned(),
+                recording_state: recording_state.clone(),
+                capture_tick_interval_secs: self.config.capture_tick_interval_secs,
+                retention_purge_interval_secs: self.config.retention_purge_interval_secs,
+                activity: runtime_status.activity.clone(),
+                capture: runtime_status.capture.clone(),
+                retention: runtime_status.retention.clone(),
+                last_error: runtime_status.last_error.clone(),
+            },
             capture: BackendReport {
                 backend: capture::capture_backend_name().to_owned(),
                 status: capture_status.to_owned(),
-                detail: Some("synthetic tests never start real capture".to_owned()),
+                detail: Some(
+                    "Windows GDI capture is selected by the production scheduler; real desktop behavior remains unverified"
+                        .to_owned(),
+                ),
             },
             activity: BackendReport {
                 backend: if platform_available {
@@ -406,7 +432,10 @@ impl AppRuntime {
                     "unavailable".to_owned()
                 },
                 status: activity_status.to_owned(),
-                detail: Some("collector starts only by explicit runtime call".to_owned()),
+                detail: Some(
+                    "Windows Win32 activity provider is selected by the production scheduler; real desktop behavior remains unverified"
+                        .to_owned(),
+                ),
             },
             restore: RestoreReport {
                 backend: "preview-first-restore-engine".to_owned(),
@@ -423,25 +452,6 @@ impl AppRuntime {
         })
     }
 
-    #[cfg(windows)]
-    pub fn start_activity_collector(&self) -> Result<ActivityCollector> {
-        let sink = ContextStoreSink::new(self.store.clone() as Arc<dyn ContextStore>).into_arc();
-        ActivityCollector::start(
-            CollectorConfig::default(),
-            self.config.device_id.clone(),
-            self.clock.clone(),
-            sink,
-            self.markers.clone(),
-            thendock_activity::windows::WindowsActivityProvider::new(),
-        )
-        .context("failed to start Windows activity collector")
-    }
-
-    #[cfg(not(windows))]
-    pub fn start_activity_collector(&self) -> Result<ActivityCollector> {
-        bail!("Windows activity collector is unavailable on this platform")
-    }
-
     pub async fn serve_ui(
         self: Arc<Self>,
         bind: SocketAddr,
@@ -449,6 +459,43 @@ impl AppRuntime {
         theme: ThemePreference,
         ready_file: Option<PathBuf>,
     ) -> Result<()> {
+        self.serve_ui_with_options(
+            bind,
+            ui_agent_id,
+            theme,
+            ready_file,
+            UiRunOptions::default(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn serve_ui_with_options(
+        self: Arc<Self>,
+        bind: SocketAddr,
+        ui_agent_id: String,
+        theme: ThemePreference,
+        ready_file: Option<PathBuf>,
+        options: UiRunOptions,
+    ) -> Result<RuntimeSchedulerStatus> {
+        self.serve_ui_with_shutdown(bind, ui_agent_id, theme, ready_file, options, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+    }
+
+    async fn serve_ui_with_shutdown<F>(
+        self: Arc<Self>,
+        bind: SocketAddr,
+        ui_agent_id: String,
+        theme: ThemePreference,
+        ready_file: Option<PathBuf>,
+        options: UiRunOptions,
+        external_shutdown: F,
+    ) -> Result<RuntimeSchedulerStatus>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         if !bind.ip().is_loopback() {
             bail!("local UI must bind to a loopback address, got {bind}");
         }
@@ -458,7 +505,9 @@ impl AppRuntime {
             kind: PrincipalKind::User,
             display_name: None,
         };
-        let ui_lifecycle = Arc::new(UiLifecycle::new(Arc::new(TrayRuntime::new())));
+        let tray_control: Arc<dyn TrayControl> =
+            Arc::new(RecordingTrayControl::new(self.recording.clone()));
+        let ui_lifecycle = Arc::new(UiLifecycle::with_control(tray_control));
         let service = UiService::new(
             self.store.clone(),
             self.blob_store(),
@@ -475,23 +524,55 @@ impl AppRuntime {
         let server = UiServer::bind(service, UiServerConfig { bind, theme })
             .await
             .context("failed to bind ThenDock UI server")?;
+        let mut guard = options
+            .runtime_enabled
+            .then(|| SchedulerGuard::new(self.runtime_scheduler.as_ref()));
+        let start_status = if options.runtime_enabled {
+            let status = self
+                .runtime_scheduler
+                .start()
+                .map_err(|error| anyhow::anyhow!("failed to start runtime: {error}"))?;
+            print_runtime_event("started", &status, options.json_status)?;
+            status
+        } else {
+            self.runtime_scheduler.status()
+        };
         let address = server
             .local_addr()
             .context("failed to read UI server address")?;
         let url = format!("http://{address}");
         println!("ThenDock UI: {url}");
+        if !options.runtime_enabled {
+            print_runtime_event("disabled", &start_status, options.json_status)?;
+        }
         if let Some(path) = ready_file {
             write_ready_file(&path, &url)
                 .with_context(|| format!("failed to write UI readiness file {}", path.display()))?;
         }
-        server
-            .run_with_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-            .context("UI server failed")?;
+        let duration = options.duration;
+        let shutdown = async move {
+            tokio::select! {
+                _ = external_shutdown => {}
+                _ = wait_for_duration(duration) => {}
+            }
+        };
+        let server_result = server.run_with_shutdown(shutdown).await;
+        let final_status = if let Some(guard) = guard.as_mut() {
+            let status = self
+                .runtime_scheduler
+                .stop()
+                .map_err(|error| anyhow::anyhow!("failed to stop runtime: {error}"))?;
+            guard.disarm();
+            status
+        } else {
+            self.runtime_scheduler.status()
+        };
         let _ = self.application.shutdown();
-        Ok(())
+        server_result.context("UI server failed")?;
+        if options.runtime_enabled {
+            print_runtime_event("stopped", &final_status, options.json_status)?;
+        }
+        Ok(final_status)
     }
 
     pub fn serve_mcp(
@@ -508,6 +589,106 @@ impl AppRuntime {
     fn blob_store(&self) -> Arc<dyn BlobStore> {
         self.blobs.clone()
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct UiRunOptions {
+    pub duration: Option<Duration>,
+    pub runtime_enabled: bool,
+    pub json_status: bool,
+}
+
+impl Default for UiRunOptions {
+    fn default() -> Self {
+        Self {
+            duration: None,
+            runtime_enabled: true,
+            json_status: false,
+        }
+    }
+}
+
+impl Drop for AppRuntime {
+    fn drop(&mut self) {
+        let _ = self.runtime_scheduler.stop();
+    }
+}
+
+struct RecordingTrayControl {
+    recording: Arc<RecordingController>,
+}
+
+impl RecordingTrayControl {
+    fn new(recording: Arc<RecordingController>) -> Self {
+        Self { recording }
+    }
+}
+
+impl TrayControl for RecordingTrayControl {
+    fn paused(&self) -> CoreResult<bool> {
+        Ok(self.recording.state()? == RecordingState::Paused)
+    }
+
+    fn set_paused(&self, paused: bool) -> CoreResult<()> {
+        if paused {
+            self.recording.pause_manual()?;
+        } else if self.recording.state()? == RecordingState::Paused {
+            self.recording.resume_manual()?;
+        }
+        Ok(())
+    }
+}
+
+struct SchedulerGuard<'a> {
+    scheduler: &'a RuntimeScheduler,
+    armed: bool,
+}
+
+impl<'a> SchedulerGuard<'a> {
+    fn new(scheduler: &'a RuntimeScheduler) -> Self {
+        Self {
+            scheduler,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SchedulerGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.scheduler.stop();
+        }
+    }
+}
+
+async fn wait_for_duration(duration: Option<Duration>) {
+    match duration {
+        Some(duration) => tokio::time::sleep(duration).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn print_runtime_event(
+    event: &str,
+    status: &RuntimeSchedulerStatus,
+    json_status: bool,
+) -> Result<()> {
+    if json_status {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "event": event,
+                "runtime": status,
+            }))?
+        );
+    } else {
+        println!("ThenDock runtime {event}: {}", status.summary());
+    }
+    Ok(())
 }
 
 impl UiHealthProvider for AppRuntime {
@@ -565,4 +746,309 @@ fn unknown_capabilities() -> Vec<String> {
         "real third-party applications, clean-machine install and 8-hour acceptance are unverified"
             .to_owned(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use chrono::{TimeZone, Utc};
+    use thendock_capture::{CaptureContext, CaptureOutcome, CaptureStatus};
+    use thendock_core::{AgentGrant, DeleteReport, PermissionSet, Timestamp};
+    use thendock_mcp::GrantStore;
+
+    use crate::scheduler::{
+        ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeSchedulerConfig,
+        RuntimeSchedulerHooks, SchedulerActivity, SchedulerCapture, SchedulerRetention,
+    };
+
+    #[derive(Default)]
+    struct Counts {
+        activity_creates: AtomicUsize,
+        activity_stops: AtomicUsize,
+        capture_creates: AtomicUsize,
+        capture_stops: AtomicUsize,
+    }
+
+    struct TestActivity {
+        counts: Arc<Counts>,
+    }
+
+    impl SchedulerActivity for TestActivity {
+        fn set_paused(&mut self, _paused: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.counts.activity_stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestCapture {
+        counts: Arc<Counts>,
+    }
+
+    impl SchedulerCapture for TestCapture {
+        fn start(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn tick(&mut self, _context: &CaptureContext) -> Result<CaptureOutcome, String> {
+            Ok(CaptureOutcome {
+                sampled_at: Utc.timestamp_opt(0, 0).single().expect("epoch"),
+                events: Vec::new(),
+                gap_ids_touched: Vec::new(),
+            })
+        }
+
+        fn status(&self) -> Option<CaptureStatus> {
+            Some(CaptureStatus {
+                running: true,
+                known_displays: 1,
+                enabled_displays: 1,
+                open_sessions: 0,
+                buffered_frame_bytes: 0,
+            })
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.counts.capture_stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestRetention;
+
+    impl SchedulerRetention for TestRetention {
+        fn purge(&self, _now: Timestamp) -> Result<DeleteReport, String> {
+            Ok(DeleteReport::default())
+        }
+    }
+
+    struct TestContext;
+
+    impl CaptureContextProvider for TestContext {
+        fn context(&self, recording_state: RecordingState) -> Result<CaptureContext, String> {
+            Ok(CaptureContext {
+                recording_state,
+                ..CaptureContext::default()
+            })
+        }
+    }
+
+    fn test_runtime(temp: &tempfile::TempDir) -> (AppRuntime, Arc<Counts>) {
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-runtime-passphrase", true);
+        let mut runtime = AppRuntime::open(config).expect("open runtime");
+        let counts = Arc::new(Counts::default());
+        let activity_state = counts.clone();
+        let activity_factory: ActivityFactory = Arc::new(move || {
+            activity_state
+                .activity_creates
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TestActivity {
+                counts: activity_state.clone(),
+            }) as Box<dyn SchedulerActivity>)
+        });
+        let capture_state = counts.clone();
+        let capture_factory: CaptureFactory = Arc::new(move || {
+            capture_state.capture_creates.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TestCapture {
+                counts: capture_state.clone(),
+            }) as Box<dyn SchedulerCapture>)
+        });
+        let scheduler = RuntimeScheduler::new(
+            RuntimeSchedulerConfig {
+                capture_tick_interval: Duration::from_secs(60),
+                retention_purge_interval: Duration::from_secs(3600),
+                activity_retry_interval: Duration::from_secs(60),
+                supervisor_poll_interval: Duration::from_millis(5),
+            },
+            runtime.clock.clone(),
+            runtime.recording.clone(),
+            RuntimeSchedulerHooks::new(
+                activity_factory,
+                capture_factory,
+                Arc::new(TestRetention),
+                Arc::new(TestContext),
+            ),
+        )
+        .expect("test scheduler");
+        runtime.runtime_scheduler = Arc::new(scheduler);
+        let mut permissions = PermissionSet::new();
+        permissions.extend([
+            PermissionScope::SearchMetadata,
+            PermissionScope::ReadScreenshot,
+            PermissionScope::ReadConversationContent,
+            PermissionScope::ReadFileContent,
+            PermissionScope::Restore,
+            PermissionScope::Delete,
+            PermissionScope::Overwrite,
+            PermissionScope::Manage,
+        ]);
+        runtime
+            .grants()
+            .put(AgentGrant {
+                principal_id: "local-user".to_owned(),
+                permissions,
+                ..AgentGrant::default()
+            })
+            .expect("test grant");
+        (runtime, counts)
+    }
+
+    #[test]
+    fn recording_tray_control_uses_shared_recording_controller() {
+        let recording = Arc::new(RecordingController::new());
+        let control = RecordingTrayControl::new(recording.clone());
+        assert!(!control.paused().expect("initial state"));
+        control.set_paused(true).expect("pause");
+        assert_eq!(recording.state().expect("state"), RecordingState::Paused);
+        assert!(control.paused().expect("paused state"));
+        control.set_paused(true).expect("idempotent pause");
+        assert_eq!(recording.state().expect("state"), RecordingState::Paused);
+        control.set_paused(false).expect("resume");
+        assert_eq!(recording.state().expect("state"), RecordingState::Active);
+        assert!(!control.paused().expect("active state"));
+    }
+
+    async fn wait_for_ready(runtime: &AppRuntime, ready_path: &Path) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = fs::read_to_string(ready_path) {
+                let value = contents.trim().to_owned();
+                let status = runtime.runtime_status();
+                if !value.is_empty()
+                    && status.running
+                    && status.activity.live
+                    && status.capture.live
+                {
+                    return value;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "UI runtime did not become ready"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ui_close_request_stops_runtime_listener_and_capture() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (runtime, counts) = test_runtime(&temp);
+        let runtime = Arc::new(runtime);
+        let ready_path = temp.path().join("ui-ready.txt");
+        let task_runtime = runtime.clone();
+        let ready_clone = ready_path.clone();
+        let join = tokio::spawn(async move {
+            task_runtime
+                .serve_ui_with_options(
+                    "127.0.0.1:0".parse().expect("loopback"),
+                    "local-user".to_owned(),
+                    ThemePreference::System,
+                    Some(ready_clone),
+                    UiRunOptions::default(),
+                )
+                .await
+        });
+        let base = wait_for_ready(&runtime, &ready_path).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+        let closing: serde_json::Value = client
+            .post(format!("{base}/api/window/close"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("close response")
+            .error_for_status()
+            .expect("close status")
+            .json()
+            .await
+            .expect("close json");
+        assert_eq!(closing["closing"], true);
+        let status = tokio::time::timeout(Duration::from_secs(5), join)
+            .await
+            .expect("UI close timeout")
+            .expect("UI task")
+            .expect("UI serve");
+        assert!(!status.running);
+        assert_eq!(counts.activity_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.capture_stops.load(Ordering::SeqCst), 1);
+        assert!(!runtime.runtime_status().running);
+        assert!(!runtime.runtime_status().activity.live);
+        assert!(!runtime.runtime_status().capture.live);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duration_and_external_shutdown_stop_runtime_resources() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (runtime, counts) = test_runtime(&temp);
+        let runtime = Arc::new(runtime);
+
+        let ready_path = temp.path().join("duration-ready.txt");
+        let task_runtime = runtime.clone();
+        let ready_clone = ready_path.clone();
+        let join = tokio::spawn(async move {
+            task_runtime
+                .serve_ui_with_options(
+                    "127.0.0.1:0".parse().expect("loopback"),
+                    "local-user".to_owned(),
+                    ThemePreference::System,
+                    Some(ready_clone),
+                    UiRunOptions {
+                        duration: Some(Duration::from_millis(120)),
+                        runtime_enabled: true,
+                        json_status: false,
+                    },
+                )
+                .await
+        });
+        let _base = wait_for_ready(&runtime, &ready_path).await;
+        let status = tokio::time::timeout(Duration::from_secs(5), join)
+            .await
+            .expect("duration timeout")
+            .expect("duration task")
+            .expect("duration serve");
+        assert!(!status.running);
+        assert_eq!(counts.activity_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.capture_stops.load(Ordering::SeqCst), 1);
+
+        let ready_path = temp.path().join("shutdown-ready.txt");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task_runtime = runtime.clone();
+        let ready_clone = ready_path.clone();
+        let join = tokio::spawn(async move {
+            task_runtime
+                .serve_ui_with_shutdown(
+                    "127.0.0.1:0".parse().expect("loopback"),
+                    "local-user".to_owned(),
+                    ThemePreference::System,
+                    Some(ready_clone),
+                    UiRunOptions::default(),
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                )
+                .await
+        });
+        let _base = wait_for_ready(&runtime, &ready_path).await;
+        shutdown_tx.send(()).expect("send shutdown");
+        let status = tokio::time::timeout(Duration::from_secs(5), join)
+            .await
+            .expect("shutdown timeout")
+            .expect("shutdown task")
+            .expect("shutdown serve");
+        assert!(!status.running);
+        assert_eq!(counts.activity_stops.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.capture_stops.load(Ordering::SeqCst), 2);
+        assert!(!runtime.runtime_status().running);
+        assert!(!runtime.runtime_status().activity.live);
+        assert!(!runtime.runtime_status().capture.live);
+    }
 }

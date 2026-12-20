@@ -21,6 +21,8 @@ pub struct AppConfig {
     pub ui_bind: SocketAddr,
     pub ui_agent_id: String,
     pub key_source: KeySource,
+    pub capture_tick_interval_secs: u64,
+    pub retention_purge_interval_secs: u64,
 }
 
 impl AppConfig {
@@ -79,12 +81,18 @@ impl AppConfig {
                 ))
             }
         };
+        let capture_tick_interval_secs =
+            parse_interval("THENDOCK_CAPTURE_TICK_INTERVAL_SECS", 5, 1..=60)?;
+        let retention_purge_interval_secs =
+            parse_interval("THENDOCK_RETENTION_PURGE_INTERVAL_SECS", 3600, 60..=86_400)?;
         Ok(Self {
             data_dir,
             device_id,
             ui_bind,
             ui_agent_id,
             key_source,
+            capture_tick_interval_secs,
+            retention_purge_interval_secs,
         })
     }
 
@@ -97,6 +105,8 @@ impl AppConfig {
                 .expect("static loopback address is valid"),
             ui_agent_id: "local-user".to_owned(),
             key_source: KeySource::Auto,
+            capture_tick_interval_secs: 5,
+            retention_purge_interval_secs: 3600,
         }
     }
 
@@ -152,6 +162,28 @@ fn require_passphrase(passphrase: Option<String>) -> Result<SecretBytes, String>
         return Err("THENDOCK_PASSPHRASE must contain at least 8 characters".to_owned());
     }
     Ok(SecretBytes::new(passphrase.into_bytes()))
+}
+
+fn parse_interval(
+    name: &str,
+    default: u64,
+    allowed: std::ops::RangeInclusive<u64>,
+) -> Result<u64, String> {
+    let Some(raw) = env::var(name).ok() else {
+        return Ok(default);
+    };
+    let value = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("{name} must be an integer number of seconds"))?;
+    if !allowed.contains(&value) {
+        return Err(format!(
+            "{name} must be within {}..={} seconds",
+            allowed.start(),
+            allowed.end()
+        ));
+    }
+    Ok(value)
 }
 
 fn default_data_dir() -> Result<PathBuf, String> {

@@ -719,7 +719,7 @@ async fn tray_control(
         );
     }
     let tray = state.service.lifecycle.tray();
-    tray.set_paused(request.paused);
+    tray.try_set_paused(request.paused)?;
     Ok(Json(tray.status()))
 }
 
