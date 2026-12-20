@@ -374,14 +374,18 @@ fn uncertain_secondary_or_partial_overlap_is_skipped_with_safe_gaps_only() {
         .collect();
     assert_eq!(
         titles,
-        vec!["SecretPasswords /private/vault.kdbx", "Unknown bounds"]
+        vec![
+            "SecretPasswords /private/vault.kdbx",
+            "Left only",
+            "Unknown bounds"
+        ]
     );
     let left_windows = harness.gate.last_windows("left");
     let left_titles: Vec<_> = left_windows
         .iter()
         .map(|item| item.title.as_deref().unwrap_or_default())
         .collect();
-    assert_eq!(left_titles, vec!["Left only", "Unknown bounds"]);
+    assert_eq!(left_titles, titles);
 
     harness.clock.advance_secs(1);
     harness.gate.set("right", DisplayPrivacy::Excluded);

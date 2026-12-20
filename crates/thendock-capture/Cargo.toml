@@ -11,6 +11,7 @@ png = "0.18"
 serde.workspace = true
 sha2 = "0.10"
 thendock-core = { path = "../thendock-core" }
+thendock-privacy = { path = "../thendock-privacy" }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -21,3 +22,4 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile = "3"

@@ -7,6 +7,7 @@
 pub mod engine;
 pub mod frame;
 pub mod policy;
+pub mod privacy_adapter;
 pub mod traits;
 
 #[cfg(windows)]
@@ -24,8 +25,12 @@ pub use policy::{
     CapturePolicy, DisplayCadence, DisplayPolicy, EffectiveCadence, DEFAULT_ACTIVE_INTERVAL_SECS,
     DEFAULT_CHANGE_POLL_INTERVAL_SECS, DEFAULT_THUMBNAIL_MAX_EDGE,
 };
+pub use privacy_adapter::{
+    PrivacyPolicyGate, SnapshotPrivacySource, WindowPrivacyFacts, WindowPrivacySource,
+};
 pub use traits::{
-    DisplayPrivacy, DisplaySession, EvidenceRemovalReason, EvidenceSink, PrivacyGate, ScreenSource,
+    DisplayPrivacy, DisplaySession, EvidenceRemovalReason, EvidenceSink, MaskRegion, OcrInput,
+    PrivacyGate, ScreenSource,
 };
 
 #[cfg(windows)]

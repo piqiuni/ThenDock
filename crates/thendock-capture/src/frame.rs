@@ -1,6 +1,10 @@
 use sha2::{Digest, Sha256};
 use thendock_core::{CoreError, CoreResult};
 
+use crate::traits::MaskRegion;
+
+const PRIVACY_MASK_PIXEL: [u8; 4] = [0, 0, 0, 255];
+
 /// Uncompressed RGBA pixels returned by a screen source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFrame {
@@ -48,6 +52,31 @@ impl RawFrame {
 
     pub fn perceptual_hash(&self) -> u64 {
         perceptual_dhash_rgba(self.width, self.height, &self.rgba)
+    }
+
+    /// Clears all mask regions in place. Every region is validated before any
+    /// pixel is changed, so a rejected decision never yields a partial mask.
+    pub fn apply_mask(&mut self, regions: &[MaskRegion]) -> CoreResult<()> {
+        self.validate()?;
+        if regions.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "privacy mask requires at least one region".into(),
+            ));
+        }
+        for region in regions {
+            region.validate_within(self.width, self.height)?;
+        }
+        for region in regions {
+            let x = region.x as usize * 4;
+            let row_bytes = region.width as usize * 4;
+            for y in region.y..region.y + region.height {
+                let start = (y as usize * self.width as usize) * 4 + x;
+                for pixel in self.rgba[start..start + row_bytes].chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&PRIVACY_MASK_PIXEL);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -200,7 +229,7 @@ pub fn make_thumbnail(frame: &RawFrame, max_edge: u32) -> CoreResult<RawFrame> {
 
 /// Blob key used for the thumbnail derived from a pixel blob.
 pub fn thumbnail_blob_id(blob_id: &str) -> String {
-    format!("{blob_id}#thumb")
+    format!("{blob_id}-thumb")
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -242,5 +271,29 @@ mod tests {
         let thumb = make_thumbnail(&frame, 16).unwrap();
         assert_eq!((thumb.width, thumb.height), (16, 16));
         assert_eq!(thumb.rgba.len(), 16 * 16 * 4);
+    }
+
+    #[test]
+    fn mask_validation_is_atomic_and_clears_only_requested_pixels() {
+        let sentinel = [222, 173, 190, 239];
+        let mut frame = RawFrame::solid(8, 8, sentinel).unwrap();
+        let original = frame.rgba.clone();
+        let invalid = [MaskRegion::new(1, 1, 4, 4), MaskRegion::new(7, 7, 2, 2)];
+        assert!(frame.apply_mask(&invalid).is_err());
+        assert_eq!(frame.rgba, original);
+        assert!(frame.apply_mask(&[]).is_err());
+        assert_eq!(frame.rgba, original);
+
+        let valid = [MaskRegion::new(1, 1, 4, 4), MaskRegion::new(6, 6, 2, 2)];
+        frame.apply_mask(&valid).unwrap();
+        for y in 0..8 {
+            for x in 0..8 {
+                let offset = (y * 8 + x) * 4;
+                let pixel = &frame.rgba[offset..offset + 4];
+                let masked = ((1..5).contains(&x) && (1..5).contains(&y)) || (x >= 6 && y >= 6);
+                let expected = if masked { [0, 0, 0, 255] } else { sentinel };
+                assert_eq!(pixel, expected, "pixel ({x}, {y})");
+            }
+        }
     }
 }
