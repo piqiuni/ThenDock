@@ -1,0 +1,246 @@
+use sha2::{Digest, Sha256};
+use thendock_core::{CoreError, CoreResult};
+
+/// Uncompressed RGBA pixels returned by a screen source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl RawFrame {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> CoreResult<Self> {
+        let frame = Self {
+            width,
+            height,
+            rgba,
+        };
+        frame.validate()?;
+        Ok(frame)
+    }
+
+    pub fn solid(width: u32, height: u32, rgba: [u8; 4]) -> CoreResult<Self> {
+        let len = rgba_len(width, height)?;
+        let mut pixels = vec![0_u8; len];
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&rgba);
+        }
+        Self::new(width, height, pixels)
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        let expected = rgba_len(self.width, self.height)?;
+        if self.rgba.len() != expected {
+            return Err(CoreError::InvalidInput(format!(
+                "RGBA buffer length {} does not match {}x{} ({expected})",
+                self.rgba.len(),
+                self.width,
+                self.height
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn content_hash(&self) -> String {
+        content_hash_rgba(self.width, self.height, &self.rgba)
+    }
+
+    pub fn perceptual_hash(&self) -> u64 {
+        perceptual_dhash_rgba(self.width, self.height, &self.rgba)
+    }
+}
+
+fn rgba_len(width: u32, height: u32) -> CoreResult<usize> {
+    if width == 0 || height == 0 {
+        return Err(CoreError::InvalidInput(
+            "frame dimensions must be greater than zero".into(),
+        ));
+    }
+    let pixels = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| CoreError::InvalidInput("frame dimensions overflow".into()))?;
+    pixels
+        .checked_mul(4)
+        .ok_or_else(|| CoreError::InvalidInput("RGBA buffer size overflow".into()))
+}
+
+/// Deterministic SHA-256 over the RGBA pixels and dimensions.
+pub fn content_hash_rgba(width: u32, height: u32, rgba: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"then-dock-rgba-v1\0");
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    hasher.update(rgba);
+    hex_lower(&hasher.finalize())
+}
+
+/// 64-bit dHash over a 9x8 luminance grid sampled from the source frame.
+pub fn perceptual_dhash_rgba(width: u32, height: u32, rgba: &[u8]) -> u64 {
+    if width == 0 || height == 0 || rgba.len() < rgba_len(width, height).unwrap_or(usize::MAX) {
+        return 0;
+    }
+    let mut grid = [0_u32; 72];
+    for gy in 0..8_u64 {
+        let y0 = gy * height as u64 / 8;
+        let y1 = ((gy + 1) * height as u64 / 8)
+            .max(y0 + 1)
+            .min(height as u64);
+        for gx in 0..9_u64 {
+            let x0 = gx * width as u64 / 9;
+            let x1 = ((gx + 1) * width as u64 / 9).max(x0 + 1).min(width as u64);
+            let mut sum = 0_u64;
+            let mut count = 0_u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let offset = ((y as usize * width as usize) + x as usize) * 4;
+                    let r = rgba[offset] as u64;
+                    let g = rgba[offset + 1] as u64;
+                    let b = rgba[offset + 2] as u64;
+                    sum += (299 * r + 587 * g + 114 * b) / 1000;
+                    count += 1;
+                }
+            }
+            grid[(gy * 9 + gx) as usize] = (sum / count) as u32;
+        }
+    }
+
+    let mut hash = 0_u64;
+    for y in 0..8_usize {
+        for x in 0..8_usize {
+            let left = grid[y * 9 + x];
+            let right = grid[y * 9 + x + 1];
+            hash = (hash << 1) | u64::from(right > left);
+        }
+    }
+    hash
+}
+
+/// Encodes RGBA pixels as an opaque 8-bit PNG.
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> CoreResult<Vec<u8>> {
+    let expected = rgba_len(width, height)?;
+    if rgba.len() != expected {
+        return Err(CoreError::InvalidInput(format!(
+            "RGBA buffer length {} does not match {width}x{height}",
+            rgba.len()
+        )));
+    }
+    let mut output = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut output, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| CoreError::Serialization(format!("PNG header: {error}")))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|error| CoreError::Serialization(format!("PNG encode: {error}")))?;
+    }
+    Ok(output)
+}
+
+/// Produces a separate thumbnail frame whose longest edge is at most `max_edge`.
+pub fn make_thumbnail(frame: &RawFrame, max_edge: u32) -> CoreResult<RawFrame> {
+    frame.validate()?;
+    if max_edge == 0 {
+        return Err(CoreError::InvalidInput(
+            "thumbnail max_edge must be greater than zero".into(),
+        ));
+    }
+    if frame.width <= max_edge && frame.height <= max_edge {
+        return Ok(frame.clone());
+    }
+
+    let (target_width, target_height) = if frame.width >= frame.height {
+        let width = max_edge;
+        let height = ((frame.height as u64 * max_edge as u64 + frame.width as u64 / 2)
+            / frame.width as u64)
+            .max(1) as u32;
+        (width, height)
+    } else {
+        let height = max_edge;
+        let width = ((frame.width as u64 * max_edge as u64 + frame.height as u64 / 2)
+            / frame.height as u64)
+            .max(1) as u32;
+        (width, height)
+    };
+
+    let mut output = vec![0_u8; rgba_len(target_width, target_height)?];
+    for ty in 0..target_height {
+        let y0 = ty as u64 * frame.height as u64 / target_height as u64;
+        let y1 = ((ty as u64 + 1) * frame.height as u64 / target_height as u64)
+            .max(y0 + 1)
+            .min(frame.height as u64);
+        for tx in 0..target_width {
+            let x0 = tx as u64 * frame.width as u64 / target_width as u64;
+            let x1 = ((tx as u64 + 1) * frame.width as u64 / target_width as u64)
+                .max(x0 + 1)
+                .min(frame.width as u64);
+            let mut totals = [0_u64; 4];
+            let mut count = 0_u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let src = ((y as usize * frame.width as usize) + x as usize) * 4;
+                    for channel in 0..4 {
+                        totals[channel] += frame.rgba[src + channel] as u64;
+                    }
+                    count += 1;
+                }
+            }
+            let dst = ((ty as usize * target_width as usize) + tx as usize) * 4;
+            for channel in 0..4 {
+                output[dst + channel] = ((totals[channel] + count / 2) / count) as u8;
+            }
+        }
+    }
+    RawFrame::new(target_width, target_height, output)
+}
+
+/// Blob key used for the thumbnail derived from a pixel blob.
+pub fn thumbnail_blob_id(blob_id: &str) -> String {
+    format!("{blob_id}#thumb")
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_frame_validation_and_hashes_are_stable() {
+        let frame = RawFrame::solid(16, 16, [10, 20, 30, 255]).unwrap();
+        assert_eq!(frame.content_hash().len(), 64);
+        assert_eq!(frame.content_hash(), frame.clone().content_hash());
+        assert_eq!(perceptual_dhash_rgba(16, 16, &frame.rgba), 0);
+        assert!(RawFrame::new(2, 2, vec![0; 3]).is_err());
+        assert!(RawFrame::solid(0, 1, [0; 4]).is_err());
+    }
+
+    #[test]
+    fn png_encoding_and_thumbnail_preserve_pixels() {
+        let mut pixels = vec![0_u8; 64 * 64 * 4];
+        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let x = (index % 64) as u8;
+            let y = (index / 64) as u8;
+            pixel.copy_from_slice(&[x * 4, y * 4, (x ^ y) * 3, 255]);
+        }
+        let frame = RawFrame::new(64, 64, pixels).unwrap();
+        let png = encode_png_rgba(frame.width, frame.height, &frame.rgba).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+        let thumb = make_thumbnail(&frame, 16).unwrap();
+        assert_eq!((thumb.width, thumb.height), (16, 16));
+        assert_eq!(thumb.rgba.len(), 16 * 16 * 4);
+    }
+}
