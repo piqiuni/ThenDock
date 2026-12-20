@@ -174,14 +174,20 @@ fn registration_validation_and_resource_release_predicate_are_strict() {
     assert!(manager.install("missing").is_err());
 
     assert!(ModuleResources::default().is_released());
-    let mut retained = ModuleResources::default();
-    retained.listeners = 1;
+    let retained = ModuleResources {
+        listeners: 1,
+        ..Default::default()
+    };
     assert!(!retained.is_released());
-    let mut negative = ModuleResources::default();
-    negative.private_working_set_mb = -1.0;
+    let negative = ModuleResources {
+        private_working_set_mb: -1.0,
+        ..Default::default()
+    };
     assert!(!negative.is_released());
-    let mut nan_value = ModuleResources::default();
-    nan_value.private_working_set_mb = f64::NAN;
+    let nan_value = ModuleResources {
+        private_working_set_mb: f64::NAN,
+        ..Default::default()
+    };
     assert!(!nan_value.is_released());
 
     let mut fake = FakeModule::new("fake").with_enabled().with_permission(true);

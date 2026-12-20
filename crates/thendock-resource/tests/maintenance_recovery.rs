@@ -33,7 +33,7 @@ fn deletion_ledger_rebuild_skips_deleted_records_and_derived_rows() {
     assert_eq!(ledger.tombstones().len(), 2);
     assert!(ledger.record_deletion(" ", at(12)).is_err());
 
-    let candidates = vec![
+    let candidates = [
         IndexCandidate {
             id: "index-valid".to_owned(),
             source_ids: vec!["obs-2".to_owned(), "obs-3".to_owned()],
