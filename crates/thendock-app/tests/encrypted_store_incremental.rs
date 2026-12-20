@@ -493,7 +493,10 @@ fn visual_deletes_remove_blobs_only_after_the_last_reference() {
     assert!(store.delete_visual_evidence_by_id("shot-1").unwrap());
     assert!(blobs.deleted.lock().unwrap().is_empty());
     assert!(store.delete_visual_evidence_by_id("shot-2").unwrap());
-    assert_eq!(*blobs.deleted.lock().unwrap(), vec!["blob-shared"]);
+    assert_eq!(
+        *blobs.deleted.lock().unwrap(),
+        vec!["blob-shared", "blob-shared-thumb"]
+    );
 
     let report = store
         .delete(&DeleteFilter {
@@ -507,10 +510,46 @@ fn visual_deletes_remove_blobs_only_after_the_last_reference() {
     assert_eq!(report.derived_items, 1);
     assert_eq!(
         *blobs.deleted.lock().unwrap(),
-        vec!["blob-shared", "blob-unique"]
+        vec![
+            "blob-shared",
+            "blob-shared-thumb",
+            "blob-unique",
+            "blob-unique-thumb"
+        ]
     );
     assert!(!store.delete_visual_evidence_by_id("shot-3").unwrap());
-    assert_eq!(blobs.deleted.lock().unwrap().len(), 2);
+    assert_eq!(blobs.deleted.lock().unwrap().len(), 4);
+
+    let parent = visual("shot-parent", 30, "blob-parent", None);
+    let collision = visual("shot-collision", 40, "blob-parent-thumb", None);
+    assert!(store.insert_visual_evidence(&parent).unwrap());
+    assert!(store.insert_visual_evidence(&collision).unwrap());
+    assert!(store.delete_visual_evidence_by_id("shot-parent").unwrap());
+    assert_eq!(
+        *blobs.deleted.lock().unwrap(),
+        vec![
+            "blob-shared",
+            "blob-shared-thumb",
+            "blob-unique",
+            "blob-unique-thumb",
+            "blob-parent",
+        ]
+    );
+    assert!(store
+        .delete_visual_evidence_by_id("shot-collision")
+        .unwrap());
+    assert_eq!(
+        *blobs.deleted.lock().unwrap(),
+        vec![
+            "blob-shared",
+            "blob-shared-thumb",
+            "blob-unique",
+            "blob-unique-thumb",
+            "blob-parent",
+            "blob-parent-thumb",
+            "blob-parent-thumb-thumb",
+        ]
+    );
 }
 
 fn large_scene(count: usize, prefix: &str) -> SyntheticScene {
@@ -794,6 +833,19 @@ fn v1_schema_migrates_transactionally_and_duplicate_or_corrupt_v1_rolls_back() {
     drop(connection);
 
     let provider = FixedKeyProvider::with_key(key.clone(), true);
+    let legacy_before_failure = legacy_rows(&path);
+    let wrong = FixedKeyProvider::with_key(MasterKey::from_bytes([10; 32]), true);
+    let error = open_error(EncryptedSqliteContextStore::open(&path, wrong, None));
+    assert!(matches!(error, CoreError::Storage(_)), "{error}");
+    assert!(error.to_string().contains("cannot decrypt observation"));
+    assert_eq!(legacy_rows(&path), legacy_before_failure);
+    let wrong_key_version: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(wrong_key_version, LEGACY_SCHEMA_VERSION);
+    assert!(!table_exists(&path, "encrypted_context_meta"));
+
     {
         let store = EncryptedSqliteContextStore::open(&path, provider.clone(), None).unwrap();
         assert_eq!(store.schema_version(), SCHEMA_VERSION);
@@ -862,8 +914,26 @@ fn v1_schema_migrates_transactionally_and_duplicate_or_corrupt_v1_rolls_back() {
     assert_eq!(read_envelopes(&path).len(), 4);
     assert_bytes_absent(&path, &["obs-legacy", "LEGACY_SECRET", "LEGACY_OCR"]);
 
+    let migrated_envelopes = read_envelopes(&path);
     let reopened = EncryptedSqliteContextStore::open(&path, provider.clone(), None).unwrap();
-    assert_eq!(reopened.stats().unwrap().observations, 1);
+    assert_eq!(
+        reopened.stats().unwrap(),
+        StoreStats {
+            observations: 1,
+            snapshots: 1,
+            visual_evidence: 1,
+            gaps: 1,
+        }
+    );
+    assert_eq!(read_envelopes(&path), migrated_envelopes);
+    let search = reopened
+        .search(&SearchQuery {
+            text: Some("LEGACY_SECRET".into()),
+            ..SearchQuery::default()
+        })
+        .unwrap();
+    assert_eq!(search.observations.len(), 1);
+    assert_eq!(search.observations[0].observation.id, "obs-legacy");
     drop(reopened);
 
     let duplicate_path = directory.path().join("legacy-duplicate.sqlite3");
@@ -900,6 +970,24 @@ fn v1_schema_migrates_transactionally_and_duplicate_or_corrupt_v1_rolls_back() {
         .unwrap();
     assert_eq!(duplicate_version, LEGACY_SCHEMA_VERSION);
     assert!(!table_exists(&duplicate_path, "encrypted_context_meta"));
+    let duplicate_connection = Connection::open(&duplicate_path).unwrap();
+    duplicate_connection
+        .execute(
+            "DELETE FROM encrypted_context_records WHERE row_id = (
+                 SELECT MAX(row_id) FROM encrypted_context_records
+             )",
+            [],
+        )
+        .unwrap();
+    drop(duplicate_connection);
+    let recovered =
+        EncryptedSqliteContextStore::open(&duplicate_path, provider.clone(), None).unwrap();
+    assert_eq!(recovered.stats().unwrap().observations, 1);
+    assert_eq!(
+        recovered.get_observation("obs-duplicate").unwrap(),
+        Some(observation("obs-duplicate", 0, "FIRST"))
+    );
+    drop(recovered);
 
     let corrupt_path = directory.path().join("legacy-corrupt.sqlite3");
     let corrupt_connection = init_v1(&corrupt_path);
@@ -911,13 +999,14 @@ fn v1_schema_migrates_transactionally_and_duplicate_or_corrupt_v1_rolls_back() {
     );
     drop(corrupt_connection);
     let connection = Connection::open(&corrupt_path).unwrap();
-    let mut envelope: Vec<u8> = connection
+    let original_envelope: Vec<u8> = connection
         .query_row(
             "SELECT envelope FROM encrypted_context_records LIMIT 1",
             [],
             |row| row.get(0),
         )
         .unwrap();
+    let mut envelope = original_envelope.clone();
     let last = envelope.len() - 1;
     envelope[last] ^= 0x01;
     connection
@@ -930,7 +1019,7 @@ fn v1_schema_migrates_transactionally_and_duplicate_or_corrupt_v1_rolls_back() {
     let before = legacy_rows(&corrupt_path);
     let error = open_error(EncryptedSqliteContextStore::open(
         &corrupt_path,
-        provider,
+        provider.clone(),
         None,
     ));
     let message = error.to_string();
@@ -946,6 +1035,33 @@ fn v1_schema_migrates_transactionally_and_duplicate_or_corrupt_v1_rolls_back() {
         .unwrap();
     assert_eq!(corrupt_version, LEGACY_SCHEMA_VERSION);
     assert!(!table_exists(&corrupt_path, "encrypted_context_meta"));
+    let error = open_error(EncryptedSqliteContextStore::open(
+        &corrupt_path,
+        provider.clone(),
+        None,
+    ));
+    assert!(error
+        .to_string()
+        .contains("cannot decrypt observation legacy row"));
+    assert_eq!(legacy_rows(&corrupt_path), before);
+
+    let connection = Connection::open(&corrupt_path).unwrap();
+    connection
+        .execute(
+            "UPDATE encrypted_context_records SET envelope = ?1 WHERE row_id = 1",
+            [original_envelope],
+        )
+        .unwrap();
+    drop(connection);
+    let recovered = EncryptedSqliteContextStore::open(&corrupt_path, provider, None).unwrap();
+    assert_eq!(recovered.stats().unwrap().observations, 1);
+    let search = recovered
+        .search(&SearchQuery {
+            text: Some("CORRUPT_SECRET".into()),
+            ..SearchQuery::default()
+        })
+        .unwrap();
+    assert_eq!(search.observations.len(), 1);
 }
 
 #[test]
