@@ -1292,6 +1292,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "thendock-agent-adapters"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thendock-core",
+]
+
+[[package]]
 name = "thendock-capture"
 version = "0.1.0"
 dependencies = [

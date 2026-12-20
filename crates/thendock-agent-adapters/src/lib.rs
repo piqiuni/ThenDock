@@ -1,0 +1,42 @@
+//! Read-only adapters for authorized AI agent session history.
+
+mod adapters;
+mod model;
+mod observation;
+mod open;
+mod parser;
+mod query;
+mod registry;
+mod restore;
+mod status;
+
+pub use adapters::{
+    ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, LocalAdapterConfig,
+    AGENT_EXPORT_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV,
+};
+pub use model::{
+    AgentMessage, AgentMessageRole, AgentSession, AgentSource, EvidenceOrigin, FileOperation,
+    FileReference, GitAttribution, TaskProgress, TaskStatus, ToolEvent, ToolStatus,
+};
+pub use observation::session_observation;
+pub use open::{
+    AgentOpenPreview, AgentSessionOpener, ConfirmedSessionOpen, SessionOpenGate,
+    SessionOpenReceipt, SessionOpenRequest, SessionOpenResult,
+};
+pub use query::{
+    AgentContentMatch, AgentQueryResult, AgentQueryService, AgentSearchHit, AgentSearchQuery,
+    AuthorizedConversation, ContentMatchKind,
+};
+pub use registry::{
+    AgentSourceAdapter, AgentSourceRegistry, DeleteConfirmation, RefreshReport, SourceQueryReport,
+    SourceRefreshEntry,
+};
+pub use restore::AgentSessionRestoreAdapter;
+pub(crate) use status::{
+    adapter_version, aggregate_warnings, degraded_capabilities, local_capabilities,
+};
+pub use status::{
+    AdapterLoad, AdapterVersion, AdapterWarning, AdapterWarningCode, AgentSourceStatus,
+    AuthorizationState, AvailabilityState, CapabilityMatrixEntry, SessionEntryState,
+    SourceAccessState,
+};
