@@ -468,7 +468,7 @@ fn run_worker(
     ready: Sender<Result<(), RuntimeSchedulerError>>,
 ) {
     let started_at = context.clock.now();
-    let initial_state = context.recording.state().unwrap_or(RecordingState::Active);
+    let initial_state = context.recording.state().unwrap_or(RecordingState::Paused);
     let subscription_id = context
         .recording
         .subscribe(move |_| {
@@ -531,9 +531,10 @@ fn run_worker(
 
         let now = context.clock.now();
         let controller_ok = refresh_recording_state(&context, &mut last_state);
+        let consent_granted = sync_capture_consent(&context, &mut live, now, controller_ok);
         check_activity_health(&context, &mut live, now);
-        ensure_activity(&context, &mut live, last_state, now);
-        ensure_capture(&context, &mut live, last_state, now);
+        ensure_activity(&context, &mut live, last_state, consent_granted, now);
+        ensure_capture(&context, &mut live, last_state, consent_granted, now);
         sync_activity_pause(&context, &mut live, last_state, now);
         run_retention_if_due(&context, &mut live, now);
         if controller_ok {
@@ -578,6 +579,54 @@ fn refresh_recording_state(context: &WorkerContext, last_state: &mut RecordingSt
     }
 }
 
+fn sync_capture_consent(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    now: Timestamp,
+    controller_ok: bool,
+) -> bool {
+    let granted = match context.recording.capture_consent_granted() {
+        Ok(granted) => controller_ok && granted,
+        Err(error) => {
+            record_global_error(
+                context,
+                format!("recording consent state unavailable; capture stopped: {error}"),
+            );
+            false
+        }
+    };
+    if granted {
+        return true;
+    }
+
+    if let Some(mut capture) = live.capture.take() {
+        if let Err(error) = capture.stop() {
+            record_task_error(
+                context,
+                TaskKind::Capture,
+                format!("capture stop after consent rejection: {error}"),
+            );
+        }
+        update_capture_status(context, capture.as_ref());
+    }
+    if let Some(mut activity) = live.activity.take() {
+        if let Err(error) = activity.stop() {
+            record_task_error(
+                context,
+                TaskKind::Activity,
+                format!("activity stop after consent rejection: {error}"),
+            );
+        }
+    }
+    live.activity_paused = None;
+    live.next_pause_sync = None;
+    live.next_activity_attempt = Some(now);
+    live.next_capture_attempt = Some(now);
+    live.next_capture = None;
+    live.capture_state = RecordingState::Paused;
+    false
+}
+
 fn check_activity_health(context: &WorkerContext, live: &mut LiveTasks, now: Timestamp) {
     let failure = live
         .activity
@@ -609,9 +658,11 @@ fn ensure_activity(
     context: &WorkerContext,
     live: &mut LiveTasks,
     recording_state: RecordingState,
+    consent_granted: bool,
     now: Timestamp,
 ) {
-    if live.activity.is_some()
+    if !consent_granted
+        || live.activity.is_some()
         || !live
             .next_activity_attempt
             .is_some_and(|attempt| now >= attempt)
@@ -661,9 +712,11 @@ fn ensure_capture(
     context: &WorkerContext,
     live: &mut LiveTasks,
     recording_state: RecordingState,
+    consent_granted: bool,
     now: Timestamp,
 ) {
-    if live.capture.is_some()
+    if !consent_granted
+        || live.capture.is_some()
         || !live
             .next_capture_attempt
             .is_some_and(|attempt| now >= attempt)
@@ -984,7 +1037,7 @@ fn cleanup_worker(
     if let Some(id) = subscription_id {
         let _ = context.recording.unsubscribe(id);
     }
-    let recording_state = context.recording.state().unwrap_or(RecordingState::Active);
+    let recording_state = context.recording.state().unwrap_or(RecordingState::Paused);
     let stopped_at = context.clock.now();
     if let Some(tasks) = live.as_deref() {
         publish_worker_status(
@@ -1450,6 +1503,62 @@ mod tests {
                 && scheduler.status().recording_state == RecordingState::Active
         });
         scheduler.stop().expect("stop");
+    }
+
+    #[test]
+    fn consent_gate_controls_task_creation_and_survives_scheduler_restart() {
+        let clock = ManualClock::new(t0());
+        let recording = Arc::new(RecordingController::with_clock_and_capture_consent(
+            clock.clone(),
+            false,
+        ));
+        let activity = Arc::new(ActivityState::default());
+        let capture = Arc::new(CaptureState::default());
+        let retention = Arc::new(RetentionState::default());
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(10), Duration::from_secs(3600)),
+            clock,
+            recording.clone(),
+            fake_hooks(activity.clone(), capture.clone(), retention),
+        );
+
+        let unconsented = scheduler.start().expect("start without consent");
+        assert!(unconsented.running);
+        assert_eq!(unconsented.recording_state, RecordingState::Paused);
+        assert!(scheduler.resume().is_err(), "resume must not grant consent");
+        assert_eq!(activity.creates.load(Ordering::SeqCst), 0);
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 0);
+        assert_eq!(capture.ticks.load(Ordering::SeqCst), 0);
+        assert!(!activity.live.load(Ordering::SeqCst));
+        assert!(!capture.live.load(Ordering::SeqCst));
+
+        recording
+            .grant_capture_consent()
+            .expect("explicit consent grant");
+        wait_until("tasks created after explicit consent", || {
+            activity.live.load(Ordering::SeqCst)
+                && capture.live.load(Ordering::SeqCst)
+                && capture.active_ticks.load(Ordering::SeqCst) >= 1
+        });
+        assert_eq!(activity.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 1);
+
+        recording
+            .revoke_capture_consent()
+            .expect("explicit consent revoke");
+        wait_until("tasks stopped after consent revoke", || {
+            !activity.live.load(Ordering::SeqCst) && !capture.live.load(Ordering::SeqCst)
+        });
+        assert_eq!(activity.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.stops.load(Ordering::SeqCst), 1);
+        scheduler.stop().expect("stop after revoke");
+
+        scheduler.start().expect("restart after revoke");
+        assert_eq!(activity.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 1);
+        assert!(!activity.live.load(Ordering::SeqCst));
+        assert!(!capture.live.load(Ordering::SeqCst));
+        scheduler.stop().expect("final stop");
     }
 
     #[test]

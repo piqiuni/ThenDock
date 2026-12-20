@@ -17,12 +17,13 @@ use thendock_mcp::{
     McpServerConfig,
 };
 use thendock_privacy::{
-    EncryptedBlobStore, EncryptedJsonStore, EncryptedTempStore, ExclusionPolicy, KeyProvider,
-    LifecycleService, NoopPendingTasks, RecordingController,
+    EncryptedBlobStore, EncryptedJsonStore, EncryptedRecordingConsentStore, EncryptedTempStore,
+    ExclusionPolicy, KeyProvider, LifecycleService, NoopPendingTasks, RecordingConsentState,
+    RecordingController,
 };
 use thendock_ui::{
-    DisabledOcr, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
-    UiServerConfig, UiServerOptions, UiService,
+    DisabledOcr, RecordingConsentState as UiRecordingConsentState, ThemePreference, TrayControl,
+    UiHealthProvider, UiLifecycle, UiServer, UiServerConfig, UiServerOptions, UiService,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -51,6 +52,7 @@ pub struct AppRuntime {
     audit: Arc<JsonlAuditLog>,
     application: Arc<ApplicationService>,
     recording: Arc<RecordingController>,
+    consent_store: Arc<EncryptedRecordingConsentStore>,
     policy: Arc<RwLock<ExclusionPolicy>>,
     lifecycle: Arc<LifecycleService>,
     adapters: AdapterAssembly,
@@ -107,7 +109,15 @@ impl AppRuntime {
         };
         policy.validate().context("invalid exclusion policy")?;
         let policy = Arc::new(RwLock::new(policy));
-        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let consent_store = Arc::new(EncryptedRecordingConsentStore::new(
+            config.policy_dir(),
+            loaded_key.provider.clone(),
+        ));
+        let consent = consent_store.status();
+        let recording = Arc::new(RecordingController::with_clock_and_capture_consent(
+            clock.clone(),
+            consent.allows_capture(),
+        ));
         let store_trait: Arc<dyn ContextStore> = store.clone();
         let lifecycle = Arc::new(
             LifecycleService::new(
@@ -159,6 +169,7 @@ impl AppRuntime {
             audit,
             application,
             recording,
+            consent_store,
             policy,
             lifecycle,
             adapters,
@@ -204,6 +215,30 @@ impl AppRuntime {
 
     pub fn recording(&self) -> Arc<RecordingController> {
         self.recording.clone()
+    }
+
+    pub fn recording_consent(&self) -> RecordingConsentState {
+        self.consent_store.status()
+    }
+
+    pub fn grant_recording_consent(&self) -> Result<RecordingConsentState> {
+        self.consent_store
+            .save(RecordingConsentState::Granted)
+            .context("failed to persist recording consent")?;
+        self.recording
+            .grant_capture_consent()
+            .context("failed to enable recording after consent")?;
+        Ok(self.recording_consent())
+    }
+
+    pub fn decline_recording_consent(&self) -> Result<RecordingConsentState> {
+        self.recording
+            .revoke_capture_consent()
+            .context("failed to pause recording before declining consent")?;
+        self.consent_store
+            .save(RecordingConsentState::Denied)
+            .context("failed to persist declined recording consent")?;
+        Ok(self.recording_consent())
     }
 
     pub fn temp_store(&self) -> EncryptedTempStore {
@@ -505,8 +540,10 @@ impl AppRuntime {
             kind: PrincipalKind::User,
             display_name: None,
         };
-        let tray_control: Arc<dyn TrayControl> =
-            Arc::new(RecordingTrayControl::new(self.recording.clone()));
+        let tray_control: Arc<dyn TrayControl> = Arc::new(RecordingTrayControl::new(
+            self.recording.clone(),
+            self.consent_store.clone(),
+        ));
         let ui_lifecycle = Arc::new(UiLifecycle::with_control(tray_control));
         let service = UiService::new(
             self.store.clone(),
@@ -616,11 +653,18 @@ impl Drop for AppRuntime {
 
 struct RecordingTrayControl {
     recording: Arc<RecordingController>,
+    consent_store: Arc<EncryptedRecordingConsentStore>,
 }
 
 impl RecordingTrayControl {
-    fn new(recording: Arc<RecordingController>) -> Self {
-        Self { recording }
+    fn new(
+        recording: Arc<RecordingController>,
+        consent_store: Arc<EncryptedRecordingConsentStore>,
+    ) -> Self {
+        Self {
+            recording,
+            consent_store,
+        }
     }
 }
 
@@ -636,6 +680,31 @@ impl TrayControl for RecordingTrayControl {
             self.recording.resume_manual()?;
         }
         Ok(())
+    }
+
+    fn consent(&self) -> CoreResult<UiRecordingConsentState> {
+        Ok(ui_consent(self.consent_store.status()))
+    }
+
+    fn grant_consent(&self) -> CoreResult<UiRecordingConsentState> {
+        self.consent_store.save(RecordingConsentState::Granted)?;
+        self.recording.grant_capture_consent()?;
+        self.consent()
+    }
+
+    fn decline_consent(&self) -> CoreResult<UiRecordingConsentState> {
+        self.recording.revoke_capture_consent()?;
+        self.consent_store.save(RecordingConsentState::Denied)?;
+        self.consent()
+    }
+}
+
+fn ui_consent(state: RecordingConsentState) -> UiRecordingConsentState {
+    match state {
+        RecordingConsentState::Undecided => UiRecordingConsentState::Undecided,
+        RecordingConsentState::Granted => UiRecordingConsentState::Granted,
+        RecordingConsentState::Denied => UiRecordingConsentState::Denied,
+        RecordingConsentState::Unknown => UiRecordingConsentState::Unknown,
     }
 }
 
@@ -896,13 +965,18 @@ mod tests {
                 ..AgentGrant::default()
             })
             .expect("test grant");
+        runtime
+            .grant_recording_consent()
+            .expect("explicit synthetic recording consent");
         (runtime, counts)
     }
 
     #[test]
     fn recording_tray_control_uses_shared_recording_controller() {
-        let recording = Arc::new(RecordingController::new());
-        let control = RecordingTrayControl::new(recording.clone());
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (runtime, _) = test_runtime(&temp);
+        let recording = runtime.recording();
+        let control = RecordingTrayControl::new(recording.clone(), runtime.consent_store.clone());
         assert!(!control.paused().expect("initial state"));
         control.set_paused(true).expect("pause");
         assert_eq!(recording.state().expect("state"), RecordingState::Paused);

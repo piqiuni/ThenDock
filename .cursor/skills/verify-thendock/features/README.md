@@ -8,7 +8,7 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Search](search.md): executable UI smoke; shortcut and CLI are additional checks.
 - [Timeline](timeline.md): granularity, filter reset and inspector.
 - [Settings](settings.md): theme selection and reload.
-- [Privacy](privacy.md): pause controls and negative capture checks.
+- [Privacy](privacy.md): explicit consent, pause controls and negative capture checks.
 - [Restore](restore.md): preview boundaries; no external launches.
 
 Record PASS, FAIL, BLOCKED, SKIPPED or NOT_IMPLEMENTED per path. Missing required
