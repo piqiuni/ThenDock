@@ -116,6 +116,17 @@
     </aside>
   </main>
 
+  <section id="consent-panel" class="consent-panel" aria-labelledby="consent-title" hidden>
+    <div class="consent-copy">
+      <strong id="consent-title">记录授权</strong>
+      <span id="consent-status"></span>
+    </div>
+    <div class="consent-actions">
+      <button id="consent-decline" class="text-button" type="button">继续不记录</button>
+      <button id="consent-grant" class="text-button primary" type="button">同意并开始记录</button>
+    </div>
+  </section>
+
   <footer class="statusbar">
     <div class="ocr-cluster">
       <button id="ocr-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="屏幕 OCR"><span class="switch-track"><span class="switch-thumb"></span></span></button>

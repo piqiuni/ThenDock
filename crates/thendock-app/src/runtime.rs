@@ -19,12 +19,13 @@ use thendock_mcp::{
     McpServerConfig,
 };
 use thendock_privacy::{
-    EncryptedBlobStore, EncryptedJsonStore, EncryptedTempStore, ExclusionPolicy, KeyProvider,
-    LifecycleService, NoopPendingTasks, RecordingController,
+    EncryptedBlobStore, EncryptedJsonStore, EncryptedRecordingConsentStore, EncryptedTempStore,
+    ExclusionPolicy, KeyProvider, LifecycleService, NoopPendingTasks, RecordingConsentState,
+    RecordingController,
 };
 use thendock_ui::{
-    DisabledOcr, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
-    UiServerConfig, UiServerOptions, UiService,
+    DisabledOcr, RecordingConsentState as UiRecordingConsentState, ThemePreference, TrayControl,
+    UiHealthProvider, UiLifecycle, UiServer, UiServerConfig, UiServerOptions, UiService,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -53,6 +54,7 @@ pub struct AppRuntime {
     audit: Arc<JsonlAuditLog>,
     application: Arc<ApplicationService>,
     recording: Arc<RecordingController>,
+    consent_store: Arc<EncryptedRecordingConsentStore>,
     policy: Arc<RwLock<ExclusionPolicy>>,
     lifecycle: Arc<LifecycleService>,
     adapters: AdapterAssembly,
@@ -109,7 +111,15 @@ impl AppRuntime {
         };
         policy.validate().context("invalid exclusion policy")?;
         let policy = Arc::new(RwLock::new(policy));
-        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let consent_store = Arc::new(EncryptedRecordingConsentStore::new(
+            config.policy_dir(),
+            loaded_key.provider.clone(),
+        ));
+        let consent = consent_store.status();
+        let recording = Arc::new(RecordingController::with_clock_and_capture_consent(
+            clock.clone(),
+            consent.allows_capture(),
+        ));
         let store_trait: Arc<dyn ContextStore> = store.clone();
         let lifecycle = Arc::new(
             LifecycleService::new(
@@ -142,6 +152,7 @@ impl AppRuntime {
                 store: store.clone(),
                 blobs: blob_trait,
                 recording: recording.clone(),
+                consent_store: consent_store.clone(),
                 policy: policy.clone(),
                 lifecycle: lifecycle.clone(),
                 markers: markers.clone(),
@@ -161,6 +172,7 @@ impl AppRuntime {
             audit,
             application,
             recording,
+            consent_store,
             policy,
             lifecycle,
             adapters,
@@ -206,6 +218,30 @@ impl AppRuntime {
 
     pub fn recording(&self) -> Arc<RecordingController> {
         self.recording.clone()
+    }
+
+    pub fn recording_consent(&self) -> RecordingConsentState {
+        self.consent_store.status()
+    }
+
+    pub fn grant_recording_consent(&self) -> Result<RecordingConsentState> {
+        self.consent_store
+            .save(RecordingConsentState::Granted)
+            .context("failed to persist recording consent")?;
+        self.recording
+            .grant_capture_consent()
+            .context("failed to enable recording after consent")?;
+        Ok(self.recording_consent())
+    }
+
+    pub fn decline_recording_consent(&self) -> Result<RecordingConsentState> {
+        self.recording
+            .revoke_capture_consent()
+            .context("failed to pause recording before declining consent")?;
+        self.consent_store
+            .save(RecordingConsentState::Denied)
+            .context("failed to persist declined recording consent")?;
+        Ok(self.recording_consent())
     }
 
     pub fn temp_store(&self) -> EncryptedTempStore {
@@ -583,8 +619,10 @@ impl AppRuntime {
             kind: PrincipalKind::User,
             display_name: None,
         };
-        let tray_control: Arc<dyn TrayControl> =
-            Arc::new(RecordingTrayControl::new(self.recording.clone()));
+        let tray_control: Arc<dyn TrayControl> = Arc::new(RecordingTrayControl::new(
+            self.recording.clone(),
+            self.consent_store.clone(),
+        ));
         let ui_lifecycle = Arc::new(UiLifecycle::with_control(tray_control));
         let service = UiService::new(
             self.store.clone(),
@@ -694,11 +732,18 @@ impl Drop for AppRuntime {
 
 struct RecordingTrayControl {
     recording: Arc<RecordingController>,
+    consent_store: Arc<EncryptedRecordingConsentStore>,
 }
 
 impl RecordingTrayControl {
-    fn new(recording: Arc<RecordingController>) -> Self {
-        Self { recording }
+    fn new(
+        recording: Arc<RecordingController>,
+        consent_store: Arc<EncryptedRecordingConsentStore>,
+    ) -> Self {
+        Self {
+            recording,
+            consent_store,
+        }
     }
 }
 
@@ -711,9 +756,40 @@ impl TrayControl for RecordingTrayControl {
         if paused {
             self.recording.pause_manual()?;
         } else if self.recording.state()? == RecordingState::Paused {
+            if !self.consent_store.status().allows_capture() {
+                let _ = self.recording.revoke_capture_consent();
+                return Err(CoreError::PermissionDenied(
+                    "recording_consent_required".into(),
+                ));
+            }
             self.recording.resume_manual()?;
         }
         Ok(())
+    }
+
+    fn consent(&self) -> CoreResult<UiRecordingConsentState> {
+        Ok(ui_consent(self.consent_store.status()))
+    }
+
+    fn grant_consent(&self) -> CoreResult<UiRecordingConsentState> {
+        self.consent_store.save(RecordingConsentState::Granted)?;
+        self.recording.grant_capture_consent()?;
+        self.consent()
+    }
+
+    fn decline_consent(&self) -> CoreResult<UiRecordingConsentState> {
+        self.recording.revoke_capture_consent()?;
+        self.consent_store.save(RecordingConsentState::Denied)?;
+        self.consent()
+    }
+}
+
+fn ui_consent(state: RecordingConsentState) -> UiRecordingConsentState {
+    match state {
+        RecordingConsentState::Undecided => UiRecordingConsentState::Undecided,
+        RecordingConsentState::Granted => UiRecordingConsentState::Granted,
+        RecordingConsentState::Denied => UiRecordingConsentState::Denied,
+        RecordingConsentState::Unknown => UiRecordingConsentState::Unknown,
     }
 }
 
@@ -846,6 +922,7 @@ mod tests {
         activity_creates: AtomicUsize,
         activity_stops: AtomicUsize,
         capture_creates: AtomicUsize,
+        capture_ticks: AtomicUsize,
         capture_stops: AtomicUsize,
     }
 
@@ -874,6 +951,7 @@ mod tests {
         }
 
         fn tick(&mut self, _context: &CaptureContext) -> Result<CaptureOutcome, String> {
+            self.counts.capture_ticks.fetch_add(1, Ordering::SeqCst);
             Ok(CaptureOutcome {
                 sampled_at: Utc.timestamp_opt(0, 0).single().expect("epoch"),
                 events: Vec::new(),
@@ -916,10 +994,10 @@ mod tests {
         }
     }
 
-    fn test_runtime(temp: &tempfile::TempDir) -> (AppRuntime, Arc<Counts>) {
-        let config = AppConfig::isolated(temp.path().join("data"))
-            .with_passphrase("synthetic-runtime-passphrase", true);
-        let mut runtime = AppRuntime::open(config).expect("open runtime");
+    fn install_test_scheduler(
+        runtime: &mut AppRuntime,
+        capture_tick_interval: Duration,
+    ) -> Arc<Counts> {
         let counts = Arc::new(Counts::default());
         let activity_state = counts.clone();
         let activity_factory: ActivityFactory = Arc::new(move || {
@@ -939,7 +1017,7 @@ mod tests {
         });
         let scheduler = RuntimeScheduler::new(
             RuntimeSchedulerConfig {
-                capture_tick_interval: Duration::from_secs(60),
+                capture_tick_interval,
                 retention_purge_interval: Duration::from_secs(3600),
                 activity_retry_interval: Duration::from_secs(60),
                 supervisor_poll_interval: Duration::from_millis(5),
@@ -951,10 +1029,19 @@ mod tests {
                 capture_factory,
                 Arc::new(TestRetention),
                 Arc::new(TestContext),
-            ),
+            )
+            .with_consent_source(runtime.consent_store.clone()),
         )
         .expect("test scheduler");
         runtime.runtime_scheduler = Arc::new(scheduler);
+        counts
+    }
+
+    fn test_runtime(temp: &tempfile::TempDir) -> (AppRuntime, Arc<Counts>) {
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-runtime-passphrase", true);
+        let mut runtime = AppRuntime::open(config).expect("open runtime");
+        let counts = install_test_scheduler(&mut runtime, Duration::from_secs(60));
         let mut permissions = PermissionSet::new();
         permissions.extend([
             PermissionScope::SearchMetadata,
@@ -974,13 +1061,18 @@ mod tests {
                 ..AgentGrant::default()
             })
             .expect("test grant");
+        runtime
+            .grant_recording_consent()
+            .expect("explicit synthetic recording consent");
         (runtime, counts)
     }
 
     #[test]
     fn recording_tray_control_uses_shared_recording_controller() {
-        let recording = Arc::new(RecordingController::new());
-        let control = RecordingTrayControl::new(recording.clone());
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (runtime, _) = test_runtime(&temp);
+        let recording = runtime.recording();
+        let control = RecordingTrayControl::new(recording.clone(), runtime.consent_store.clone());
         assert!(!control.paused().expect("initial state"));
         control.set_paused(true).expect("pause");
         assert_eq!(recording.state().expect("state"), RecordingState::Paused);
@@ -990,6 +1082,218 @@ mod tests {
         control.set_paused(false).expect("resume");
         assert_eq!(recording.state().expect("state"), RecordingState::Active);
         assert!(!control.paused().expect("active state"));
+        control
+            .set_paused(true)
+            .expect("pause before external denial");
+        runtime
+            .consent_store
+            .save(RecordingConsentState::Denied)
+            .expect("simulate another process denial");
+        assert!(control.set_paused(false).is_err());
+        assert_eq!(recording.state().expect("state"), RecordingState::Paused);
+        assert!(!recording.capture_consent_granted().unwrap());
+    }
+
+    fn wait_for_condition(label: &str, condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {label}");
+    }
+
+    #[test]
+    fn persisted_consent_changes_reconcile_with_live_scheduler_and_never_override_pause() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-cross-process-passphrase", true);
+        let mut primary = AppRuntime::open(config.clone()).expect("open primary runtime");
+        let counts = install_test_scheduler(&mut primary, Duration::from_millis(10));
+        let external = AppRuntime::open(config.clone()).expect("open external runtime");
+
+        assert_eq!(
+            primary.recording_consent(),
+            RecordingConsentState::Undecided
+        );
+        assert_eq!(
+            external.recording_consent(),
+            RecordingConsentState::Undecided
+        );
+        assert!(!primary.recording().capture_consent_granted().unwrap());
+        assert!(!external.recording().capture_consent_granted().unwrap());
+
+        external
+            .grant_recording_consent()
+            .expect("external explicit grant");
+        let scheduler = primary.scheduler();
+        scheduler.start().expect("start primary scheduler");
+        wait_for_condition("tasks start after external grant", || {
+            let status = scheduler.status();
+            status.activity.live
+                && status.capture.live
+                && counts.capture_ticks.load(Ordering::SeqCst) >= 1
+        });
+        assert!(primary.recording().capture_consent_granted().unwrap());
+        assert_eq!(counts.activity_creates.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.capture_creates.load(Ordering::SeqCst), 1);
+
+        let declined_at = std::time::Instant::now();
+        external
+            .decline_recording_consent()
+            .expect("external decline");
+        wait_for_condition("running tasks stop after external decline", || {
+            let status = scheduler.status();
+            !status.activity.live && !status.capture.live
+        });
+        assert!(
+            declined_at.elapsed() < Duration::from_secs(1),
+            "external decline must stop tasks within bounded scheduler polling"
+        );
+        assert!(!primary.recording().capture_consent_granted().unwrap());
+        let stopped_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        let stopped_runs = scheduler.status().capture.runs;
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), stopped_ticks);
+        assert_eq!(scheduler.status().capture.runs, stopped_runs);
+        assert_eq!(counts.capture_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.activity_stops.load(Ordering::SeqCst), 1);
+
+        external
+            .grant_recording_consent()
+            .expect("external grant after decline");
+        wait_for_condition("tasks restart after a new external grant", || {
+            let status = scheduler.status();
+            status.activity.live
+                && status.capture.live
+                && !status.paused
+                && counts.capture_ticks.load(Ordering::SeqCst) > stopped_ticks
+        });
+
+        let undecided_at = std::time::Instant::now();
+        external
+            .consent_store
+            .save(RecordingConsentState::Undecided)
+            .expect("external undecided state");
+        wait_for_condition("tasks stop after external undecided state", || {
+            let status = scheduler.status();
+            !status.activity.live && !status.capture.live
+        });
+        assert!(
+            undecided_at.elapsed() < Duration::from_secs(1),
+            "external undecided state must stop tasks within bounded scheduler polling"
+        );
+        let undecided_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        let undecided_runs = scheduler.status().capture.runs;
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), undecided_ticks);
+        assert_eq!(scheduler.status().capture.runs, undecided_runs);
+
+        external
+            .grant_recording_consent()
+            .expect("external grant after undecided");
+        wait_for_condition("tasks restart after undecided grant", || {
+            let status = scheduler.status();
+            status.activity.live
+                && status.capture.live
+                && counts.capture_ticks.load(Ordering::SeqCst) > undecided_ticks
+        });
+
+        let paused = scheduler.pause().expect("manual pause");
+        assert!(paused.paused);
+        wait_for_condition("manual pause observed", || {
+            scheduler.status().recording_state == RecordingState::Paused
+        });
+        let paused_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        let paused_runs = scheduler.status().capture.runs;
+        external
+            .grant_recording_consent()
+            .expect("repeat persistent grant with fresh transition");
+        std::thread::sleep(Duration::from_millis(80));
+        let after_repeat = scheduler.status();
+        assert!(after_repeat.paused);
+        assert_eq!(after_repeat.recording_state, RecordingState::Paused);
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), paused_ticks);
+        assert_eq!(after_repeat.capture.runs, paused_runs);
+
+        let consent_file = fs::read_dir(temp.path().join("data").join("policy"))
+            .expect("policy directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|value| value.to_str()) == Some("tdj"))
+            .expect("persisted consent record");
+        let original_consent = fs::read(&consent_file).expect("read encrypted consent");
+        let mut corrupted = original_consent.clone();
+        *corrupted.last_mut().expect("consent ciphertext") ^= 0x01;
+        let unknown_at = std::time::Instant::now();
+        fs::write(&consent_file, corrupted).expect("corrupt consent record");
+        wait_for_condition("tasks stop after external unknown state", || {
+            let status = scheduler.status();
+            !status.activity.live && !status.capture.live
+        });
+        assert!(
+            unknown_at.elapsed() < Duration::from_secs(1),
+            "external unknown state must stop tasks within bounded scheduler polling"
+        );
+        assert!(!primary.recording().capture_consent_granted().unwrap());
+        let unknown_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        let unknown_runs = scheduler.status().capture.runs;
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), unknown_ticks);
+        assert_eq!(scheduler.status().capture.runs, unknown_runs);
+
+        fs::write(&consent_file, &original_consent).expect("restore original consent bytes");
+        std::thread::sleep(Duration::from_millis(80));
+        let still_stopped = scheduler.status();
+        assert!(!still_stopped.activity.live);
+        assert!(!still_stopped.capture.live);
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), unknown_ticks);
+
+        external
+            .grant_recording_consent()
+            .expect("fresh grant transition after unknown");
+        wait_for_condition("tasks start only after fresh grant transition", || {
+            let status = scheduler.status();
+            status.activity.live
+                && status.capture.live
+                && counts.capture_ticks.load(Ordering::SeqCst) > unknown_ticks
+        });
+
+        external
+            .decline_recording_consent()
+            .expect("external decline after manual pause");
+        wait_for_condition("tasks remain stopped after second decline", || {
+            let status = scheduler.status();
+            !status.activity.live && !status.capture.live
+        });
+        let final_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), final_ticks);
+        scheduler.stop().expect("stop primary scheduler");
+        drop(primary);
+        drop(external);
+
+        let mut restarted = AppRuntime::open(config).expect("reopen after persisted decline");
+        assert_eq!(restarted.recording_consent(), RecordingConsentState::Denied);
+        assert_eq!(
+            restarted.recording().state().unwrap(),
+            RecordingState::Paused
+        );
+        assert!(!restarted.recording().capture_consent_granted().unwrap());
+        let restarted_counts = install_test_scheduler(&mut restarted, Duration::from_millis(10));
+        restarted
+            .start_runtime()
+            .expect("start restarted scheduler");
+        std::thread::sleep(Duration::from_millis(80));
+        let status = restarted.runtime_status();
+        assert!(!status.activity.live);
+        assert!(!status.capture.live);
+        assert_eq!(restarted_counts.activity_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(restarted_counts.capture_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(restarted_counts.capture_ticks.load(Ordering::SeqCst), 0);
+        restarted.stop_runtime().expect("stop restarted scheduler");
     }
 
     async fn wait_for_ready(runtime: &AppRuntime, ready_path: &Path) -> String {

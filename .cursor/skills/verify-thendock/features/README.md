@@ -11,8 +11,11 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Local date](local-date.md): Asia/Shanghai default/reset and UTC day-boundary
   regression through `-Mode Feature -Feature local-date` and `CI`.
 - [Timeline](timeline.md): granularity, filter reset and inspector.
+- [Timeline and search E2E](timeline-search.md): cross-day UTC fixtures, real
+  synthetic PNG evidence, intentional missing-image isolation, search/filter
+  combinations and independent CLI readback through `timeline-search`.
 - [Settings](settings.md): theme selection and reload.
-- [Privacy](privacy.md): pause controls and negative capture checks.
+- [Privacy](privacy.md): explicit consent, pause controls and negative capture checks.
 - [Restore](restore.md): preview boundaries; no external launches.
 - [AI agent sessions](agent-sessions.md): four-source synthetic metadata sync,
   per-source access, version evidence and preview-first reopen boundaries.

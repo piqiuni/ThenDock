@@ -19,10 +19,10 @@ pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
 pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature search
 ```
 
-`Quick` is the developer search subset, `CI` requires the manifest's search and
-`Asia/Shanghai` local-date coverage, and `Feature` chooses a single indexed
-journey. Missing required runners and failed steps exit nonzero. The direct
-search wrapper uses the same shared harness:
+`Quick` is the developer search subset, `CI` requires the manifest's search,
+`Asia/Shanghai` local-date and timeline-search coverage, and `Feature` chooses a
+single indexed journey. Missing required runners and failed steps exit nonzero.
+The direct search wrapper uses the same shared harness:
 
 ```powershell
 npm ci --prefix ./tests/e2e --ignore-scripts --no-audit --no-fund
@@ -45,8 +45,9 @@ a fresh seed; never substitute a user instance or initialize it with `doctor`.
 ## Drive
 
 The helper executes [search](features/search.md). For additional journeys use
-the indexed Playwright steps inside the same isolated lifecycle before teardown.
-Keep mutations in separate runs. No internal state setters or mocked search.
+the indexed Playwright steps in [timeline-search](features/timeline-search.md)
+inside the same isolated lifecycle before teardown. Keep mutations in separate
+runs. No internal state setters or mocked search.
 CLI/MCP shared authorization has a separate production-binary test:
 
 ```powershell

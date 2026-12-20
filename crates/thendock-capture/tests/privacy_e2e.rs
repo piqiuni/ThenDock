@@ -96,6 +96,43 @@ impl WindowPrivacySource for FailingFactsSource {
     }
 }
 
+struct DualDisplayFactsSource {
+    right_visibility: Mutex<WindowVisibility>,
+}
+
+impl WindowPrivacySource for DualDisplayFactsSource {
+    fn facts(
+        &self,
+        _display: &DisplayInfo,
+        window: &WindowSnapshot,
+    ) -> CoreResult<WindowPrivacyFacts> {
+        let visibility = match window.stable_id.as_deref() {
+            Some("window-left-sensitive") => WindowVisibility::Visible {
+                display_ids: vec!["left".into()],
+                masking_reliable: true,
+            },
+            Some("window-right-sensitive") => {
+                let right = self
+                    .right_visibility
+                    .lock()
+                    .expect("right visibility lock")
+                    .clone();
+                if right == WindowVisibility::Unknown {
+                    // An unknown sensitive window blocks every display.
+                    WindowVisibility::Unknown
+                } else {
+                    right
+                }
+            }
+            _ => WindowVisibility::Hidden,
+        };
+        Ok(WindowPrivacyFacts {
+            visibility: Some(visibility),
+            ..WindowPrivacyFacts::default()
+        })
+    }
+}
+
 #[derive(Default)]
 struct RecordingOcr {
     frames: Mutex<Vec<(String, RawFrame)>>,
@@ -758,4 +795,198 @@ fn privacy_facts_failure_fails_closed() {
         gate.evaluate(&display, &[benign]),
         DisplayPrivacy::Uncertain
     );
+}
+
+#[test]
+fn dual_display_switching_lock_pause_and_unknown_never_leak_derivatives() {
+    let directory = tempdir().expect("temp dir");
+    let blob_root = directory.path().join("sequence-blobs");
+    let blobs = encrypted_store(&blob_root);
+    let left_region = MaskRegion::new(8, 4, 40, 24);
+    let right_region = MaskRegion::new(12, 4, 30, 24);
+    let source = Arc::new(MockSource::new(vec![
+        display("left", true, 0),
+        display("right", false, 128),
+    ]));
+    source.set_frame("left", frame_with_sentinel(64, 32, left_region));
+    source.set_frame("right", frame_with_sentinel(64, 32, right_region));
+
+    let visibility = Arc::new(DualDisplayFactsSource {
+        right_visibility: Mutex::new(WindowVisibility::Visible {
+            display_ids: vec!["right".into()],
+            masking_reliable: true,
+        }),
+    });
+    let gate = Arc::new(PrivacyPolicyGate::with_source(
+        ExclusionPolicy::default(),
+        visibility.clone(),
+    ));
+    let sink = Arc::new(MemorySink::default());
+    let ocr = Arc::new(RecordingOcr::default());
+    let clock = Arc::new(TestClock::new());
+    let mut engine = CaptureEngine::new(
+        "device-sequence",
+        test_policy(),
+        clock.clone(),
+        source.clone(),
+        gate,
+        blobs.clone(),
+        sink.clone(),
+    )
+    .expect("capture engine")
+    .with_ocr_input(ocr.clone());
+
+    let mut left_window = sensitive_window(Some(WindowBounds {
+        x: left_region.x as i32,
+        y: left_region.y as i32,
+        width: left_region.width,
+        height: left_region.height,
+    }));
+    left_window.stable_id = Some("window-left-sensitive".into());
+    let mut right_window = sensitive_window(Some(WindowBounds {
+        x: 128 + right_region.x as i32,
+        y: right_region.y as i32,
+        width: right_region.width,
+        height: right_region.height,
+    }));
+    right_window.stable_id = Some("window-right-sensitive".into());
+
+    let first = engine
+        .tick(&CaptureContext {
+            recording_state: thendock_core::RecordingState::Active,
+            active_display_id: Some("left".into()),
+            windows: vec![left_window.clone(), right_window.clone()],
+            ..CaptureContext::default()
+        })
+        .expect("masked dual-display tick");
+    for display_id in ["left", "right"] {
+        assert!(
+            matches!(
+                record_for(&first, display_id),
+                Some(CaptureEvent::Captured { .. })
+            ),
+            "{display_id}: {first:?}"
+        );
+    }
+    assert_eq!(source.capture_calls("left"), 1);
+    assert_eq!(source.capture_calls("right"), 1);
+    assert_eq!(sink.evidence_rows().len(), 2);
+    assert_eq!(ocr.frames.lock().expect("OCR lock").len(), 2);
+    assert_eq!(blob_file_count(&blob_root), 4);
+
+    *visibility.right_visibility.lock().expect("visibility lock") = WindowVisibility::Unknown;
+    clock.advance_secs(60);
+    let unknown = engine
+        .tick(&CaptureContext {
+            recording_state: thendock_core::RecordingState::Active,
+            active_display_id: Some("left".into()),
+            windows: vec![left_window.clone(), right_window.clone()],
+            ..CaptureContext::default()
+        })
+        .expect("unknown privacy state tick");
+    for display_id in ["left", "right"] {
+        assert!(matches!(
+            record_for(&unknown, display_id),
+            Some(CaptureEvent::Skipped {
+                reason: GapReason::PrivacyUncertain,
+                ..
+            })
+        ));
+    }
+    assert_eq!(source.capture_calls("left"), 1);
+    assert_eq!(source.capture_calls("right"), 1);
+    assert_eq!(sink.evidence_rows().len(), 2);
+    assert_eq!(ocr.frames.lock().expect("OCR lock").len(), 2);
+    assert_eq!(blob_file_count(&blob_root), 4);
+
+    *visibility.right_visibility.lock().expect("visibility lock") = WindowVisibility::Visible {
+        display_ids: vec!["right".into()],
+        masking_reliable: true,
+    };
+    let changed_background = [0x33, 0x44, 0x55, 0xff];
+    let mut left_changed = frame_with_sentinel(64, 32, left_region);
+    let mut right_changed = frame_with_sentinel(64, 32, right_region);
+    for pixel in left_changed.rgba.chunks_exact_mut(4) {
+        if pixel != &SENTINEL[..] {
+            pixel.copy_from_slice(&changed_background);
+        }
+    }
+    for pixel in right_changed.rgba.chunks_exact_mut(4) {
+        if pixel != &SENTINEL[..] {
+            pixel.copy_from_slice(&changed_background);
+        }
+    }
+    source.set_frame("left", left_changed);
+    source.set_frame("right", right_changed);
+    clock.advance_secs(60);
+    let switched = engine
+        .tick(&CaptureContext {
+            recording_state: thendock_core::RecordingState::Active,
+            active_display_id: Some("right".into()),
+            windows: vec![right_window.clone(), left_window.clone()],
+            ..CaptureContext::default()
+        })
+        .expect("rapid active-display switch");
+    for display_id in ["left", "right"] {
+        assert!(matches!(
+            record_for(&switched, display_id),
+            Some(CaptureEvent::Captured { .. })
+        ));
+    }
+    assert_eq!(source.capture_calls("left"), 2);
+    assert_eq!(source.capture_calls("right"), 2);
+    assert_eq!(sink.evidence_rows().len(), 4);
+    assert_eq!(ocr.frames.lock().expect("OCR lock").len(), 4);
+    assert_eq!(blob_file_count(&blob_root), 8);
+
+    for state in [
+        thendock_core::RecordingState::Locked,
+        thendock_core::RecordingState::Paused,
+    ] {
+        clock.advance_secs(60);
+        let blocked = engine
+            .tick(&CaptureContext {
+                recording_state: state,
+                active_display_id: Some("right".into()),
+                windows: vec![right_window.clone(), left_window.clone()],
+                ..CaptureContext::default()
+            })
+            .expect("blocked capture tick");
+        for display_id in ["left", "right"] {
+            assert!(matches!(
+                record_for(&blocked, display_id),
+                Some(CaptureEvent::Skipped { .. })
+            ));
+        }
+    }
+    assert_eq!(source.capture_calls("left"), 2);
+    assert_eq!(source.capture_calls("right"), 2);
+    assert_eq!(sink.evidence_rows().len(), 4);
+    assert_eq!(ocr.frames.lock().expect("OCR lock").len(), 4);
+    assert_eq!(blob_file_count(&blob_root), 8);
+
+    for evidence in sink.evidence_rows() {
+        for id in [
+            evidence.blob_id.clone(),
+            thumbnail_blob_id(&evidence.blob_id),
+        ] {
+            let png = blobs.get(&id).expect("decrypt derived PNG");
+            assert!(png.starts_with(PNG_SIGNATURE));
+            let (_, _, rgba) = decode_png_rgba(&png);
+            assert_no_sentinel(&rgba);
+            assert_bytes_lack(&png, &SENTINEL);
+        }
+    }
+    for (_, frame) in ocr.frames.lock().expect("OCR lock").iter() {
+        assert_no_sentinel(&frame.rgba);
+    }
+    for entry in std::fs::read_dir(&blob_root).expect("blob directory") {
+        let bytes = std::fs::read(entry.expect("blob entry").path()).expect("blob bytes");
+        assert_bytes_lack(&bytes, &SENTINEL);
+        assert_bytes_lack(&bytes, SENSITIVE_URL.as_bytes());
+        assert_bytes_lack(&bytes, SENSITIVE_TITLE.as_bytes());
+    }
+    let metadata =
+        serde_json::to_string(&(sink.evidence_rows(), sink.gaps())).expect("metadata JSON");
+    assert_safe_gap_json(&metadata);
 }

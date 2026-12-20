@@ -262,7 +262,7 @@ function renderTimeline(result) {
     const row = document.createElement("div");
     row.className = "lane-row";
     row.style.setProperty("--bucket-count", String(result.buckets.length));
-    row.style.minHeight = `${Math.max(92, 90 + Math.floor(Math.max(0, lane.items.length - 1) / 2) * 54)}px`;
+    row.style.minHeight = `${Math.max(92, 90 + Math.max(0, lane.items.length - 1) * 74)}px`;
     const observed = lane.observed_at
       ? `观测 ${formatTime(lane.observed_at)} · ${formatDelta(lane.delta_seconds)}`
       : "无实际观测";
@@ -302,7 +302,7 @@ function renderTimeline(result) {
       } else {
         button.style.left = `${clamp(position, 0.4, 64)}%`;
       }
-      button.style.top = `${14 + (index % 2) * 54}px`;
+      button.style.top = `${14 + index * 74}px`;
       button.title = `${item.title || item.object_id}\n${formatTime(item.observed_at, true)} · ${formatDelta(item.delta_seconds)}`;
       const isWorkspace = item.app || item.project || item.kind === "workspace";
       const sub = isWorkspace ? [item.app, item.project].filter(Boolean).join(" · ") || "工作区" : item.object_id;
@@ -481,6 +481,7 @@ function renderInspector() {
     image.hidden = detail.validity === "invalidated";
     empty.hidden = detail.validity !== "invalidated";
     if (detail.validity === "invalidated") {
+      image.removeAttribute("src");
       empty.innerHTML = `${icon("i-alert")}<span>${esc(detail.validity_reason || "证据内容不可用")}</span>`;
     } else {
       const at = evidenceQueryAt() || detail.query_at;
@@ -552,6 +553,8 @@ function selectItem(item, loadVisual = true) {
   if (!item) return;
   state.selected = item;
   state.evidenceDetail = null;
+  $("evidence-image").hidden = true;
+  $("evidence-image").removeAttribute("src");
   $("inspector-title").textContent = item.title || item.object_id || "证据核对";
   $("inspector-subtitle").textContent = `${KIND_LABEL[item.kind] || item.kind} · ${sourceName(item.source)}`;
   $("clear-selection").hidden = false;
@@ -608,16 +611,50 @@ async function controlOcr(action) {
 
 function applyTray(status) {
   state.tray = status;
-  $("tray-dot").className = `dot ${!status.running ? "invalid" : status.paused ? "stale" : "valid"}`;
-  $("tray-label").textContent = !status.running ? "托盘未运行" : status.paused ? "托盘已暂停" : "托盘运行中";
-  $("tray-pause").textContent = status.paused ? "恢复" : "暂停";
-  $("tray-pause").disabled = !status.running;
+  const granted = status.consent === "granted";
+  const labels = {
+    undecided: "尚未同意记录",
+    denied: "已拒绝记录",
+    unknown: "授权状态未知",
+  };
+  $("tray-dot").className = `dot ${!status.running || !granted ? "invalid" : status.paused ? "stale" : "valid"}`;
+  $("tray-label").textContent = !status.running
+    ? "托盘未运行"
+    : granted
+      ? status.paused ? "托盘已暂停" : "托盘运行中"
+      : labels[status.consent] || "尚未同意记录";
+  $("tray-pause").textContent = granted && status.paused ? "恢复" : "暂停";
+  $("tray-pause").disabled = !status.running || !granted;
+
+  const consentPanel = $("consent-panel");
+  consentPanel.hidden = granted;
+  if (!granted) {
+    const copy = {
+      undecided: "首次使用：允许 ThenDock 在隐私规则生效后记录本机工作现场？",
+      denied: "记录已停止，历史记录仍可查看。",
+      unknown: "无法确认记录授权，当前保持暂停。",
+    };
+    $("consent-status").textContent = copy[status.consent] || copy.unknown;
+    $("consent-grant").disabled = false;
+    $("consent-decline").disabled = status.consent === "denied";
+  }
 }
 
 async function toggleTray() {
   if (!state.tray) return;
   try {
     applyTray(await api("/api/tray", { method: "POST", body: { paused: !state.tray.paused } }));
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function controlConsent(decision) {
+  try {
+    const status = await api("/api/consent", { method: "POST", body: { decision } });
+    applyTray(status);
+    toast(decision === "grant" ? "记录授权已保存" : "已拒绝记录，未启动后台采集");
+    await refreshStats();
   } catch (error) {
     toast(error.message, true);
   }
@@ -712,6 +749,8 @@ function bindEvents() {
   $("ocr-toggle").addEventListener("click", () => controlOcr(state.ocr?.enabled ? "disable" : "enable"));
   $("ocr-cancel").addEventListener("click", () => controlOcr("cancel"));
   $("tray-pause").addEventListener("click", toggleTray);
+  $("consent-grant").addEventListener("click", () => controlConsent("grant"));
+  $("consent-decline").addEventListener("click", () => controlConsent("decline"));
   $("close-window").addEventListener("click", closeWindow);
   document.addEventListener("keydown", (event) => {
     if (event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {

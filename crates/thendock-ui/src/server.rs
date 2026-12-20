@@ -558,6 +558,18 @@ struct TrayRequest {
     paused: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConsentDecision {
+    Grant,
+    Decline,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsentRequest {
+    decision: ConsentDecision,
+}
+
 impl SearchParams {
     fn into_query(self, max_limit: usize) -> SearchQuery {
         SearchQuery {
@@ -721,6 +733,25 @@ async fn tray_control(
     Ok(Json(tray.status()))
 }
 
+async fn consent_control(
+    State(state): State<AppState>,
+    Json(request): Json<ConsentRequest>,
+) -> ApiResult<Json<TrayStatus>> {
+    let grant = state.service.current_grant()?;
+    if !grant.allows(PermissionScope::Manage, state.service.clock.now()) {
+        return Err(CoreError::PermissionDenied(
+            "consent control permission is required".to_owned(),
+        )
+        .into());
+    }
+    let tray = state.service.lifecycle.tray();
+    match request.decision {
+        ConsentDecision::Grant => tray.try_grant_consent()?,
+        ConsentDecision::Decline => tray.try_decline_consent()?,
+    }
+    Ok(Json(tray.status()))
+}
+
 async fn close_window(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let grant = state.service.current_grant()?;
     if !grant.allows(PermissionScope::Manage, state.service.clock.now()) {
@@ -804,6 +835,7 @@ fn build_router(service: UiService) -> Router {
         .route("/api/ocr", get(ocr_status).post(ocr_control))
         .route("/api/delete", post(delete))
         .route("/api/tray", get(tray).post(tray_control))
+        .route("/api/consent", post(consent_control))
         .route("/api/window/close", post(close_window))
         .with_state(AppState { service })
 }
