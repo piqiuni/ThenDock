@@ -16,6 +16,8 @@
 - `scripts/measure-windows-beta.ps1`、`scripts/convert-windows-beta-measurement.ps1`：进程树采集脱敏 JSON 与 `BenchmarkDataset` 转换。
 - `scripts/check-windows11-beta-acceptance.ps1`：安装包哈希、进程状态、卸载残留与系统预检（只做被动检查）。
 - `scripts/windows-beta-common.ps1`、`scripts/test-windows-beta-acceptance-harness.ps1`：共享写前校验与短时合成进程冒烟。
+- `scripts/verify-windows-beta-package.ps1`、`scripts/test-windows-beta-package-verifier.ps1`：包哈希/清单/构建元数据、隔离 `doctor` 冒烟及反例测试。
+- `ci-and-verification.md`：GitHub Actions 自动范围、包验证检查和仍未覆盖的真实验收边界。
 
 ## 可复现打包
 
@@ -28,6 +30,8 @@ pwsh -NoProfile -File scripts/build-windows-beta.ps1
 脚本会检查 Git 工作树（除非显式使用 `-AllowDirty`）、运行格式与测试检查、使用 `--locked` 构建当前 Windows 架构、重映射编译路径、对打包后的 `thendock.exe doctor --json` 做隔离临时目录冒烟、生成 `BUILD-INFO.json` 与逐文件 SHA-256 清单，并以固定时间戳写出 zip 和 `.sha256` 文件。默认输出到 `dist/`（已被 `.gitignore` 忽略）。
 
 复现构建需要相同的 Git commit、Rust 工具链（`rustc -vV` 会记入 `BUILD-INFO.json`）和锁定依赖。发布包包含上述四个真实入口、许可证、模板与能力矩阵，不包含 `UiService::demo()`、`MemoryContextStore` 或 legacy fixture 可执行文件。实测采集与干净环境验收脚本位于仓库 `scripts/`，当前 zip 不含这些长时/被动检查工具；它仍不是安装器，也不代表干净机器验收已经完成。
+
+生成 zip 后可运行包验证器和反例测试；命令、检查项与 GitHub Actions 自动范围见 [`ci-and-verification.md`](ci-and-verification.md)。Windows runner 自动通过仍不等于真实显示/应用、连续 8 小时或干净 Windows 11 验收。
 
 ## 首次运行与数据边界
 

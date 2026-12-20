@@ -1,0 +1,51 @@
+# Windows Beta CI 与包验证
+
+状态日期：2026-12-20
+
+## GitHub Actions 自动范围
+
+`.github/workflows/windows-ci.yml` 在 `windows-latest` 的 PowerShell 7 上运行，面向 `epic/beta`、`integration/beta` 与 `main` 的 `push`/`pull_request`，并支持 `workflow_dispatch`。工作流只有 `contents: read` 权限，不使用 secrets，也不上传构建产物。
+
+工作流依次执行：
+
+1. `cargo fmt --all -- --check`
+2. `cargo test --workspace --all-targets --locked`
+3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
+4. `pwsh -NoProfile -File scripts/build-windows-beta.ps1`
+5. 对生成的 zip 运行 `scripts/verify-windows-beta-package.ps1`
+6. 运行 `scripts/test-windows-beta-package-verifier.ps1 -PackageZipPath <真实生成包>`
+
+Cargo 缓存可选，键包含 `Cargo.lock` 的哈希。
+
+## 包验证器检查项
+
+`scripts/verify-windows-beta-package.ps1` 只接受本地 zip 与其 `.zip.sha256`，检查：
+
+- 校验文件名与 SHA-256，拒绝重解析点、通配符、目录、ADS 与非法输入路径。
+- 在随机临时目录中安全解压，拒绝越界、绝对、重复、符号链接或超限条目。
+- 核对恰好 12 个预期文件与四个 PE 入口。
+- 按 `MANIFEST.sha256` 逐文件重算 11 个文件的哈希。
+- 核对 `BUILD-INFO.json` schema 1、包名/版本、Windows target 与平台、配置、Git commit、入口和运行标志。
+- 在隔离数据目录以随机临时口令与快速 KDF 运行解压后的 `thendock.exe doctor --json`；口令不落盘、不出现在输出中。
+- 只输出脱敏 JSON，并在结束时删除临时目录。
+
+## 本地复现
+
+在干净提交的仓库根目录运行：
+
+```powershell
+pwsh -NoProfile -File scripts/build-windows-beta.ps1
+$zip = (Get-ChildItem -LiteralPath dist -Filter '*.zip' -File).FullName
+pwsh -NoProfile -File scripts/verify-windows-beta-package.ps1 `
+  -ZipPath $zip -ExpectedConfiguration Release
+pwsh -NoProfile -File scripts/test-windows-beta-package-verifier.ps1 `
+  -PackageZipPath $zip
+```
+
+测试脚本先解析 `scripts/` 下全部 `.ps1`，再验证真实生成包；坏哈希、缺文件、相对路径穿越、绝对路径与通配符输入均由真实包副本篡改生成，不把合成夹具当作 CI 真实通过证据。
+
+## 不等于 Beta 验收
+
+Windows runner 自动通过只证明：当前提交的格式、测试、Clippy、可复现打包接线、zip/清单完整性、构建元数据与临时目录 `doctor` 冒烟可用。
+
+它不证明也不替代：真实显示与采集、UI 交互、真实第三方应用重开/定位、连续 8 小时办公、资源预算实测、安装器执行、干净 Windows 11 安装/卸载或人工证据。未在 GitHub 实际触发的 workflow 也仍只是可运行配置；相关缺口继续按 `capability-matrix.md` 与 `clean-windows11-acceptance-checklist.md` 保持“未实测（未达标）”。
