@@ -187,6 +187,26 @@ fn write_fixtures(root: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
     ]
 }
 
+fn directory_contains(root: &Path, needle: &str) -> bool {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(path);
+            } else if fs::read(&path)
+                .unwrap_or_default()
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[test]
 fn production_agent_sync_persists_metadata_only_and_keeps_reopen_preview_side_effect_free() {
     let temp = TempDir::new().unwrap();
@@ -266,6 +286,10 @@ fn production_agent_sync_persists_metadata_only_and_keeps_reopen_preview_side_ef
     assert_eq!(search["observations"].as_array().unwrap().len(), 4);
     let serialized = serde_json::to_string(&search).unwrap();
     assert!(!serialized.contains(PROMPT_SENTINEL));
+    assert!(
+        !directory_contains(&data_dir, PROMPT_SENTINEL),
+        "conversation content leaked in plaintext into the encrypted data directory"
+    );
     assert_eq!(search["visual_evidence"].as_array().unwrap().len(), 0);
 
     let mut preview_command = command(binary, &data_dir, &source_refs);

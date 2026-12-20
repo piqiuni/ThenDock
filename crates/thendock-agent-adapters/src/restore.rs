@@ -230,9 +230,14 @@ impl RestoreAdapter for AgentSessionRestoreAdapter {
         } else {
             RestoreDisposition::ViewOnly
         };
+        let mut prepared = self.prepared.lock().expect("prepared lock poisoned");
+        let stale_previews = prepared
+            .values()
+            .filter(|pending| pending.observation_id == observation.id)
+            .map(|pending| pending.preview.id.clone())
+            .collect::<Vec<_>>();
+        prepared.retain(|_, pending| pending.observation_id != observation.id);
         if preview.can_open {
-            let mut prepared = self.prepared.lock().expect("prepared lock poisoned");
-            prepared.retain(|_, pending| pending.observation_id != observation.id);
             prepared.insert(
                 preview.id.clone(),
                 PreparedOpen {
@@ -240,6 +245,10 @@ impl RestoreAdapter for AgentSessionRestoreAdapter {
                     observation_id: observation.id.clone(),
                 },
             );
+        }
+        drop(prepared);
+        for stale in stale_previews {
+            self.gate.forget_preview(&stale);
         }
         let entry_text = serde_json::to_value(status.session_entry)
             .ok()

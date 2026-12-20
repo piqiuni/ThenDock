@@ -63,7 +63,26 @@ and no real agent history, export, cookie, credential or account data was read.
 
 ## Recorded results
 
-Pending final verification on this branch.
+On 2026-12-21, with `integration/beta` at
+`db1cb6de197f9dd132b0a51ed02a438f1c1c7692` merged into the task branch:
+
+- `PASS`: `cargo fmt --all -- --check`.
+- `PASS`: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
+- `PASS`: `cargo test --workspace --all-targets --locked -- --test-threads=1`
+  (one intentional ignored encrypted-store benchmark).
+- `PASS`: `cargo test --locked -p thendock-agent-adapters -- --test-threads=1`
+  (3 opener unit tests and 6 integration tests).
+- `PASS`: `cargo test --locked -p thendock-app --lib adapters::tests -- --test-threads=1`
+  (2 production restore composition tests).
+- `PASS`: `cargo test --locked -p thendock-app --test agent_sessions -- --test-threads=1`
+  (production binary: four-source status, idempotent metadata-only sync,
+  authorized encrypted search, no plaintext content in the data directory,
+  side-effect-free Codex preview).
+- `PASS`: `pwsh -NoProfile -File scripts/verify.ps1 -Mode CI` (isolated Edge
+  search and local-date checks; scratch removed, synthetic evidence retained).
+- `BLOCKED`: real Codex/Claude/Cursor/ChatGPT application launch, installed
+  version compatibility and real-session locate checks, because no dedicated
+  authorized desktop profile was provided.
 
 ## Remaining real-environment checks
 

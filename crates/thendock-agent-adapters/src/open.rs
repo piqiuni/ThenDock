@@ -209,6 +209,14 @@ impl SessionOpenGate {
         before - previews.len()
     }
 
+    pub fn forget_preview(&self, preview_id: &str) -> bool {
+        self.previews
+            .lock()
+            .expect("preview lock poisoned")
+            .remove(preview_id)
+            .is_some()
+    }
+
     pub fn open(
         &self,
         request: &SessionOpenRequest,
