@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use thendock_core::Timestamp;
 
-use crate::{AgentSession, AgentSource, AgentSourceStatus, SessionEntryState, SourceAccessState};
+use crate::{
+    AgentSession, AgentSource, AgentSourceStatus, AgentSourceStatusProvider, SessionEntryState,
+    SourceAccessState,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentOpenPreview {
@@ -82,16 +85,38 @@ pub trait AgentSessionOpener: Send + Sync {
     fn open(&self, request: &SessionOpenRequest) -> SessionOpenResult;
 }
 
+#[derive(Clone)]
+struct PendingOpen {
+    preview: AgentOpenPreview,
+    session: AgentSession,
+}
+
 pub struct SessionOpenGate {
     opener: Arc<dyn AgentSessionOpener>,
-    previews: Mutex<HashMap<String, AgentOpenPreview>>,
+    status_source: Option<Arc<dyn AgentSourceStatusProvider>>,
+    previews: Mutex<HashMap<String, PendingOpen>>,
     sequence: AtomicU64,
 }
 
 impl SessionOpenGate {
     pub fn new(opener: Arc<dyn AgentSessionOpener>) -> Self {
+        Self::with_optional_status_source(opener, None)
+    }
+
+    pub fn with_status_source(
+        opener: Arc<dyn AgentSessionOpener>,
+        status_source: Arc<dyn AgentSourceStatusProvider>,
+    ) -> Self {
+        Self::with_optional_status_source(opener, Some(status_source))
+    }
+
+    fn with_optional_status_source(
+        opener: Arc<dyn AgentSessionOpener>,
+        status_source: Option<Arc<dyn AgentSourceStatusProvider>>,
+    ) -> Self {
         Self {
             opener,
+            status_source,
             previews: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(0),
         }
@@ -122,6 +147,12 @@ impl SessionOpenGate {
             });
         } else if session.id.trim().is_empty() {
             reason = Some("session identifier is empty".into());
+        } else if session
+            .app_version
+            .as_deref()
+            .map_or(true, |version| version.trim().is_empty())
+        {
+            reason = Some("application version is unknown; reopen is disabled".into());
         } else if !self.opener.supports(session.source, session) {
             reason = Some("no verified opener supports this session entry".into());
         }
@@ -151,10 +182,13 @@ impl SessionOpenGate {
             will_run_tools: false,
             will_switch_branch: false,
         };
-        self.previews
-            .lock()
-            .expect("preview lock poisoned")
-            .insert(preview.id.clone(), preview.clone());
+        self.previews.lock().expect("preview lock poisoned").insert(
+            preview.id.clone(),
+            PendingOpen {
+                preview: preview.clone(),
+                session: session.clone(),
+            },
+        );
         preview
     }
 
@@ -163,7 +197,24 @@ impl SessionOpenGate {
             .lock()
             .expect("preview lock poisoned")
             .get(preview_id)
-            .cloned()
+            .map(|pending| pending.preview.clone())
+    }
+
+    /// Drops every pending preview for one source so disabled or revoked
+    /// sources do not leave reopen work queued.
+    pub fn invalidate_source(&self, source: AgentSource) -> usize {
+        let mut previews = self.previews.lock().expect("preview lock poisoned");
+        let before = previews.len();
+        previews.retain(|_, pending| pending.preview.source != source);
+        before - previews.len()
+    }
+
+    pub fn forget_preview(&self, preview_id: &str) -> bool {
+        self.previews
+            .lock()
+            .expect("preview lock poisoned")
+            .remove(preview_id)
+            .is_some()
     }
 
     pub fn open(
@@ -185,19 +236,20 @@ impl SessionOpenGate {
                 "confirmation does not match the requested session",
             );
         }
-        let preview = self
+        let pending = self
             .previews
             .lock()
             .expect("preview lock poisoned")
             .get(&confirmation.preview_id)
             .cloned();
-        let Some(preview) = preview else {
+        let Some(pending) = pending else {
             return open_receipt(
                 confirmation,
                 SessionOpenResult::Denied,
                 "preview is missing or was already consumed",
             );
         };
+        let preview = &pending.preview;
         if preview.source != request.source
             || preview.session_id != request.session_id
             || preview.uri != request.uri
@@ -206,16 +258,6 @@ impl SessionOpenGate {
                 confirmation,
                 SessionOpenResult::Denied,
                 "request does not match the confirmed preview",
-            );
-        }
-        if !preview.can_open {
-            return open_receipt(
-                confirmation,
-                SessionOpenResult::Unsupported,
-                preview
-                    .reason
-                    .as_deref()
-                    .unwrap_or("session entry is not supported"),
             );
         }
         let consumed = self
@@ -230,6 +272,36 @@ impl SessionOpenGate {
                 "preview is missing or was already consumed",
             );
         }
+        if !preview.can_open {
+            return open_receipt(
+                confirmation,
+                SessionOpenResult::Unsupported,
+                preview
+                    .reason
+                    .as_deref()
+                    .unwrap_or("session entry is not supported"),
+            );
+        }
+        if let Some(status_source) = &self.status_source {
+            let Some(status) = status_source.current_status(preview.source) else {
+                return open_receipt(
+                    confirmation,
+                    SessionOpenResult::Unavailable,
+                    "source status is unavailable before opening",
+                );
+            };
+            let (result, message) = revalidation_failure(&status, preview.source);
+            if let Some(result) = result {
+                return open_receipt(confirmation, result, message);
+            }
+            if !self.opener.supports(preview.source, &pending.session) {
+                return open_receipt(
+                    confirmation,
+                    SessionOpenResult::Unsupported,
+                    "no verified opener supports this session entry",
+                );
+            }
+        }
         let result = self.opener.open(request);
         let message = match result {
             SessionOpenResult::Opened => "existing session opened without prompt or tool replay",
@@ -240,7 +312,7 @@ impl SessionOpenGate {
             SessionOpenResult::Unknown => "opener result is unknown; verify before retrying",
         };
         SessionOpenReceipt {
-            preview_id: preview.id,
+            preview_id: preview.id.clone(),
             source: Some(request.source),
             session_id: Some(request.session_id.clone()),
             result,
@@ -250,6 +322,55 @@ impl SessionOpenGate {
             ran_tools: false,
             switched_branch: false,
         }
+    }
+}
+
+fn revalidation_failure(
+    status: &AgentSourceStatus,
+    expected_source: AgentSource,
+) -> (Option<SessionOpenResult>, &'static str) {
+    if status.source != expected_source {
+        return (
+            Some(SessionOpenResult::Unavailable),
+            "source identity changed before opening",
+        );
+    }
+    match status.access_state() {
+        SourceAccessState::Ready | SourceAccessState::Degraded => {}
+        SourceAccessState::Revoked
+        | SourceAccessState::Disabled
+        | SourceAccessState::Deleted
+        | SourceAccessState::Unauthorized => {
+            return (
+                Some(SessionOpenResult::Denied),
+                "source access was withdrawn before opening",
+            );
+        }
+        SourceAccessState::Unsupported => {
+            return (
+                Some(SessionOpenResult::Unsupported),
+                "source session entry is unsupported",
+            );
+        }
+        SourceAccessState::NotConfigured
+        | SourceAccessState::Unavailable
+        | SourceAccessState::Unknown => {
+            return (
+                Some(SessionOpenResult::Unavailable),
+                "source access or identity could not be verified before opening",
+            );
+        }
+    }
+    match status.session_entry {
+        SessionEntryState::Supported => (None, ""),
+        SessionEntryState::ViewOnly => (
+            Some(SessionOpenResult::Denied),
+            "source was downgraded to view-only before opening",
+        ),
+        SessionEntryState::Unavailable | SessionEntryState::Unknown => (
+            Some(SessionOpenResult::Unavailable),
+            "session entry could not be verified before opening",
+        ),
     }
 }
 

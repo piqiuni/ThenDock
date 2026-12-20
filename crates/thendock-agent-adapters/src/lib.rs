@@ -4,6 +4,7 @@ mod adapters;
 mod model;
 mod observation;
 mod open;
+mod opener;
 mod parser;
 mod query;
 mod registry;
@@ -23,13 +24,17 @@ pub use open::{
     AgentOpenPreview, AgentSessionOpener, ConfirmedSessionOpen, SessionOpenGate,
     SessionOpenReceipt, SessionOpenRequest, SessionOpenResult,
 };
+pub use opener::{
+    AgentSessionCommandLauncher, AgentSessionLaunchCommand, SupportedAgentSessionOpener,
+    SystemAgentSessionCommandLauncher, CLAUDE_EXECUTABLE_ENV, CODEX_EXECUTABLE_ENV,
+};
 pub use query::{
     AgentContentMatch, AgentQueryResult, AgentQueryService, AgentSearchHit, AgentSearchQuery,
     AuthorizedConversation, ContentMatchKind,
 };
 pub use registry::{
-    AgentSourceAdapter, AgentSourceRegistry, DeleteConfirmation, RefreshReport, SourceQueryReport,
-    SourceRefreshEntry,
+    AgentSourceAdapter, AgentSourceRegistry, AgentSourceStatusProvider, DeleteConfirmation,
+    RefreshReport, SourceQueryReport, SourceRefreshEntry,
 };
 pub use restore::AgentSessionRestoreAdapter;
 pub(crate) use status::{
