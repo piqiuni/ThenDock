@@ -84,6 +84,12 @@ jobs:
           pwsh -NoProfile -File scripts/test-verify.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Validate module lifecycle measurement guard
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-module-lifecycle.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build Windows Beta package
         shell: pwsh
         run: |

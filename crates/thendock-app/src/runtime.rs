@@ -13,13 +13,16 @@ use thendock_core::{
     PrincipalKind, RecordingState, RetentionPolicy, StoreStats, SystemClock,
 };
 use thendock_mcp::{
-    ApplicationService, AuditLog as McpAuditLog, GrantStore, JsonlAuditLog, McpServer,
-    McpServerConfig,
+    ApplicationService, AuditLog as McpAuditLog, GrantStore, JsonlAuditLog, McpRuntimeGate,
+    McpServer, McpServerConfig,
 };
 use thendock_privacy::{
     EncryptedBlobStore, EncryptedJsonStore, EncryptedRecordingConsentStore, EncryptedTempStore,
     ExclusionPolicy, KeyProvider, LifecycleService, NoopPendingTasks, RecordingConsentState,
     RecordingController,
+};
+use thendock_resource::{
+    ModuleAvailability, ModuleStateSnapshot, ModuleStateSource, ResourceModule, ResourcePolicy,
 };
 use thendock_ui::{
     DisabledOcr, RecordingConsentState as UiRecordingConsentState, ThemePreference, TrayControl,
@@ -36,6 +39,7 @@ use crate::doctor::{
 use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 use crate::keyring;
+use crate::modules::ModuleController;
 use crate::runtime_support::{
     build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
 };
@@ -55,6 +59,7 @@ pub struct AppRuntime {
     application: Arc<ApplicationService>,
     recording: Arc<RecordingController>,
     consent_store: Arc<EncryptedRecordingConsentStore>,
+    modules: Arc<ModuleController>,
     policy: Arc<RwLock<ExclusionPolicy>>,
     lifecycle: Arc<LifecycleService>,
     adapters: AdapterAssembly,
@@ -120,6 +125,12 @@ impl AppRuntime {
             clock.clone(),
             consent.allows_capture(),
         ));
+        let modules = Arc::new(ModuleController::new(
+            config.policy_dir(),
+            loaded_key.provider.clone(),
+            clock.clone(),
+            ResourcePolicy::balanced(),
+        ));
         let store_trait: Arc<dyn ContextStore> = store.clone();
         let lifecycle = Arc::new(
             LifecycleService::new(
@@ -130,7 +141,7 @@ impl AppRuntime {
             .with_retention(RetentionPolicy::default())
             .context("invalid retention policy")?,
         );
-        let adapters = adapters::assemble();
+        let adapters = adapters::assemble(modules.clone());
         let application = Arc::new(
             ApplicationService::builder(store_trait.clone())
                 .catalog(store.clone())
@@ -153,6 +164,7 @@ impl AppRuntime {
                 blobs: blobs.clone(),
                 recording: recording.clone(),
                 consent_store: consent_store.clone(),
+                modules: modules.clone(),
                 policy: policy.clone(),
                 lifecycle: lifecycle.clone(),
                 markers: markers.clone(),
@@ -173,6 +185,7 @@ impl AppRuntime {
             application,
             recording,
             consent_store,
+            modules,
             policy,
             lifecycle,
             adapters,
@@ -227,6 +240,22 @@ impl AppRuntime {
 
     pub fn recording_consent(&self) -> RecordingConsentState {
         self.consent_store.status()
+    }
+
+    pub fn modules(&self) -> Arc<ModuleController> {
+        self.modules.clone()
+    }
+
+    pub fn module_state(&self) -> ModuleStateSnapshot {
+        self.modules.snapshot()
+    }
+
+    pub fn module_availability(&self, module: ResourceModule) -> ModuleAvailability {
+        self.modules.availability(module)
+    }
+
+    pub fn resource_source(&self) -> Arc<dyn ModuleStateSource> {
+        self.modules.clone()
     }
 
     pub fn grant_recording_consent(&self) -> Result<RecordingConsentState> {
@@ -366,8 +395,21 @@ impl AppRuntime {
         let data_dir_writable = probe_writable(&self.config.data_dir);
         let platform_available = cfg!(windows);
         let runtime_status = self.runtime_scheduler.status();
-        let task_state = |live: bool, failed: bool| {
-            if !platform_available {
+        let module_state = self.module_state();
+        let activity_allowed = module_state.availability(ResourceModule::Activity).allowed;
+        let capture_allowed = module_state
+            .availability(ResourceModule::ScreenCapture)
+            .allowed;
+        let adapters_allowed = module_state
+            .availability(ResourceModule::RestoreAdapters)
+            .allowed;
+        let agent_adapters_allowed = module_state
+            .availability(ResourceModule::AgentAdapters)
+            .allowed;
+        let task_state = |live: bool, failed: bool, allowed: bool| {
+            if !allowed {
+                "disabled_by_module"
+            } else if !platform_available {
                 "unavailable_on_platform"
             } else if runtime_status.running && live {
                 "running"
@@ -380,10 +422,12 @@ impl AppRuntime {
         let capture_status = task_state(
             runtime_status.capture.live,
             runtime_status.capture.last_error.is_some(),
+            capture_allowed,
         );
         let activity_status = task_state(
             runtime_status.activity.live,
             runtime_status.activity.last_error.is_some(),
+            activity_allowed,
         );
         let runtime_state = if runtime_status.running {
             if runtime_status.paused {
@@ -406,7 +450,9 @@ impl AppRuntime {
                     .get(name)
                     .copied()
                     .unwrap_or(false),
-                status: if self
+                status: if !agent_adapters_allowed {
+                    "disabled_by_module".to_owned()
+                } else if self
                     .adapters
                     .agent_configuration
                     .get(name)
@@ -462,6 +508,8 @@ impl AppRuntime {
                 activity: runtime_status.activity.clone(),
                 capture: runtime_status.capture.clone(),
                 retention: runtime_status.retention.clone(),
+                capture_status: runtime_status.capture_status,
+                module_state: Some(module_state),
                 last_error: runtime_status.last_error.clone(),
             },
             capture: BackendReport {
@@ -488,6 +536,7 @@ impl AppRuntime {
                 backend: "preview-first-restore-engine".to_owned(),
                 adapters: self.adapters.restore_adapter_ids.clone(),
                 invocation: "preview_then_explicit_confirmed_execute".to_owned(),
+                enabled: adapters_allowed,
             },
             agent_sources,
             ai: BackendReport {
@@ -627,16 +676,33 @@ impl AppRuntime {
     pub fn serve_mcp(
         &self,
         config: McpServerConfig,
-        reader: impl std::io::BufRead,
+        reader: impl std::io::BufRead + Send + 'static,
         writer: impl std::io::Write,
     ) -> Result<()> {
+        if !self.module_availability(ResourceModule::Mcp).allowed {
+            bail!("runtime module `mcp` is disabled or configuration is unavailable");
+        }
+        let gate: Arc<dyn McpRuntimeGate> = Arc::new(RuntimeMcpGate {
+            modules: self.modules.clone(),
+        });
         McpServer::new(self.application.as_ref().clone(), config)
-            .serve(reader, writer)
+            .with_runtime_gate(gate)
+            .serve_interruptible(reader, writer)
             .map_err(|error| anyhow::anyhow!(error))
     }
 
     fn blob_store(&self) -> Arc<dyn BlobStore> {
         self.blobs.clone()
+    }
+}
+
+struct RuntimeMcpGate {
+    modules: Arc<ModuleController>,
+}
+
+impl McpRuntimeGate for RuntimeMcpGate {
+    fn available(&self) -> bool {
+        self.modules.availability(ResourceModule::Mcp).allowed
     }
 }
 
@@ -844,6 +910,7 @@ mod tests {
     use thendock_capture::{CaptureContext, CaptureOutcome, CaptureStatus};
     use thendock_core::{AgentGrant, DeleteReport, PermissionSet, Timestamp};
     use thendock_mcp::GrantStore;
+    use thendock_resource::ResourceSignals;
 
     use crate::scheduler::{
         ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeSchedulerConfig,
@@ -963,7 +1030,8 @@ mod tests {
                 Arc::new(TestRetention),
                 Arc::new(TestContext),
             )
-            .with_consent_source(runtime.consent_store.clone()),
+            .with_consent_source(runtime.consent_store.clone())
+            .with_module_source(runtime.modules.clone()),
         )
         .expect("test scheduler");
         runtime.runtime_scheduler = Arc::new(scheduler);
@@ -1227,6 +1295,168 @@ mod tests {
         assert_eq!(restarted_counts.capture_creates.load(Ordering::SeqCst), 0);
         assert_eq!(restarted_counts.capture_ticks.load(Ordering::SeqCst), 0);
         restarted.stop_runtime().expect("stop restarted scheduler");
+    }
+
+    #[test]
+    fn production_module_switches_stop_tasks_and_preserve_dependencies_across_restart() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-module-lifecycle-passphrase", true);
+        let mut runtime = AppRuntime::open(config.clone()).expect("open runtime");
+        let external = AppRuntime::open(config.clone()).expect("open external module writer");
+        let counts = install_test_scheduler(&mut runtime, Duration::from_millis(10));
+        runtime
+            .grant_recording_consent()
+            .expect("explicit synthetic consent");
+        let scheduler = runtime.scheduler();
+        scheduler.start().expect("start scheduler");
+        wait_for_condition("default modules start", || {
+            let status = scheduler.status();
+            status.activity.live
+                && status.capture.live
+                && counts.capture_ticks.load(Ordering::SeqCst) >= 1
+        });
+
+        external
+            .modules()
+            .set_enabled(ResourceModule::ScreenCapture, false)
+            .expect("disable capture");
+        wait_for_condition("capture disabled", || {
+            let status = scheduler.status();
+            status.activity.live && !status.capture.live
+        });
+        let stopped_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), stopped_ticks);
+        assert_eq!(counts.activity_stops.load(Ordering::SeqCst), 0);
+
+        external
+            .modules()
+            .set_enabled(ResourceModule::ScreenCapture, true)
+            .expect("enable capture");
+        wait_for_condition("capture restarted", || {
+            scheduler.status().capture.live
+                && counts.capture_ticks.load(Ordering::SeqCst) > stopped_ticks
+        });
+
+        external
+            .modules()
+            .set_enabled(ResourceModule::Activity, false)
+            .expect("disable activity");
+        wait_for_condition("activity and dependent capture stopped", || {
+            let status = scheduler.status();
+            !status.activity.live && !status.capture.live
+        });
+        let state = runtime.module_state();
+        assert_eq!(
+            state
+                .dependency_blocked_modules
+                .get(&ResourceModule::ScreenCapture),
+            Some(&vec![ResourceModule::Activity])
+        );
+        assert!(state
+            .configured_modules
+            .contains(&ResourceModule::ScreenCapture));
+        let capture = runtime.module_availability(ResourceModule::ScreenCapture);
+        assert!(!capture.allowed);
+        assert!(capture.reasons.iter().any(|reason| matches!(
+            reason,
+            thendock_resource::ModuleBlockReason::DependencyDisabled { dependencies }
+                if dependencies == &vec![ResourceModule::Activity]
+        )));
+
+        external
+            .modules()
+            .set_enabled(ResourceModule::Activity, true)
+            .expect("enable activity");
+        wait_for_condition("dependency clears and tasks restart", || {
+            let status = scheduler.status();
+            status.activity.live && status.capture.live
+        });
+        external
+            .modules()
+            .set_enabled(ResourceModule::Mcp, false)
+            .expect("disable MCP");
+        external
+            .modules()
+            .set_enabled(ResourceModule::RestoreAdapters, false)
+            .expect("disable restore adapters");
+        external
+            .modules()
+            .set_enabled(ResourceModule::AgentAdapters, false)
+            .expect("disable agent adapters");
+
+        scheduler.stop().expect("stop scheduler");
+        drop(external);
+        drop(runtime);
+        let restarted = AppRuntime::open(config).expect("restart runtime");
+        let state = restarted.module_state();
+        assert!(!state.configured_modules.contains(&ResourceModule::Mcp));
+        assert!(!state
+            .configured_modules
+            .contains(&ResourceModule::RestoreAdapters));
+        assert!(!state
+            .configured_modules
+            .contains(&ResourceModule::AgentAdapters));
+        assert!(state.configured_modules.contains(&ResourceModule::Activity));
+        assert!(state
+            .configured_modules
+            .contains(&ResourceModule::ScreenCapture));
+        assert!(state.config_revision != "default-v1");
+    }
+
+    #[test]
+    fn battery_and_load_recovery_do_not_override_user_disabled_modules() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let runtime = AppRuntime::open(
+            AppConfig::isolated(temp.path().join("data"))
+                .with_passphrase("synthetic-resource-policy-passphrase", true),
+        )
+        .expect("open runtime");
+        let modules = runtime.modules();
+        modules
+            .set_enabled(ResourceModule::Ocr, true)
+            .expect("enable OCR for policy test");
+        modules
+            .set_enabled(ResourceModule::Indexing, false)
+            .expect("user disables indexing");
+
+        let start = runtime.clock.now();
+        let mut battery = ResourceSignals::healthy(start, u64::MAX);
+        battery.on_battery = true;
+        let degraded = modules.evaluate_resource_signals(&battery);
+        let ocr = degraded.availability(ResourceModule::Ocr);
+        assert!(!ocr.allowed);
+        assert!(ocr.reasons.iter().any(|reason| matches!(
+            reason,
+            thendock_resource::ModuleBlockReason::PolicyDeferred { .. }
+        )));
+        assert!(!degraded
+            .effective_modules
+            .contains(&ResourceModule::Indexing));
+
+        let mut recovering =
+            ResourceSignals::healthy(start + chrono::Duration::seconds(1), u64::MAX);
+        recovering.on_battery = false;
+        assert!(
+            !modules
+                .evaluate_resource_signals(&recovering)
+                .availability(ResourceModule::Ocr)
+                .allowed
+        );
+
+        let mut recovered =
+            ResourceSignals::healthy(start + chrono::Duration::seconds(61), u64::MAX);
+        recovered.on_battery = false;
+        let healthy = modules.evaluate_resource_signals(&recovered);
+        assert!(healthy.availability(ResourceModule::Ocr).allowed);
+        assert!(!healthy
+            .configured_modules
+            .contains(&ResourceModule::Indexing));
+        assert!(!healthy
+            .effective_modules
+            .contains(&ResourceModule::Indexing));
+        assert!(!healthy.availability(ResourceModule::Indexing).allowed);
     }
 
     async fn wait_for_ready(runtime: &AppRuntime, ready_path: &Path) -> String {

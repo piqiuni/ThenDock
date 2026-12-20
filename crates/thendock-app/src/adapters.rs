@@ -9,6 +9,7 @@ use thendock_agent_adapters::{
 };
 use thendock_core::{AgentGrant, Observation, RestoreConfirmation, RestoreItemResult, RestorePlan};
 use thendock_mcp::{RestoreBackend, ServiceError, ServiceResult};
+use thendock_resource::{ModuleStateSource, ResourceModule};
 use thendock_restore::{BrowserAdapter, RestoreEngine, VSCodeAdapter};
 use thendock_terminal_office::{
     ExcelAdapter, PowerPointAdapter, PowerShellAdapter, WindowsTerminalAdapter, WordAdapter,
@@ -17,19 +18,39 @@ use thendock_terminal_office::{
 pub struct AdapterAssembly {
     pub restore: Arc<RuntimeRestoreBackend>,
     pub restore_adapter_ids: Vec<String>,
-    pub agent_registry: Mutex<AgentSourceRegistry>,
+    agent_registry: Mutex<AgentSourceRegistry>,
     pub agent_sources: Vec<String>,
     pub agent_configuration: BTreeMap<String, bool>,
+    module_source: Arc<dyn ModuleStateSource>,
 }
 
 pub struct RuntimeRestoreBackend {
     engine: RestoreEngine,
+    module_source: Arc<dyn ModuleStateSource>,
 }
 
 impl RuntimeRestoreBackend {
-    fn new(adapters: Vec<Arc<dyn thendock_core::RestoreAdapter>>) -> Self {
+    fn new(
+        adapters: Vec<Arc<dyn thendock_core::RestoreAdapter>>,
+        module_source: Arc<dyn ModuleStateSource>,
+    ) -> Self {
         let engine = RestoreEngine::new(adapters).with_authorizer(|_, _, _, _| Ok(true));
-        Self { engine }
+        Self {
+            engine,
+            module_source,
+        }
+    }
+
+    fn ensure_module_enabled(&self, module: ResourceModule) -> ServiceResult<()> {
+        let availability = self.module_source.availability(module);
+        if availability.allowed {
+            Ok(())
+        } else {
+            Err(ServiceError::Unavailable(format!(
+                "runtime module `{}` is disabled or deferred",
+                module.as_str()
+            )))
+        }
     }
 }
 
@@ -41,7 +62,22 @@ impl RestoreBackend for RuntimeRestoreBackend {
         observations: &[Observation],
         _overwrite: bool,
     ) -> ServiceResult<RestorePlan> {
-        Ok(self.engine.build_plan(observations))
+        self.ensure_module_enabled(ResourceModule::RestoreAdapters)?;
+        let mut plan = self.engine.build_plan(observations);
+        if !self
+            .module_source
+            .availability(ResourceModule::AgentAdapters)
+            .allowed
+        {
+            for item in &mut plan.items {
+                if item.source_kind == thendock_core::SourceKind::Agent {
+                    item.disposition = thendock_core::RestoreDisposition::Unavailable;
+                    item.reason = Some("runtime module `agent_adapters` is disabled".to_owned());
+                    item.proposed_action = "Enable agent adapters before restoring".to_owned();
+                }
+            }
+        }
+        Ok(plan)
     }
 
     fn execute(
@@ -51,6 +87,21 @@ impl RestoreBackend for RuntimeRestoreBackend {
         confirmation: &RestoreConfirmation,
         _overwrite: bool,
     ) -> ServiceResult<Vec<RestoreItemResult>> {
+        self.ensure_module_enabled(ResourceModule::RestoreAdapters)?;
+        if !self
+            .module_source
+            .availability(ResourceModule::AgentAdapters)
+            .allowed
+            && confirmation.approved_item_ids.iter().any(|approved| {
+                plan.items.iter().any(|item| {
+                    item.id == *approved && item.source_kind == thendock_core::SourceKind::Agent
+                })
+            })
+        {
+            return Err(ServiceError::Unavailable(
+                "runtime module `agent_adapters` is disabled or deferred".to_owned(),
+            ));
+        }
         let report = self
             .engine
             .confirm(plan, confirmation.clone())
@@ -59,7 +110,23 @@ impl RestoreBackend for RuntimeRestoreBackend {
     }
 }
 
-pub fn assemble() -> AdapterAssembly {
+impl AdapterAssembly {
+    pub fn agent_registry(&self) -> ServiceResult<std::sync::MutexGuard<'_, AgentSourceRegistry>> {
+        let availability = self
+            .module_source
+            .availability(ResourceModule::AgentAdapters);
+        if !availability.allowed {
+            return Err(ServiceError::Unavailable(
+                "runtime module `agent_adapters` is disabled or deferred".to_owned(),
+            ));
+        }
+        self.agent_registry.lock().map_err(|_| {
+            ServiceError::Unavailable("agent adapter registry lock is poisoned".to_owned())
+        })
+    }
+}
+
+pub fn assemble(module_source: Arc<dyn ModuleStateSource>) -> AdapterAssembly {
     let adapters: Vec<Arc<dyn thendock_core::RestoreAdapter>> = vec![
         Arc::new(BrowserAdapter::chrome_system()),
         Arc::new(BrowserAdapter::edge_system()),
@@ -77,7 +144,7 @@ pub fn assemble() -> AdapterAssembly {
         .iter()
         .map(|adapter| adapter.adapter_id().to_owned())
         .collect::<Vec<_>>();
-    let restore = Arc::new(RuntimeRestoreBackend::new(adapters));
+    let restore = Arc::new(RuntimeRestoreBackend::new(adapters, module_source.clone()));
     let registry = AgentSourceRegistry::new()
         .with_adapter(ChatGptWebAdapter::from_env())
         .with_adapter(ClaudeCodeAdapter::from_env())
@@ -113,6 +180,7 @@ pub fn assemble() -> AdapterAssembly {
         agent_registry: Mutex::new(registry),
         agent_sources,
         agent_configuration,
+        module_source,
     }
 }
 

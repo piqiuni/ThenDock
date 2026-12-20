@@ -1,15 +1,17 @@
 mod common;
 
-use std::io::Cursor;
+use std::io::{BufRead, Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{grant, principal, Harness, AGENT_A};
 use serde_json::{json, Value};
 use thendock_core::{PermissionScope, PrincipalKind, SearchQuery};
 use thendock_mcp::{
     AiProviderError, AiProviderResponse, AiRequest, AskRequest, AskStatus, CloudAiProvider,
-    McpServer, McpServerConfig, PreviewRestoreRequest, ServiceError,
+    McpRuntimeGate, McpServer, McpServerConfig, PreviewRestoreRequest, ServiceError,
 };
 
 struct TrackingProvider {
@@ -171,4 +173,123 @@ fn mcp_serve_starts_locally_and_shuts_down_on_eof() {
     assert!(unloaded.load(Ordering::SeqCst));
     assert!(dropped.load(Ordering::SeqCst));
     assert!(!app.is_enabled());
+}
+
+struct ToggleGate(AtomicBool);
+
+impl McpRuntimeGate for ToggleGate {
+    fn available(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn mcp_runtime_gate_rejects_start_and_follow_up_requests_when_disabled() {
+    let h = Harness::new();
+    let app = h.app();
+    let gate = Arc::new(ToggleGate(AtomicBool::new(false)));
+    let server = McpServer::new(
+        app.clone(),
+        McpServerConfig {
+            configured_agent_id: Some(AGENT_A.into()),
+            allow_tool_agent_id: false,
+        },
+    )
+    .with_runtime_gate(gate.clone());
+
+    let error = server
+        .serve(Cursor::new(Vec::<u8>::new()), &mut Vec::<u8>::new())
+        .expect_err("disabled MCP must stop before consuming input");
+    assert!(matches!(error, ServiceError::Unavailable(_)));
+    assert!(
+        app.is_enabled(),
+        "disabled MCP must not shut down a shared service"
+    );
+
+    gate.0.store(true, Ordering::SeqCst);
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+    });
+    let response = server
+        .process_value(initialize.clone())
+        .expect("initialize response");
+    assert_eq!(response["result"]["serverInfo"]["name"], "thendock-mcp");
+
+    gate.0.store(false, Ordering::SeqCst);
+    let disabled = server
+        .process_value(initialize)
+        .expect("disabled request response");
+    assert_eq!(disabled["error"]["code"], -32001);
+    assert!(disabled["error"]["message"]
+        .as_str()
+        .is_some_and(|text| text.contains("disabled")));
+}
+
+struct BlockingReader {
+    release: mpsc::Receiver<()>,
+}
+
+impl Read for BlockingReader {
+    fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        let _ = self.release.recv();
+        Ok(0)
+    }
+}
+
+impl BufRead for BlockingReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let _ = self.release.recv();
+        Ok(&[])
+    }
+
+    fn consume(&mut self, _amount: usize) {}
+}
+
+#[test]
+fn interruptible_mcp_serve_exits_and_shuts_down_when_gate_closes_while_idle() {
+    let h = Harness::new();
+    h.put_grant(grant(
+        AGENT_A,
+        &[PermissionScope::SearchMetadata, PermissionScope::Restore],
+        &[],
+        &["proj-a"],
+    ));
+    let app = h.app();
+    let caller = principal(AGENT_A, PrincipalKind::User);
+    app.preview_restore(
+        &caller,
+        PreviewRestoreRequest {
+            observation_ids: vec!["obs-file-a".into()],
+            overwrite: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(app.pending_count().unwrap(), 1);
+    let gate = Arc::new(ToggleGate(AtomicBool::new(true)));
+    let server =
+        McpServer::new(app.clone(), McpServerConfig::default()).with_runtime_gate(gate.clone());
+    let (release_tx, release_rx) = mpsc::channel();
+    let (result_tx, result_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = server.serve_interruptible(
+            BlockingReader {
+                release: release_rx,
+            },
+            Vec::<u8>::new(),
+        );
+        let _ = result_tx.send(result);
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(app.is_enabled());
+    gate.0.store(false, Ordering::SeqCst);
+    let result = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("interruptible MCP should exit after module disable");
+    assert!(matches!(result, Err(ServiceError::Unavailable(_))));
+    assert!(!app.is_enabled());
+    assert_eq!(app.pending_count().unwrap(), 0);
+    drop(release_tx);
 }

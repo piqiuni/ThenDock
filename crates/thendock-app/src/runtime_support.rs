@@ -19,6 +19,7 @@ use thendock_privacy::{
     EncryptedBlobStore, EncryptedRecordingConsentStore, ExclusionPolicy, LifecycleService,
     RecordingController,
 };
+use thendock_resource::ModuleStateSource;
 
 use crate::capture;
 use crate::config::AppConfig;
@@ -495,6 +496,7 @@ pub(crate) struct ProductionRuntimeDependencies {
     pub blobs: Arc<EncryptedBlobStore>,
     pub recording: Arc<RecordingController>,
     pub consent_store: Arc<EncryptedRecordingConsentStore>,
+    pub modules: Arc<crate::modules::ModuleController>,
     pub policy: Arc<RwLock<ExclusionPolicy>>,
     pub lifecycle: Arc<LifecycleService>,
     pub markers: Arc<EncryptedRunMarkerStore>,
@@ -510,6 +512,7 @@ pub(crate) fn build_production_scheduler(
         blobs,
         recording,
         consent_store,
+        modules,
         policy,
         lifecycle,
         markers,
@@ -589,6 +592,7 @@ pub(crate) fn build_production_scheduler(
     ));
     let retention = Arc::new(StoreLifecycleRetention::new(store, blobs, lifecycle));
     let consent_source: Arc<dyn ConsentSource> = consent_store;
+    let module_source: Arc<dyn ModuleStateSource> = modules;
     RuntimeScheduler::new(
         RuntimeSchedulerConfig {
             capture_tick_interval: Duration::from_secs(config.capture_tick_interval_secs),
@@ -598,7 +602,8 @@ pub(crate) fn build_production_scheduler(
         clock,
         recording,
         RuntimeSchedulerHooks::new(activity_factory, capture_factory, retention, context)
-            .with_consent_source(consent_source),
+            .with_consent_source(consent_source)
+            .with_module_source(module_source),
     )
 }
 

@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod encrypted_store;
 pub mod grants;
 mod keyring;
+pub mod modules;
 pub mod runtime;
 mod runtime_support;
 pub mod scheduler;

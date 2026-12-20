@@ -1,0 +1,121 @@
+# Module switches and resource release
+
+Verify independent runtime modules, dependency enforcement, persisted switches
+and resource fall-back without collecting a real desktop.
+
+## Modules
+
+| Module | Default | Dependency / effect |
+|---|---|---|
+| `activity` | enabled after recording consent | Activity listener and privacy inventory. |
+| `screen_capture` | enabled after recording consent | Requires an effective `activity` module; capture stops when the dependency is disabled. |
+| `ocr` | disabled | On-demand consumer of `ModuleStateSource::availability(Ocr)`. The real OCR worker belongs to A09. |
+| `indexing` | enabled | Background indexing; deferred by resource policy. |
+| `compression` | enabled | Background compression; deferred by resource policy. |
+| `agent_adapters` | enabled | Gates agent-source registry access and agent restore items. |
+| `restore_adapters` | enabled | Gates restore preview execution in the production backend. |
+| `mcp` | enabled | Disabled MCP refuses to start; a running process exits and shuts down pending application work. |
+
+Recording consent remains mandatory even when `activity` and `screen_capture`
+are enabled. A corrupt, unknown or unreadable encrypted module record is
+`fail_closed`: it has no effective modules, capture is stopped, and the operator
+must explicitly reset defaults.
+
+## Production entry points
+
+Use PowerShell 7 with an isolated data directory:
+
+```powershell
+thendock --data-dir $env:THENDOCK_DATA_DIR modules --json
+thendock --data-dir $env:THENDOCK_DATA_DIR modules --disable activity --json
+thendock --data-dir $env:THENDOCK_DATA_DIR modules --enable activity --json
+thendock --data-dir $env:THENDOCK_DATA_DIR modules --reset-defaults --json
+```
+
+The JSON snapshot reports configured and effective modules, dependency blocks,
+policy triggers, a configuration revision and `fail_closed`. The scheduler
+re-reads this encrypted record each supervision cycle, so changes made by
+another `AppRuntime` or CLI process stop or start tasks without a restart.
+
+`AppRuntime::resource_source()` returns the thread-safe `ModuleStateSource`
+used by the scheduler. On-demand workers such as OCR must call
+`availability(ResourceModule::Ocr)` before admitting work and re-check it before
+continuing each queued item. A disabled or deferred result includes a stable
+reason (`user_disabled`, `dependency_disabled`, `policy_deferred` or
+`configuration_unavailable`).
+
+## Synthetic verification
+
+```powershell
+$env:CARGO_BUILD_JOBS = "2"
+cargo test --locked -p thendock-resource --all-targets
+cargo test --locked -p thendock-mcp --test lifecycle
+cargo test --locked -p thendock-app --test module_lifecycle -- --nocapture
+cargo test --locked -p thendock-app --lib production_module_switches_stop_tasks -- --nocapture
+cargo test --locked -p thendock-app --lib battery_and_load_recovery -- --nocapture
+pwsh -NoProfile -File scripts/test-module-lifecycle.ps1
+```
+
+These tests use fake scheduler hooks and temporary encrypted data. They verify:
+
+- another process can disable capture, activity, MCP, adapters or OCR and the
+  running production scheduler observes the persisted revision;
+- disabling `activity` removes capture through the declared dependency;
+- startup/restart preserves configured choices and corrupt records fail closed;
+- resource-policy recovery keeps an explicitly disabled module off;
+- MCP and adapter entry points reject calls while disabled;
+- an idle interruptible MCP loop returns and shuts down pending application work
+  after another runtime disables MCP;
+- synthetic module observations require closed, enabled, stable, disabled and
+  repeated-cycle phases and zero retained listeners, threads, handles, buffers
+  and memory claims at closure.
+- the PowerShell measurement entry has valid syntax, rejects unauthorized calls
+  and invalid targets with exit code 2, and creates no output before validation.
+
+These are contract and lifecycle checks. Their numeric values are synthetic and
+must never be reported as Windows resource measurements.
+
+## Authorized real measurement
+
+The following script is for a separately authorized, dedicated Windows desktop.
+It refuses to run without explicit authorization, requires the isolated
+`thendock.exe` process and its loopback readiness file, requires a temporary
+data directory with an existing explicit recording consent, samples each toggle
+cycle and restores the original module configuration in `finally`.
+
+```powershell
+pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
+  -AuthorizedDedicatedEnvironment `
+  -ThendockExe C:\isolated\thendock.exe `
+  -DataDir C:\isolated\temp-data `
+  -ProcessId 12345 `
+  -ReadyFile C:\isolated\ready.txt `
+  -OutputDirectory C:\isolated\module-evidence
+```
+
+For each selected module, the report records closed baseline, enabled, stable,
+disabled and repeated enable/close phases. Each phase uses
+`scripts/measure-windows-beta.ps1` for private working set, normalized CPU and
+write-I/O delta, then supplements thread count, handle count, listener count,
+captured frame buffer and runtime module state from the isolated process group.
+A closed phase is marked `not_returned` with explicit reasons when memory,
+threads, handles, listeners or buffered bytes exceed baseline beyond the
+configured tolerances. A module that shows no resident delta is labelled
+`returned_without_observable_resident_delta`; real on-demand work such as OCR
+must be exercised separately.
+
+## Status
+
+| Path | Status | Scope |
+|---|---|---|
+| Encrypted switches, dependency resolution, fail-closed config and restart | `PASS` | Synthetic production runtime and CLI |
+| Cross-process live stop/restart for activity and capture | `PASS` | Injected scheduler hooks; no desktop access |
+| Adapter/MCP gating and idle MCP cancellation | `PASS` | Synthetic API calls and blocked stub reader |
+| Battery/load recovery preserving user-disabled modules | `PASS` | Deterministic clock and resource signals |
+| Real per-module process-tree measurement | `BLOCKED` | Requires separate authorization and dedicated Windows desktop |
+| Real OCR worker start/cancel/release | `BLOCKED` | Production OCR is implemented by A09 |
+
+Do not mark the real rows as PASS from synthetic unit tests. The measurement
+script validates inputs before toggling and must restore the prior configuration
+even after a failed phase.
+

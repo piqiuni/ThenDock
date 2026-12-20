@@ -11,12 +11,14 @@ pub mod storage;
 
 pub use error::{ResourceError, ResourceResult};
 pub use lifecycle::{
-    FakeModule, LifecycleOperation, ManagedModule, ModuleActionOutcome, ModuleManager,
-    ModuleResources, ModuleSnapshot,
+    FakeModule, LifecycleOperation, ManagedModule, ModuleActionOutcome, ModuleLifecyclePhase,
+    ModuleLifecycleReport, ModuleManager, ModuleResourceObservation, ModuleResources,
+    ModuleSnapshot,
 };
 pub use maintenance::{DeletionLedger, IndexCandidate, RebuildPlan};
 pub use policy::{
-    DegradationTrigger, GovernanceDecision, ResourceBudgets, ResourceGovernor, ResourceModule,
+    DegradationTrigger, GovernanceDecision, ModuleAvailability, ModuleBlockReason,
+    ModuleStateSnapshot, ModuleStateSource, ResourceBudgets, ResourceGovernor, ResourceModule,
     ResourcePolicy, ResourcePreset, ResourceSignals,
 };
 pub use recovery::{RecoveryOutcome, RunMarker, RunMarkerState};

@@ -1,8 +1,8 @@
 use chrono::{Duration, TimeZone, Utc};
 use thendock_core::GapReason;
 use thendock_resource::{
-    DegradationTrigger, ResourceBudgets, ResourceGovernor, ResourceModule, ResourcePolicy,
-    ResourcePreset, ResourceSignals,
+    DegradationTrigger, ModuleBlockReason, ModuleStateSnapshot, ResourceBudgets, ResourceGovernor,
+    ResourceModule, ResourcePolicy, ResourcePreset, ResourceSignals,
 };
 
 fn at(seconds: i64) -> chrono::DateTime<Utc> {
@@ -169,4 +169,61 @@ fn backwards_clock_cannot_shorten_recovery_hold() {
             .evaluate(&ResourceSignals::healthy(at(70), 50_000_000_000))
             .degraded
     );
+}
+
+#[test]
+fn capture_dependency_is_enforced_and_explains_why_it_is_blocked() {
+    let mut governor = ResourceGovernor::new(ResourcePolicy::balanced());
+    governor.set_module_enabled(ResourceModule::ScreenCapture, true);
+    governor.set_module_enabled(ResourceModule::Activity, false);
+    let decision = governor.evaluate(&ResourceSignals::healthy(at(0), 50_000_000_000));
+
+    assert!(!decision
+        .effective_modules
+        .contains(&ResourceModule::ScreenCapture));
+    assert_eq!(
+        decision
+            .dependency_blocked_modules
+            .get(&ResourceModule::ScreenCapture),
+        Some(&vec![ResourceModule::Activity])
+    );
+    assert!(decision
+        .user_enabled_modules
+        .contains(&ResourceModule::ScreenCapture));
+
+    let snapshot = ModuleStateSnapshot {
+        configured_modules: decision.user_enabled_modules,
+        effective_modules: decision.effective_modules,
+        dependency_blocked_modules: decision.dependency_blocked_modules,
+        triggers: decision.triggers,
+        ..ModuleStateSnapshot::default()
+    };
+    let capture = snapshot.availability(ResourceModule::ScreenCapture);
+    assert!(!capture.allowed);
+    assert!(capture
+        .reasons
+        .contains(&ModuleBlockReason::DependencyDisabled {
+            dependencies: vec![ResourceModule::Activity]
+        }));
+    assert!(!snapshot.availability(ResourceModule::Activity).allowed);
+    assert!(snapshot
+        .availability(ResourceModule::Activity)
+        .reasons
+        .contains(&ModuleBlockReason::UserDisabled));
+    assert!(!snapshot.availability(ResourceModule::Ocr).allowed);
+}
+
+#[test]
+fn module_names_round_trip_for_the_production_switch_surface() {
+    for module in ResourceModule::ALL {
+        assert_eq!(ResourceModule::parse(module.as_str()), Some(module));
+    }
+    assert_eq!(
+        ResourceModule::parse("screen-capture"),
+        Some(ResourceModule::ScreenCapture)
+    );
+    assert_eq!(ResourceModule::parse("unknown"), None);
+    assert!(!ResourceModule::default_user_enabled().contains(&ResourceModule::Ocr));
+    assert!(ResourceModule::default_user_enabled().contains(&ResourceModule::Mcp));
+    assert!(ResourceModule::default_user_enabled().contains(&ResourceModule::RestoreAdapters));
 }

@@ -1,0 +1,479 @@
+#Requires -Version 7.0
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [Parameter(Mandatory)][string]$ThendockExe,
+    [Parameter(Mandatory)][string]$DataDir,
+    [Parameter(Mandatory)][int]$ProcessId,
+    [Parameter(Mandatory)][string]$ReadyFile,
+    [ValidateSet(
+        'activity', 'screen_capture', 'ocr', 'indexing', 'compression',
+        'agent_adapters', 'restore_adapters', 'mcp'
+    )]
+    [string[]]$Module = @(
+        'activity', 'screen_capture', 'ocr', 'agent_adapters',
+        'restore_adapters', 'mcp'
+    ),
+    [ValidateRange(2, 3600)][int]$BaselineSeconds = 4,
+    [ValidateRange(2, 3600)][int]$ActiveSeconds = 4,
+    [ValidateRange(0, 600)][int]$SettleSeconds = 2,
+    [ValidateRange(0, 20)][int]$Cycles = 2,
+    [ValidateRange(1, 60)][int]$SampleIntervalSeconds = 1,
+    [ValidateRange(0, 256)][double]$MemoryReturnToleranceMb = 4.0,
+    [ValidateRange(0, 16)][int]$ThreadHandleTolerance = 0,
+    [switch]$AuthorizedDedicatedEnvironment
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows-beta-common.ps1')
+
+if (-not $AuthorizedDedicatedEnvironment) {
+    [Console]::Error.WriteLine(
+        'error: module lifecycle measurement requires -AuthorizedDedicatedEnvironment on a dedicated isolated Windows desktop.'
+    )
+    exit 2
+}
+if (-not $IsWindows) {
+    [Console]::Error.WriteLine('error: module lifecycle measurement requires Windows.')
+    exit 2
+}
+
+function Stop-Measurement {
+    param([string]$Code, [int]$ExitCode = 2)
+    $errorRecord = [InvalidOperationException]::new($Code)
+    $errorRecord.Data['exit_code'] = $ExitCode
+    throw $errorRecord
+}
+
+function Invoke-ThendockJson {
+    param([string[]]$Arguments)
+    $output = & $ThendockExe --data-dir $DataDir @Arguments 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Stop-Measurement "thendock command failed for module lifecycle measurement" 3
+    }
+    try {
+        return (($output -join "`n") | ConvertFrom-Json -Depth 32)
+    } catch {
+        Stop-Measurement "thendock returned invalid JSON for module lifecycle measurement" 3
+    }
+}
+
+function Set-ModuleEnabled {
+    param([string]$Name, [bool]$Enabled, [int]$TimeoutSeconds = 15)
+    $flag = if ($Enabled) { '--enable' } else { '--disable' }
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+        $state = Invoke-ThendockJson -Arguments @('modules', $flag, $Name, '--json')
+        if ($state.fail_closed -eq $true) {
+            Stop-Measurement "module configuration is fail-closed" 3
+        }
+        $configured = @($state.configured_modules)
+        $effective = @($state.effective_modules)
+        $configuredReady = if ($Enabled) { $configured -contains $Name } else { $configured -notcontains $Name }
+        if ($configuredReady) {
+            return $state
+        }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Stop-Measurement "module configuration did not converge" 3
+}
+
+function Restore-ModuleConfiguration {
+    param([string[]]$OriginalModules)
+    $safeModules = @(
+        'activity', 'screen_capture', 'ocr', 'indexing', 'compression',
+        'agent_adapters', 'restore_adapters', 'mcp'
+    )
+    foreach ($name in $safeModules) {
+        $enabled = $OriginalModules -contains $name
+        [void](Set-ModuleEnabled -Name $name -Enabled $enabled)
+    }
+}
+
+function Get-ProcessTreeIds {
+    param([int]$RootId)
+    $rows = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
+    $children = @{}
+    foreach ($row in $rows) {
+        $parent = [int]$row.ParentProcessId
+        if (-not $children.ContainsKey($parent)) {
+            $children[$parent] = [Collections.Generic.List[int]]::new()
+        }
+        $children[$parent].Add([int]$row.ProcessId)
+    }
+    $visited = [Collections.Generic.HashSet[int]]::new()
+    $queue = [Collections.Generic.Queue[int]]::new()
+    [void]$visited.Add($RootId)
+    $queue.Enqueue($RootId)
+    $ids = [Collections.Generic.List[int]]::new()
+    while ($queue.Count -gt 0) {
+        $id = $queue.Dequeue()
+        $ids.Add($id)
+        if ($children.ContainsKey($id)) {
+            foreach ($child in $children[$id]) {
+                if ($visited.Add($child)) { $queue.Enqueue($child) }
+            }
+        }
+    }
+    return @($ids)
+}
+
+function Get-ListenerCount {
+    param([int[]]$TreeIds)
+    $set = [Collections.Generic.HashSet[int]]::new()
+    foreach ($id in $TreeIds) { [void]$set.Add($id) }
+    $lines = & netstat.exe -ano -p tcp 2>$null
+    $count = 0
+    foreach ($line in $lines) {
+        $fields = ([string]$line).Trim() -split '\s+'
+        if ($fields.Count -ge 5 -and
+            $fields[3].ToUpperInvariant() -eq 'LISTENING' -and
+            $set.Contains([int]$fields[-1])) {
+            $count += 1
+        }
+    }
+    return $count
+}
+
+$readyUrl = [Uri]$null
+try {
+    $readyText = (Get-Content -LiteralPath $ReadyFile -Raw -ErrorAction Stop).Trim()
+    $readyUrl = [Uri]$readyText
+} catch {
+    Stop-Measurement "ReadyFile is missing or invalid" 2
+}
+if (-not $readyUrl.IsLoopback -or
+    $readyUrl.Host -ne '127.0.0.1' -or
+    $readyUrl.Scheme -ne 'http' -or
+    $readyUrl.Port -le 0) {
+    Stop-Measurement "ReadyFile must contain the isolated 127.0.0.1 UI origin" 2
+}
+
+function Get-RuntimeSupplement {
+    $ids = @(Get-ProcessTreeIds -RootId $ProcessId)
+    $threads = 0
+    $handles = 0
+    foreach ($id in $ids) {
+        $process = Get-Process -Id $id -ErrorAction Stop
+        $threads += $process.Threads.Count
+        $handles += $process.HandleCount
+    }
+    $health = Invoke-RestMethod -Uri "$($readyUrl.GetLeftPart([UriPartial]::Authority))/healthz" `
+        -TimeoutSec 10 -ErrorAction Stop
+    $buffer = $null
+    $bufferStatus = 'unknown:capture_status_unavailable'
+    $captureProperty = $health.runtime.PSObject.Properties['capture_status']
+    if ($null -ne $captureProperty -and $null -ne $captureProperty.Value) {
+        $bufferProperty = $captureProperty.Value.PSObject.Properties['buffered_frame_bytes']
+        if ($null -ne $bufferProperty -and $null -ne $bufferProperty.Value) {
+            $buffer = [uint64]$bufferProperty.Value
+            $bufferStatus = 'measured'
+        }
+    }
+    $effective = @()
+    $moduleProperty = $health.runtime.PSObject.Properties['module_state']
+    if ($null -ne $moduleProperty -and $null -ne $moduleProperty.Value) {
+        $effective = @($moduleProperty.Value.effective_modules)
+    }
+    return [pscustomobject]@{
+        ProcessCount = $ids.Count
+        Threads = $threads
+        Handles = $handles
+        Listeners = Get-ListenerCount -TreeIds $ids
+        BufferedFrameBytes = $buffer
+        BufferStatus = $bufferStatus
+        CaptureLive = [bool]$health.runtime.capture.live
+        ActivityLive = [bool]$health.runtime.activity.live
+        EffectiveModules = $effective
+        RuntimeStatus = [string]$health.runtime.status
+    }
+}
+
+function Wait-RuntimeModuleState {
+    param(
+        [string]$Name,
+        [bool]$Effective,
+        [int]$TimeoutSeconds = 15
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+        $supplement = Get-RuntimeSupplement
+        $isEffective = @($supplement.EffectiveModules) -contains $Name
+        if ($isEffective -eq $Effective) {
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Stop-Measurement "running ThenDock did not apply module $Name=$($Effective.ToString().ToLowerInvariant())" 3
+}
+
+$pwshPath = (Get-Process -Id $PID).Path
+$measureScript = Join-Path $PSScriptRoot 'measure-windows-beta.ps1'
+
+function Measure-Phase {
+    param(
+        [string]$ModuleName,
+        [string]$Phase,
+        [int]$DurationSeconds,
+        [int]$Cycle
+    )
+    $safeLabel = Assert-SafeLabel -Value "$ModuleName-$Phase-$Cycle" -Name 'phase'
+    $rawName = "$safeLabel.json"
+    $rawPath = Join-Path $rawDirectory $rawName
+    & $pwshPath -NoProfile -File $measureScript `
+        -Stage Collection `
+        -ProcessId $ProcessId `
+        -DurationSeconds $DurationSeconds `
+        -SampleIntervalSeconds $SampleIntervalSeconds `
+        -ScenarioKind custom `
+        -ScenarioName $safeLabel `
+        -Policy balanced `
+        -OutputPath $rawPath 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $rawPath -PathType Leaf)) {
+        Stop-Measurement "windowed process-tree measurement did not complete" 3
+    }
+    $document = (Get-Content -LiteralPath $rawPath -Raw |
+        ConvertFrom-Json -Depth 32 -DateKind String)
+    if ($document.kind -ne 'thendock.windows_beta_measurement' -or
+        $document.dataset_ready -ne $true) {
+        Stop-Measurement "windowed process-tree measurement was incomplete" 3
+    }
+    $metrics = $document.summary.metrics
+    $supplement = Get-RuntimeSupplement
+    return [ordered]@{
+        schema_version = 1
+        module = $ModuleName
+        phase = $Phase
+        cycle = $Cycle
+        data_origin = 'automated_harness'
+        authorized_dedicated_environment = $true
+        timestamp = [DateTimeOffset]::UtcNow.ToString('o')
+        sample_count = [int]$document.summary.sample_count
+        private_working_set_mean_mb = [double]$metrics.private_working_set_mb.mean
+        private_working_set_peak_mb = [double]$metrics.private_working_set_mb.peak
+        cpu_mean_pct = [double]$metrics.cpu_pct.mean
+        cpu_peak_pct = [double]$metrics.cpu_pct.peak
+        disk_write_bytes_delta = [double]$metrics.disk_write_bytes_delta.total
+        threads = [int]$supplement.Threads
+        handles = [int]$supplement.Handles
+        listeners = [int]$supplement.Listeners
+        buffered_frame_bytes = $supplement.BufferedFrameBytes
+        buffer_metric_status = $supplement.BufferStatus
+        process_count = [int]$supplement.ProcessCount
+        capture_live = [bool]$supplement.CaptureLive
+        activity_live = [bool]$supplement.ActivityLive
+        effective_modules = @($supplement.EffectiveModules)
+        raw_measurement_file = "raw/$rawName"
+    }
+}
+
+function Get-ClosedReasons {
+    param([object]$Baseline, [object]$Candidate)
+    $reasons = [Collections.Generic.List[string]]::new()
+    if ([double]$Candidate.private_working_set_mean_mb -gt
+        ([double]$Baseline.private_working_set_mean_mb + $MemoryReturnToleranceMb)) {
+        $reasons.Add('private_working_set_above_baseline')
+    }
+    if ([int]$Candidate.threads -gt ([int]$Baseline.threads + $ThreadHandleTolerance)) {
+        $reasons.Add('threads_above_baseline')
+    }
+    if ([int]$Candidate.handles -gt ([int]$Baseline.handles + $ThreadHandleTolerance)) {
+        $reasons.Add('handles_above_baseline')
+    }
+    if ([int]$Candidate.listeners -gt [int]$Baseline.listeners) {
+        $reasons.Add('listeners_above_baseline')
+    }
+    if ($null -ne $Candidate.buffered_frame_bytes -and
+        $null -ne $Baseline.buffered_frame_bytes -and
+        [uint64]$Candidate.buffered_frame_bytes -gt [uint64]$Baseline.buffered_frame_bytes) {
+        $reasons.Add('buffered_bytes_above_baseline')
+    }
+    return @($reasons)
+}
+
+if ($BaselineSeconds -lt $SampleIntervalSeconds -or $ActiveSeconds -lt $SampleIntervalSeconds) {
+    [Console]::Error.WriteLine('error: measurement phases must be at least SampleIntervalSeconds.')
+    exit 2
+}
+
+try {
+    $resolvedExe = [IO.Path]::GetFullPath($ThendockExe)
+    $resolvedData = [IO.Path]::GetFullPath($DataDir)
+    $tempRoot = [IO.Path]::TrimEndingDirectorySeparator(
+        [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    ) + [IO.Path]::DirectorySeparatorChar
+    if (-not (Test-Path -LiteralPath $resolvedExe -PathType Leaf) -or
+        [IO.Path]::GetFileName($resolvedExe) -ine 'thendock.exe') {
+        Stop-Measurement 'ThendockExe must name the built thendock.exe' 2
+    }
+    if (-not $resolvedData.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Measurement 'DataDir must be a dedicated temporary directory for this measurement' 2
+    }
+    $target = Get-Process -Id $ProcessId -ErrorAction Stop
+    if ($null -eq $target.Path -or
+        -not ([StringComparer]::OrdinalIgnoreCase.Equals(
+            [IO.Path]::GetFullPath($target.Path), $resolvedExe))) {
+        Stop-Measurement 'ProcessId must be the isolated ThenDock process' 2
+    }
+    $ThendockExe = $resolvedExe
+    $DataDir = $resolvedData
+    $output = Resolve-SafeDirectoryPath -Path $OutputDirectory
+    $rawDirectory = Join-Path $output 'raw'
+    [void][IO.Directory]::CreateDirectory($rawDirectory)
+} catch {
+    [Console]::Error.WriteLine('error: measurement inputs failed safety validation.')
+    exit 2
+}
+
+$listenerRows = @(& netstat.exe -ano -p tcp 2>$null)
+$ownedListener = @(
+    $listenerRows | Where-Object {
+        $fields = ([string]$_).Trim() -split '\s+'
+        $fields.Count -ge 5 -and
+            $fields[1] -eq $readyUrl.Authority -and
+            $fields[3].ToUpperInvariant() -eq 'LISTENING' -and
+            $fields[-1] -eq [string]$ProcessId
+    }
+).Count -gt 0
+if (-not $ownedListener) {
+    [Console]::Error.WriteLine('error: ReadyFile listener is not owned by ProcessId.')
+    exit 2
+}
+
+$initialStatus = Invoke-ThendockJson -Arguments @('modules', '--json')
+if ($initialStatus.fail_closed -eq $true) {
+    [Console]::Error.WriteLine('error: module configuration is unavailable; reset defaults in the isolated environment first.')
+    exit 3
+}
+$originalModules = @($initialStatus.configured_modules)
+$consent = Invoke-ThendockJson -Arguments @('consent', '--json')
+if ($consent.consent -ne 'granted') {
+    [Console]::Error.WriteLine('error: explicit recording consent is required before real module measurement.')
+    exit 3
+}
+if ((Get-RuntimeSupplement).RuntimeStatus -ne 'running') {
+    [Console]::Error.WriteLine('error: isolated ThenDock runtime must be running before module measurement.')
+    exit 3
+}
+
+$moduleReports = [Collections.Generic.List[object]]::new()
+$failed = $false
+try {
+    foreach ($name in $Module) {
+        $observations = [Collections.Generic.List[object]]::new()
+        [void](Set-ModuleEnabled -Name $name -Enabled $false)
+        Wait-RuntimeModuleState -Name $name -Effective $false
+        Start-Sleep -Seconds $SettleSeconds
+        $baseline = Measure-Phase -ModuleName $name -Phase 'closed_baseline' `
+            -DurationSeconds $BaselineSeconds -Cycle 0
+        $observations.Add($baseline)
+
+        [void](Set-ModuleEnabled -Name $name -Enabled $true)
+        Wait-RuntimeModuleState -Name $name -Effective $true
+        Start-Sleep -Seconds $SettleSeconds
+        $enabled = Measure-Phase -ModuleName $name -Phase 'enabled' `
+            -DurationSeconds $ActiveSeconds -Cycle 0
+        $observations.Add($enabled)
+        $stable = Measure-Phase -ModuleName $name -Phase 'stable' `
+            -DurationSeconds $ActiveSeconds -Cycle 0
+        $observations.Add($stable)
+
+        [void](Set-ModuleEnabled -Name $name -Enabled $false)
+        Wait-RuntimeModuleState -Name $name -Effective $false
+        Start-Sleep -Seconds $SettleSeconds
+        $disabled = Measure-Phase -ModuleName $name -Phase 'disabled' `
+            -DurationSeconds $BaselineSeconds -Cycle 0
+        $observations.Add($disabled)
+
+        for ($cycle = 1; $cycle -le $Cycles; $cycle++) {
+            [void](Set-ModuleEnabled -Name $name -Enabled $true)
+            Wait-RuntimeModuleState -Name $name -Effective $true
+            Start-Sleep -Seconds $SettleSeconds
+            $observations.Add((Measure-Phase -ModuleName $name -Phase 'repeat_cycle_active' `
+                -DurationSeconds $ActiveSeconds -Cycle $cycle))
+            [void](Set-ModuleEnabled -Name $name -Enabled $false)
+            Wait-RuntimeModuleState -Name $name -Effective $false
+            Start-Sleep -Seconds $SettleSeconds
+            $observations.Add((Measure-Phase -ModuleName $name -Phase 'repeat_cycle_closed' `
+                -DurationSeconds $BaselineSeconds -Cycle $cycle))
+        }
+        $restoreEnabled = $originalModules -contains $name
+        [void](Set-ModuleEnabled -Name $name -Enabled $restoreEnabled)
+        Wait-RuntimeModuleState -Name $name -Effective $restoreEnabled
+        Start-Sleep -Seconds $SettleSeconds
+
+        $closed = @($observations | Where-Object {
+            $_.phase -in @('closed_baseline', 'disabled', 'repeat_cycle_closed')
+        })
+        $unreturned = [Collections.Generic.List[string]]::new()
+        foreach ($sample in ($closed | Where-Object { $_.phase -ne 'closed_baseline' })) {
+            foreach ($reason in (Get-ClosedReasons -Baseline $baseline -Candidate $sample)) {
+                if (-not $unreturned.Contains($reason)) { $unreturned.Add($reason) }
+            }
+        }
+        $activated = @($observations | Where-Object {
+            $_.phase -in @('enabled', 'stable', 'repeat_cycle_active') -and
+            ([double]$_.private_working_set_mean_mb -gt
+                ([double]$baseline.private_working_set_mean_mb + $MemoryReturnToleranceMb) -or
+             [int]$_.threads -gt ([int]$baseline.threads + $ThreadHandleTolerance) -or
+             [int]$_.handles -gt ([int]$baseline.handles + $ThreadHandleTolerance) -or
+             [int]$_.listeners -gt [int]$baseline.listeners)
+        }).Count
+        $returned = $unreturned.Count -eq 0
+        $verdict = if (-not $returned) {
+            'not_returned'
+        } elseif ($activated -gt 0) {
+            'activated_and_returned'
+        } else {
+            'returned_without_observable_resident_delta'
+        }
+        $moduleReports.Add([ordered]@{
+            module = $name
+            verdict = $verdict
+            resources_returned = $returned
+            activation_observed = $activated -gt 0
+            unreturned_reason = if ($returned) { $null } else { @($unreturned) }
+            observations = @($observations)
+        })
+    }
+} catch {
+    $explicitCode = $_.Exception.Data['exit_code']
+    $reason = if ($null -ne $explicitCode) {
+        $_.Exception.Message
+    } else {
+        "unexpected module lifecycle measurement failure"
+    }
+    [Console]::Error.WriteLine("error: $reason")
+    $failed = $true
+} finally {
+    try {
+        Restore-ModuleConfiguration -OriginalModules $originalModules
+    } catch {
+        $failed = $true
+    }
+}
+
+$passed = -not $failed -and
+    $moduleReports.Count -gt 0 -and
+    @($moduleReports | Where-Object { $_.resources_returned -ne $true }).Count -eq 0
+$report = [ordered]@{
+    schema_version = 1
+    kind = 'thendock.module_lifecycle_measurement'
+    data_origin = 'automated_harness'
+    authorized_dedicated_environment = $true
+    status = if ($passed) { 'PASS' } else { 'FAIL' }
+    generated_at = [DateTimeOffset]::UtcNow.ToString('o')
+    process_id = $ProcessId
+    modules = @($moduleReports)
+    limitations = @(
+        'Each phase is measured by scripts/measure-windows-beta.ps1 and supplemented with thread, handle, listener and buffered-frame counters.'
+        'A zero resident delta only describes the resident process; on-demand work must be exercised separately.'
+        'This script never grants consent and must only run on a separately authorized isolated Windows desktop.'
+    )
+}
+$reportPath = Join-Path $output 'module-lifecycle-report.json'
+Write-SafeJson -ResolvedPath $reportPath -Value $report
+Write-Output $report.status
+Write-Output 'report=module-lifecycle-report.json'
+if (-not $passed) { exit 1 }

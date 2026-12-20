@@ -241,17 +241,58 @@ pub enum ResourceModule {
     Indexing,
     Compression,
     AgentAdapters,
+    RestoreAdapters,
+    Mcp,
 }
 
 impl ResourceModule {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Activity,
         Self::ScreenCapture,
         Self::Ocr,
         Self::Indexing,
         Self::Compression,
         Self::AgentAdapters,
+        Self::RestoreAdapters,
+        Self::Mcp,
     ];
+
+    pub fn parse(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "activity" => Some(Self::Activity),
+            "screen_capture" | "capture" | "screen" => Some(Self::ScreenCapture),
+            "ocr" => Some(Self::Ocr),
+            "indexing" => Some(Self::Indexing),
+            "compression" => Some(Self::Compression),
+            "agent_adapters" | "agents" => Some(Self::AgentAdapters),
+            "restore_adapters" | "restore" => Some(Self::RestoreAdapters),
+            "mcp" => Some(Self::Mcp),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Activity => "activity",
+            Self::ScreenCapture => "screen_capture",
+            Self::Ocr => "ocr",
+            Self::Indexing => "indexing",
+            Self::Compression => "compression",
+            Self::AgentAdapters => "agent_adapters",
+            Self::RestoreAdapters => "restore_adapters",
+            Self::Mcp => "mcp",
+        }
+    }
+
+    pub const fn dependencies(self) -> &'static [Self] {
+        match self {
+            // Capture needs a live, privacy-aware activity inventory. Keeping
+            // this dependency explicit prevents a capture-only configuration
+            // from bypassing window, lock and exclusion checks.
+            Self::ScreenCapture => &[Self::Activity],
+            _ => &[],
+        }
+    }
 
     /// OCR is off by default, as required by the product contract.
     pub fn default_user_enabled() -> BTreeSet<Self> {
@@ -261,9 +302,41 @@ impl ResourceModule {
             Self::Indexing,
             Self::Compression,
             Self::AgentAdapters,
+            Self::RestoreAdapters,
+            Self::Mcp,
         ]
         .into_iter()
         .collect()
+    }
+
+    pub fn effective_with_dependencies(
+        requested: &BTreeSet<Self>,
+    ) -> (BTreeSet<Self>, BTreeMap<Self, Vec<Self>>) {
+        let mut effective = requested.clone();
+        let mut blocked = BTreeMap::new();
+        loop {
+            let mut changed = false;
+            for module in requested {
+                if !effective.contains(module) {
+                    continue;
+                }
+                let missing: Vec<Self> = module
+                    .dependencies()
+                    .iter()
+                    .copied()
+                    .filter(|dependency| !effective.contains(dependency))
+                    .collect();
+                if !missing.is_empty() {
+                    effective.remove(module);
+                    blocked.insert(*module, missing);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (effective, blocked)
     }
 }
 
@@ -339,6 +412,8 @@ pub struct GovernanceDecision {
     pub defer_compression: bool,
     pub user_enabled_modules: BTreeSet<ResourceModule>,
     pub effective_modules: BTreeSet<ResourceModule>,
+    #[serde(default)]
+    pub dependency_blocked_modules: BTreeMap<ResourceModule, Vec<ResourceModule>>,
     pub degraded: bool,
     pub triggers: Vec<DegradationTrigger>,
     pub reasons: Vec<GapReason>,
@@ -346,6 +421,81 @@ pub struct GovernanceDecision {
     pub monthly_budget_exceeded: bool,
     pub recovery_pending: bool,
     pub recovery_hold_remaining_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModuleBlockReason {
+    UserDisabled,
+    DependencyDisabled { dependencies: Vec<ResourceModule> },
+    PolicyDeferred { triggers: Vec<DegradationTrigger> },
+    ConfigurationUnavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuleAvailability {
+    pub module: ResourceModule,
+    pub allowed: bool,
+    #[serde(default)]
+    pub reasons: Vec<ModuleBlockReason>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuleStateSnapshot {
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub config_revision: String,
+    #[serde(default)]
+    pub configured_modules: BTreeSet<ResourceModule>,
+    #[serde(default)]
+    pub effective_modules: BTreeSet<ResourceModule>,
+    #[serde(default)]
+    pub dependency_blocked_modules: BTreeMap<ResourceModule, Vec<ResourceModule>>,
+    #[serde(default)]
+    pub triggers: Vec<DegradationTrigger>,
+    #[serde(default)]
+    pub fail_closed: bool,
+}
+
+impl ModuleStateSnapshot {
+    pub fn availability(&self, module: ResourceModule) -> ModuleAvailability {
+        let mut reasons = Vec::new();
+        if self.fail_closed {
+            reasons.push(ModuleBlockReason::ConfigurationUnavailable);
+        }
+        if !self.configured_modules.contains(&module) {
+            reasons.push(ModuleBlockReason::UserDisabled);
+        }
+        if let Some(dependencies) = self.dependency_blocked_modules.get(&module) {
+            reasons.push(ModuleBlockReason::DependencyDisabled {
+                dependencies: dependencies.clone(),
+            });
+        } else if !self.effective_modules.contains(&module)
+            && !self.triggers.is_empty()
+            && self.configured_modules.contains(&module)
+        {
+            reasons.push(ModuleBlockReason::PolicyDeferred {
+                triggers: self.triggers.clone(),
+            });
+        }
+        ModuleAvailability {
+            module,
+            allowed: reasons.is_empty() && self.effective_modules.contains(&module),
+            reasons,
+        }
+    }
+}
+
+/// Shared, thread-safe resource interface consumed by the runtime scheduler
+/// and on-demand workers such as OCR. An implementation must fail closed if
+/// persistent module configuration cannot be read.
+pub trait ModuleStateSource: Send + Sync {
+    fn snapshot(&self) -> ModuleStateSnapshot;
+
+    fn availability(&self, module: ResourceModule) -> ModuleAvailability {
+        self.snapshot().availability(module)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -520,6 +670,9 @@ impl ResourceGovernor {
         if !capture_allowed {
             effective_modules.remove(&ResourceModule::ScreenCapture);
         }
+        let (dependency_safe, dependency_blocked_modules) =
+            ResourceModule::effective_with_dependencies(&effective_modules);
+        effective_modules = dependency_safe;
         let mut reasons = Vec::new();
         for trigger in &triggers {
             let reason = trigger.gap_reason();
@@ -538,6 +691,7 @@ impl ResourceGovernor {
             defer_compression: degraded,
             user_enabled_modules: self.user_enabled_modules.clone(),
             effective_modules,
+            dependency_blocked_modules,
             degraded,
             triggers,
             reasons,
