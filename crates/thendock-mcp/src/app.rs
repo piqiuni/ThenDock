@@ -13,8 +13,8 @@ use crate::{
         validate_confirmation_ids, validate_preview_request, validate_restore_plan, PendingRestore,
     },
     AccessController, AskRequest, AskResult, AskService, AuditDetails, AuditLog, AuditRecorder,
-    CloudAiProvider, ConfirmRestoreRequest, ContextCatalog, DeleteHistoryRequest, EvidencePayload,
-    GrantRegistry, GrantStore, InMemoryAuditLog, PendingKind, PendingRegistry,
+    CloudAiProvider, ConfirmRestoreRequest, ContextCatalog, DeleteHistoryRequest, EvidenceAccess,
+    EvidencePayload, GrantRegistry, GrantStore, InMemoryAuditLog, PendingKind, PendingRegistry,
     PreviewRestoreRequest, QueryService, RestoreBackend, RestoreConfirmationResult, RestorePreview,
     ServiceError, ServiceResult,
 };
@@ -200,6 +200,30 @@ impl ApplicationService {
     ) -> ServiceResult<EvidencePayload> {
         self.ensure_enabled()?;
         self.inner.query.get_evidence(principal, evidence_id)
+    }
+
+    pub fn read_evidence_detail_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: thendock_core::Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.ensure_enabled()?;
+        self.inner
+            .query
+            .get_evidence_detail_at(principal, evidence_id, query_at)
+    }
+
+    pub fn read_evidence_content_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: thendock_core::Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.ensure_enabled()?;
+        self.inner
+            .query
+            .get_evidence_content_at(principal, evidence_id, query_at)
     }
 
     pub fn ask_ai(&self, principal: &Principal, request: AskRequest) -> ServiceResult<AskResult> {

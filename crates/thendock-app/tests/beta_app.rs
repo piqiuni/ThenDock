@@ -12,6 +12,8 @@ use thendock_core::{
     Capabilities, ContextStore, CoreError, SearchQuery, SourceKind, SourceRef, SyntheticScene,
     Timestamp, VisualEvidence,
 };
+use thendock_mcp::base64_encode;
+use thendock_ui::{canonical_evidence_path, EvidenceDetail, EvidenceValidity};
 
 const PASSPHRASE: &str = "synthetic-test-passphrase";
 const BODY_SECRET: &str = "SYNTH_BODY_SECRET_7F31";
@@ -809,6 +811,25 @@ fn assert_no_sensitive_markers(value: &Value) {
     }
 }
 
+fn assert_audit_has_no_history_content(value: &Value) {
+    assert_no_sensitive_markers(value);
+    let serialized = serde_json::to_string(value).expect("serialize audit");
+    let encoded_alpha = base64_encode(MULTI_SCREEN_ALPHA_BYTES);
+    let encoded_beta = base64_encode(MULTI_SCREEN_BETA_BYTES);
+    for forbidden in [
+        MULTI_METADATA_MARKER,
+        "Synthetic ",
+        "synthetic://",
+        encoded_alpha.as_str(),
+        encoded_beta.as_str(),
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "audit leaked non-metadata content `{forbidden}` in {serialized}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_binaries_share_encrypted_state_and_authorization() {
     let temp = TempDir::new().unwrap();
@@ -1291,16 +1312,118 @@ async fn production_entries_isolate_principals_and_scope_sensitive_content() {
         json!({"evidence_id": "shot-alpha"}),
     ));
     assert_eq!(mcp_evidence, cli_evidence);
-    let ui_bytes = client
-        .get(format!("{base_url}/api/evidence/shot-alpha/content"))
+    let detail_at = "2026-12-20T12:02:30Z";
+    let stale_at = "2026-12-21T12:00:31Z";
+    let before_capture_at = "2026-12-20T11:59:59Z";
+    let ui_detail: EvidenceDetail = client
+        .get(format!("{base_url}/api/evidence/shot-alpha"))
+        .query(&[("at", detail_at)])
         .send()
         .await
-        .expect("UI alpha evidence response")
+        .expect("UI alpha evidence detail response")
         .error_for_status()
-        .expect("UI alpha evidence status")
-        .bytes()
+        .expect("UI alpha evidence detail status")
+        .json()
         .await
-        .expect("UI alpha evidence bytes");
+        .expect("UI alpha evidence detail JSON");
+    assert_eq!(ui_detail.evidence.id, "shot-alpha");
+    assert_eq!(ui_detail.evidence.mime_type, "image/png");
+    assert_eq!(ui_detail.query_at, at(12, 2, 30));
+    assert_eq!(ui_detail.observed_at, at(12, 0, 30));
+    assert_eq!(ui_detail.delta_seconds, 120);
+    assert_eq!(ui_detail.validity, EvidenceValidity::Valid);
+    assert_eq!(ui_detail.related_observations.len(), 1);
+    assert_eq!(ui_detail.related_observations[0].id, "obs-alpha");
+    assert_eq!(
+        ui_detail.content_path,
+        canonical_evidence_path("shot-alpha")
+    );
+
+    let ui_stale: EvidenceDetail = client
+        .get(format!("{base_url}/api/evidence/shot-alpha"))
+        .query(&[("at", stale_at)])
+        .send()
+        .await
+        .expect("UI stale evidence detail response")
+        .error_for_status()
+        .expect("UI stale evidence detail status")
+        .json()
+        .await
+        .expect("UI stale evidence detail JSON");
+    assert_eq!(ui_stale.delta_seconds, 86_401);
+    assert_eq!(ui_stale.validity, EvidenceValidity::Stale);
+    assert!(ui_stale
+        .validity_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("86401")));
+
+    for endpoint in [
+        format!("{base_url}/api/evidence/shot-beta"),
+        format!("{base_url}/api/evidence/shot-beta/content"),
+    ] {
+        let response = client
+            .get(endpoint)
+            .query(&[("at", detail_at)])
+            .send()
+            .await
+            .expect("UI out-of-scope evidence response");
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let body: Value = response.json().await.expect("UI out-of-scope error JSON");
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+
+    let ui_future_detail = client
+        .get(format!("{base_url}/api/evidence/shot-alpha"))
+        .query(&[("at", before_capture_at)])
+        .send()
+        .await
+        .expect("UI future evidence detail response");
+    assert_eq!(ui_future_detail.status(), reqwest::StatusCode::NOT_FOUND);
+    let future_detail_body: Value = ui_future_detail
+        .json()
+        .await
+        .expect("UI future evidence detail error");
+    assert_eq!(future_detail_body["error"]["code"], "not_found");
+
+    let ui_future_content = client
+        .get(format!("{base_url}/api/evidence/shot-alpha/content"))
+        .query(&[("at", before_capture_at)])
+        .send()
+        .await
+        .expect("UI future evidence content response");
+    assert_eq!(ui_future_content.status(), reqwest::StatusCode::NOT_FOUND);
+    let future_content_body: Value = ui_future_content
+        .json()
+        .await
+        .expect("UI future evidence content error");
+    assert_eq!(future_content_body["error"]["code"], "not_found");
+
+    let ui_content = client
+        .get(format!("{base_url}/api/evidence/shot-alpha/content"))
+        .query(&[("at", detail_at)])
+        .send()
+        .await
+        .expect("UI alpha evidence content response");
+    assert_eq!(ui_content.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        ui_content
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        ui_content
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        ui_content.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let ui_bytes = ui_content.bytes().await.expect("UI alpha evidence bytes");
     assert_eq!(ui_bytes.as_ref(), MULTI_SCREEN_ALPHA_BYTES);
 
     let metadata_body = run_json_success(
@@ -1493,8 +1616,19 @@ async fn production_entries_isolate_principals_and_scope_sensitive_content() {
         .expect("restricted UI search JSON");
     assert_eq!(ui_restricted, cli_restricted);
 
+    let ui_detail_denied = client
+        .get(format!("{base_url}/api/evidence/shot-alpha"))
+        .query(&[("at", detail_at)])
+        .send()
+        .await
+        .expect("restricted UI evidence detail response");
+    assert_eq!(ui_detail_denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let detail_denied_body: Value = ui_detail_denied.json().await.expect("detail denial JSON");
+    assert_eq!(detail_denied_body["error"]["code"], "permission_denied");
+
     let ui_evidence_denied = client
         .get(format!("{base_url}/api/evidence/shot-alpha/content"))
+        .query(&[("at", detail_at)])
         .send()
         .await
         .expect("restricted UI evidence response");
@@ -1561,6 +1695,50 @@ async fn production_entries_isolate_principals_and_scope_sensitive_content() {
     assert_no_sensitive_markers(&cli_metadata_after);
     stop_ui(ui_child, &base_url, &client).await;
 
+    let cleanup_runtime =
+        AppRuntime::open(AppConfig::isolated(&data_dir).with_passphrase(PASSPHRASE, true))
+            .expect("open isolated runtime for missing-blob fixture");
+    cleanup_runtime
+        .blobs()
+        .delete("blob-multi-beta")
+        .expect("remove synthetic beta blob");
+    drop(cleanup_runtime);
+    let beta_ready_path = temp.path().join("beta-ui-ready.txt");
+    let (beta_ui_child, beta_base_url, beta_client) =
+        start_ui(&data_dir, "reader-beta", &beta_ready_path).await;
+    let beta_detail: EvidenceDetail = beta_client
+        .get(format!("{beta_base_url}/api/evidence/shot-beta"))
+        .query(&[("at", detail_at)])
+        .send()
+        .await
+        .expect("UI invalidated evidence detail response")
+        .error_for_status()
+        .expect("UI invalidated evidence detail status")
+        .json()
+        .await
+        .expect("UI invalidated evidence detail JSON");
+    assert_eq!(beta_detail.evidence.id, "shot-beta");
+    assert_eq!(beta_detail.delta_seconds, 118);
+    assert_eq!(beta_detail.validity, EvidenceValidity::Invalidated);
+    assert_eq!(beta_detail.related_observations.len(), 1);
+    assert_eq!(beta_detail.related_observations[0].id, "obs-beta");
+    let beta_content = beta_client
+        .get(format!("{beta_base_url}/api/evidence/shot-beta/content"))
+        .query(&[("at", detail_at)])
+        .send()
+        .await
+        .expect("UI unavailable evidence content response");
+    assert_eq!(
+        beta_content.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let beta_content_error: Value = beta_content
+        .json()
+        .await
+        .expect("UI unavailable evidence content error");
+    assert_eq!(beta_content_error["error"]["code"], "unavailable");
+    stop_ui(beta_ui_child, &beta_base_url, &beta_client).await;
+
     let audit = run_json_success(
         cli,
         &data_dir,
@@ -1583,6 +1761,82 @@ async fn production_entries_isolate_principals_and_scope_sensitive_content() {
         ocr_search_audits, 3,
         "CLI, MCP and UI OCR searches must each be audited"
     );
+    let ui_evidence_audits = |principal: &str, outcome: &str, tool: &str, object_id: &str| {
+        events
+            .iter()
+            .filter(|event| {
+                event["principal_id"] == principal
+                    && event["action"] == "read_screenshot"
+                    && event["outcome"] == outcome
+                    && event["object_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.len() == 1 && ids.iter().all(|id| id == object_id))
+                    && event["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains(&format!("tool={tool}")))
+            })
+            .count()
+    };
+    assert_eq!(
+        ui_evidence_audits(
+            "reader-alpha",
+            "allowed",
+            "ui_evidence_detail",
+            "shot-alpha"
+        ),
+        2
+    );
+    assert_eq!(
+        ui_evidence_audits("reader-alpha", "failed", "ui_evidence_detail", "shot-alpha"),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits(
+            "reader-alpha",
+            "allowed",
+            "ui_evidence_content",
+            "shot-alpha"
+        ),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits(
+            "reader-alpha",
+            "failed",
+            "ui_evidence_content",
+            "shot-alpha"
+        ),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits("reader-alpha", "denied", "ui_evidence_detail", "shot-alpha"),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits(
+            "reader-alpha",
+            "denied",
+            "ui_evidence_content",
+            "shot-alpha"
+        ),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits("reader-alpha", "denied", "ui_evidence_detail", "shot-beta"),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits("reader-alpha", "denied", "ui_evidence_content", "shot-beta"),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits("reader-beta", "allowed", "ui_evidence_detail", "shot-beta"),
+        1
+    );
+    assert_eq!(
+        ui_evidence_audits("reader-beta", "failed", "ui_evidence_content", "shot-beta"),
+        1
+    );
     assert!(events.iter().any(|event| {
         event["principal_id"] == "reader-alpha"
             && event["action"] == "read_screenshot"
@@ -1600,6 +1854,7 @@ async fn production_entries_isolate_principals_and_scope_sensitive_content() {
                 .is_some_and(|ids| ids.iter().any(|id| id == "shot-alpha"))
     }));
     assert_no_sensitive_markers(&audit);
+    assert_audit_has_no_history_content(&audit);
     assert!(
         scan_data_dir(&data_dir).is_empty(),
         "sensitive plaintext leaked into production data: {:?}",
@@ -1982,6 +2237,7 @@ async fn production_entries_enforce_confirmation_revocation_and_prompt_safety() 
         .as_str()
         .is_some_and(|detail| detail.contains("deleted_observations=2")));
     assert_no_sensitive_markers(&audit);
+    assert_audit_has_no_history_content(&audit);
     assert!(
         scan_data_dir(&data_dir).is_empty(),
         "sensitive plaintext leaked into action-safety data: {:?}",
