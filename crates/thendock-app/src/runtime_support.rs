@@ -12,11 +12,12 @@ use thendock_capture::{
     thumbnail_blob_id, CaptureContext, CaptureEngine, CaptureOutcome, CaptureStatus,
 };
 use thendock_core::{
-    BlobStore, Clock, ContextStore, DeleteReport, DisplayInfo, RecordingState, RetentionPolicy,
-    Timestamp, WindowSnapshot,
+    BlobStore, Clock, ContextStore, CoreResult, DeleteReport, DisplayInfo, RecordingState,
+    RetentionPolicy, Timestamp, WindowSnapshot,
 };
 use thendock_privacy::{
-    EncryptedRecordingConsentStore, ExclusionPolicy, LifecycleService, RecordingController,
+    EncryptedBlobStore, EncryptedRecordingConsentStore, ExclusionPolicy, LifecycleService,
+    RecordingController,
 };
 
 use crate::capture;
@@ -384,14 +385,14 @@ impl CaptureContextProvider for RuntimeCaptureContextProvider {
 
 pub(crate) struct StoreLifecycleRetention {
     store: Arc<EncryptedSqliteContextStore>,
-    blobs: Arc<dyn BlobStore>,
+    blobs: Arc<EncryptedBlobStore>,
     lifecycle: Arc<LifecycleService>,
 }
 
 impl StoreLifecycleRetention {
     pub(crate) fn new(
         store: Arc<EncryptedSqliteContextStore>,
-        blobs: Arc<dyn BlobStore>,
+        blobs: Arc<EncryptedBlobStore>,
         lifecycle: Arc<LifecycleService>,
     ) -> Self {
         Self {
@@ -491,7 +492,7 @@ fn active_display_for(foreground: Option<&WindowInfo>, displays: &[DisplayInfo])
 pub(crate) struct ProductionRuntimeDependencies {
     pub clock: Arc<dyn Clock>,
     pub store: Arc<EncryptedSqliteContextStore>,
-    pub blobs: Arc<dyn BlobStore>,
+    pub blobs: Arc<EncryptedBlobStore>,
     pub recording: Arc<RecordingController>,
     pub consent_store: Arc<EncryptedRecordingConsentStore>,
     pub policy: Arc<RwLock<ExclusionPolicy>>,
@@ -566,7 +567,7 @@ pub(crate) fn build_production_scheduler(
     let capture_device_id = config.device_id.clone();
     let capture_clock = clock.clone();
     let capture_store = store.clone();
-    let capture_blobs = blobs.clone();
+    let capture_blobs: Arc<dyn BlobStore> = blobs.clone();
     let capture_recording = recording.clone();
     let capture_policy = policy;
     let capture_factory: CaptureFactory = Arc::new(move || {
@@ -609,61 +610,74 @@ impl SchedulerRetention for StoreLifecycleRetention {
     }
 
     fn purge(&self, now: Timestamp) -> Result<DeleteReport, String> {
-        let policy = self.retention_policy()?;
-        let cutoff = now
-            .checked_sub_signed(ChronoDuration::days(i64::from(policy.days)))
-            .ok_or_else(|| "retention cutoff overflow".to_owned())?;
-        let expired_blob_ids: BTreeSet<String> = self
-            .store
-            .all_visual_evidence()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|evidence| evidence.captured_at <= cutoff)
-            .map(|evidence| evidence.blob_id)
-            .collect();
-        let purge_result = self
-            .lifecycle
-            .purge_expired(now)
-            .map_err(|error| error.to_string());
-        let cleanup_result = self.cleanup_orphaned_blobs(&expired_blob_ids);
-        match (purge_result, cleanup_result) {
-            (Ok(report), Ok(())) => Ok(report),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-        }
+        purge_expired_and_reconcile_blobs(&self.store, &self.blobs, &self.lifecycle, now)
+            .map_err(|error| error.to_string())
     }
 }
 
-impl StoreLifecycleRetention {
-    fn cleanup_orphaned_blobs(&self, expired_blob_ids: &BTreeSet<String>) -> Result<(), String> {
-        let remaining: BTreeSet<String> = self
-            .store
-            .all_visual_evidence()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|evidence| evidence.blob_id)
-            .collect();
-        for blob_id in expired_blob_ids {
-            if remaining.contains(blob_id) {
-                continue;
-            }
-            for id in [blob_id.clone(), thumbnail_blob_id(blob_id)] {
-                if self.blobs.exists(&id).map_err(|error| error.to_string())? {
-                    self.blobs.delete(&id).map_err(|error| error.to_string())?;
-                }
-            }
-        }
-        Ok(())
+pub(crate) fn purge_expired_and_reconcile_blobs(
+    store: &EncryptedSqliteContextStore,
+    blobs: &EncryptedBlobStore,
+    lifecycle: &LifecycleService,
+    now: Timestamp,
+) -> CoreResult<DeleteReport> {
+    let purge_result = lifecycle.purge_expired(now);
+    let cleanup_result = cleanup_orphaned_blobs(store, blobs);
+    match (purge_result, cleanup_result) {
+        (Ok(report), Ok(())) => Ok(report),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
     }
+}
+
+fn cleanup_orphaned_blobs<B>(store: &EncryptedSqliteContextStore, blobs: &B) -> CoreResult<()>
+where
+    B: BlobInventory + ?Sized,
+{
+    let mut referenced = BTreeSet::new();
+    for evidence in store.all_visual_evidence()? {
+        referenced.insert(evidence.blob_id.clone());
+        referenced.insert(thumbnail_blob_id(&evidence.blob_id));
+    }
+    cleanup_unreferenced_blobs(&referenced, blobs).map(|_| ())
+}
+
+trait BlobInventory {
+    fn list_ids(&self) -> CoreResult<Vec<String>>;
+    fn delete(&self, id: &str) -> CoreResult<()>;
+}
+
+impl BlobInventory for EncryptedBlobStore {
+    fn list_ids(&self) -> CoreResult<Vec<String>> {
+        EncryptedBlobStore::list_ids(self)
+    }
+
+    fn delete(&self, id: &str) -> CoreResult<()> {
+        BlobStore::delete(self, id)
+    }
+}
+
+fn cleanup_unreferenced_blobs<B>(referenced: &BTreeSet<String>, blobs: &B) -> CoreResult<usize>
+where
+    B: BlobInventory + ?Sized,
+{
+    let mut removed = 0;
+    for id in blobs.list_ids()? {
+        if !referenced.contains(&id) {
+            blobs.delete(&id)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use chrono::{TimeZone, Utc};
-    use thendock_core::{SystemClock, WindowBounds};
+    use thendock_core::{CoreError, SystemClock, WindowBounds};
 
     fn t0() -> Timestamp {
         Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0)
@@ -834,5 +848,74 @@ mod tests {
         provider.stop().expect("stop provider");
         assert!(stopped.load(Ordering::SeqCst));
         assert!(inventory.health().is_err());
+    }
+
+    struct FlakyBlobInventory {
+        files: Mutex<BTreeSet<String>>,
+        failures_left: AtomicUsize,
+        attempted: Mutex<Vec<String>>,
+    }
+
+    impl BlobInventory for FlakyBlobInventory {
+        fn list_ids(&self) -> CoreResult<Vec<String>> {
+            Ok(self
+                .files
+                .lock()
+                .expect("files lock")
+                .iter()
+                .cloned()
+                .collect())
+        }
+
+        fn delete(&self, id: &str) -> CoreResult<()> {
+            self.attempted
+                .lock()
+                .expect("attempt lock")
+                .push(id.to_owned());
+            if self
+                .failures_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(CoreError::Unavailable(
+                    "synthetic_blob_delete_failure".into(),
+                ));
+            }
+            self.files.lock().expect("files lock").remove(id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn orphan_reconciliation_preserves_references_and_retries_after_delete_failure() {
+        let referenced = BTreeSet::from(["keep".to_owned(), "keep-thumb".to_owned()]);
+        let blobs = FlakyBlobInventory {
+            files: Mutex::new(BTreeSet::from([
+                "keep".to_owned(),
+                "keep-thumb".to_owned(),
+                "orphan".to_owned(),
+                "orphan-thumb".to_owned(),
+            ])),
+            failures_left: AtomicUsize::new(1),
+            attempted: Mutex::new(Vec::new()),
+        };
+
+        let error = cleanup_unreferenced_blobs(&referenced, &blobs).unwrap_err();
+        assert!(error.to_string().contains("synthetic_blob_delete_failure"));
+        assert_eq!(blobs.files.lock().expect("files lock").len(), 4);
+        assert_eq!(
+            *blobs.attempted.lock().expect("attempt lock"),
+            vec!["orphan"]
+        );
+
+        let removed = cleanup_unreferenced_blobs(&referenced, &blobs).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(*blobs.files.lock().expect("files lock"), referenced);
+        assert_eq!(
+            *blobs.attempted.lock().expect("attempt lock"),
+            vec!["orphan", "orphan", "orphan-thumb"]
+        );
     }
 }
