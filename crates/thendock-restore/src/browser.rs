@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thendock_core::{
@@ -9,8 +10,9 @@ use thendock_core::{
 };
 
 use crate::display::{fit_bounds_to_displays, DisplayTopology};
-use crate::installation::{AppKind, InstallationInfo, InstallationProbe};
-use crate::launcher::{CommandSpec, ProcessLauncher};
+use crate::installation::{AppKind, InstallationInfo, InstallationProbe, SystemInstallationProbe};
+use crate::launcher::{CommandSpec, ProcessLauncher, SystemProcessLauncher};
+use crate::native::{run_with_timeout, DEFAULT_INSPECTION_TIMEOUT};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +75,41 @@ pub struct BrowserSessionState {
     pub windows: Vec<BrowserWindowState>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserOsTab {
+    pub tab_id: String,
+    pub url: Option<String>,
+    pub tab_group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserOsWindow {
+    pub browser: Option<BrowserKind>,
+    pub window_id: String,
+    /// `Some` only when the OS backend observed a concrete profile identity.
+    pub profile: Option<String>,
+    /// `None` means UI Automation could not verify the tab list.
+    pub tabs: Option<Vec<BrowserOsTab>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserOsSnapshot {
+    pub windows: Vec<BrowserOsWindow>,
+}
+
+/// Raw, read-only window facts supplied by a platform backend.
+pub trait BrowserOsBackend: Send + Sync {
+    fn inspect(&self, browser: BrowserKind) -> CoreResult<BrowserOsSnapshot>;
+
+    /// Optional focus support. Implementations must revalidate the exact tab
+    /// before any Win32/UI Automation action.
+    fn focus_tab(&self, _tab: &BrowserTabState) -> CoreResult<()> {
+        Err(CoreError::Unavailable(
+            "focusing an existing browser tab is not supported".into(),
+        ))
+    }
+}
+
 /// Extension point for a CDP/UIA/browser-extension inspector. Every method
 /// defaults to an explicit unavailable result rather than claiming support.
 pub trait BrowserSessionInspector: Send + Sync {
@@ -110,6 +147,166 @@ pub trait BrowserSessionInspector: Send + Sync {
     }
 }
 
+pub struct NativeBrowserInspector {
+    backend: Arc<dyn BrowserOsBackend>,
+    timeout: Duration,
+}
+
+impl NativeBrowserInspector {
+    pub fn new(backend: Arc<dyn BrowserOsBackend>, timeout: Duration) -> Self {
+        Self { backend, timeout }
+    }
+
+    pub fn with_default_timeout(backend: Arc<dyn BrowserOsBackend>) -> Self {
+        Self::new(backend, DEFAULT_INSPECTION_TIMEOUT)
+    }
+
+    #[cfg(windows)]
+    pub fn windows_system() -> Self {
+        Self::with_default_timeout(Arc::new(crate::windows_native::WindowsNativeOsBackend))
+    }
+
+    #[cfg(not(windows))]
+    pub fn windows_system() -> Self {
+        Self::with_default_timeout(Arc::new(UnsupportedBrowserOsBackend))
+    }
+
+    fn inspect_native(&self, query: &BrowserSessionQuery) -> CoreResult<BrowserSessionState> {
+        let backend = Arc::clone(&self.backend);
+        let browser = query.browser;
+        let snapshot = run_with_timeout(self.timeout, "browser inspection", move || {
+            backend.inspect(browser)
+        })?;
+        map_browser_snapshot(query, snapshot)
+    }
+}
+
+fn map_browser_snapshot(
+    query: &BrowserSessionQuery,
+    snapshot: BrowserOsSnapshot,
+) -> CoreResult<BrowserSessionState> {
+    let mut state = BrowserSessionState::default();
+    let mut unknown_identity = false;
+    let mut unknown_profile = false;
+    let mut unknown_tabs = false;
+    let mut unknown_tab_url = false;
+    let mut exact_url_found = false;
+
+    for window in snapshot.windows {
+        let Some(browser) = window.browser else {
+            unknown_identity = true;
+            continue;
+        };
+        if browser != query.browser {
+            continue;
+        }
+        let Some(profile) = window.profile.filter(|profile| !profile.trim().is_empty()) else {
+            unknown_profile = true;
+            continue;
+        };
+        if profile != query.profile {
+            continue;
+        }
+        state.windows.push(BrowserWindowState {
+            browser,
+            profile: profile.clone(),
+            window_id: window.window_id.clone(),
+        });
+        let Some(tabs) = window.tabs.filter(|tabs| !tabs.is_empty()) else {
+            unknown_tabs = true;
+            continue;
+        };
+        for tab in tabs {
+            let Some(url) = tab.url.filter(|url| validate_url(url).is_ok()) else {
+                unknown_tab_url = true;
+                continue;
+            };
+            if urls_equal(&url, &query.url) {
+                exact_url_found = true;
+            }
+            state.tabs.push(BrowserTabState {
+                browser,
+                profile: profile.clone(),
+                window_id: window.window_id.clone(),
+                tab_id: tab.tab_id,
+                url,
+                tab_group: tab.tab_group,
+            });
+        }
+    }
+
+    if exact_url_found {
+        return Ok(state);
+    }
+    if unknown_identity || unknown_profile || unknown_tabs || unknown_tab_url {
+        return Err(CoreError::Unavailable(
+            "Browser window, profile, or tab facts could not be verified; existing-tab reuse is unavailable."
+                .into(),
+        ));
+    }
+    Ok(state)
+}
+
+impl BrowserSessionInspector for NativeBrowserInspector {
+    fn inspect(&self, query: &BrowserSessionQuery) -> CoreResult<BrowserSessionState> {
+        self.inspect_native(query)
+    }
+
+    fn focus_tab(&self, tab: &BrowserTabState) -> CoreResult<()> {
+        let query = BrowserSessionQuery {
+            browser: tab.browser,
+            profile: tab.profile.clone(),
+            url: tab.url.clone(),
+            window_id: Some(tab.window_id.clone()),
+        };
+        // Unavailable is reserved for "focus unsupported"; failed revalidation
+        // must stay non-successful so the engine verifies again.
+        let refreshed = self.inspect_native(&query).map_err(|error| {
+            CoreError::InvalidInput(format!(
+                "existing tab revalidation failed before reuse: {error}"
+            ))
+        })?;
+        if matching_tab(
+            &refreshed,
+            tab.browser,
+            &tab.profile,
+            &tab.url,
+            Some(&tab.window_id),
+        )
+        .is_none()
+        {
+            return Err(CoreError::NotFound(
+                "the matched browser tab disappeared before reuse".into(),
+            ));
+        }
+        let backend = Arc::clone(&self.backend);
+        let tab = tab.clone();
+        run_with_timeout(self.timeout, "browser tab focus", move || {
+            backend.focus_tab(&tab)
+        })
+    }
+
+    fn supports_tab_groups(&self) -> bool {
+        false
+    }
+
+    fn supports_window_tab_open(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+struct UnsupportedBrowserOsBackend;
+
+#[cfg(not(windows))]
+impl BrowserOsBackend for UnsupportedBrowserOsBackend {
+    fn inspect(&self, _browser: BrowserKind) -> CoreResult<BrowserOsSnapshot> {
+        Err(CoreError::Unavailable(
+            "native browser window inspection is only implemented on Windows".into(),
+        ))
+    }
+}
+
 pub struct BrowserAdapter {
     kind: BrowserKind,
     launcher: Arc<dyn ProcessLauncher>,
@@ -119,6 +316,23 @@ pub struct BrowserAdapter {
 }
 
 impl BrowserAdapter {
+    pub fn system(kind: BrowserKind) -> Self {
+        Self::new(
+            kind,
+            Arc::new(SystemProcessLauncher),
+            Arc::new(NativeBrowserInspector::windows_system()),
+            Arc::new(SystemInstallationProbe),
+        )
+    }
+
+    pub fn chrome_system() -> Self {
+        Self::system(BrowserKind::Chrome)
+    }
+
+    pub fn edge_system() -> Self {
+        Self::system(BrowserKind::Edge)
+    }
+
     pub fn new(
         kind: BrowserKind,
         launcher: Arc<dyn ProcessLauncher>,
@@ -249,7 +463,7 @@ fn string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-fn looks_like_url(value: &str) -> bool {
+pub(crate) fn looks_like_url(value: &str) -> bool {
     let lowered = value.trim().to_ascii_lowercase();
     lowered.starts_with("http://")
         || lowered.starts_with("https://")
@@ -847,7 +1061,24 @@ impl BrowserAdapter {
             Err(CoreError::Unavailable(_)) => {
                 notes.push("existing tab reused without focus support")
             }
-            Err(_) => notes.push("existing tab reused; focus request failed"),
+            Err(CoreError::NotFound(_)) => {
+                return item_result(
+                    item,
+                    RestoreStatus::Unknown,
+                    "The existing tab disappeared or changed before reuse was completed; inspect the browser before retrying.",
+                    false,
+                );
+            }
+            Err(error) => {
+                return item_result(
+                    item,
+                    RestoreStatus::Unknown,
+                    format!(
+                        "The existing tab could not be revalidated or focused before reuse completed: {error}. Inspect the browser before retrying."
+                    ),
+                    false,
+                );
+            }
         }
         item_result(
             item,
@@ -877,7 +1108,7 @@ impl RestoreAdapter for BrowserAdapter {
                     CapabilitySupport::Partial
                 },
                 format!(
-                    "{} {} detected; existing-tab reuse and tab groups depend on the injected session inspector.",
+                    "{} {} detected; existing-tab reuse and tab groups depend on the configured session inspector.",
                     self.kind.display_name(),
                     info.version.as_deref().unwrap_or("(version unknown)")
                 ),

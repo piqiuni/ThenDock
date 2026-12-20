@@ -5,12 +5,16 @@ mod display;
 mod engine;
 mod installation;
 mod launcher;
+mod native;
 mod version;
 mod vscode;
+#[cfg(windows)]
+mod windows_native;
 
 pub use browser::{
-    BrowserAdapter, BrowserKind, BrowserSessionInspector, BrowserSessionQuery, BrowserSessionState,
-    BrowserTabState, BrowserWindowState,
+    BrowserAdapter, BrowserKind, BrowserOsBackend, BrowserOsSnapshot, BrowserOsTab,
+    BrowserOsWindow, BrowserSessionInspector, BrowserSessionQuery, BrowserSessionState,
+    BrowserTabState, BrowserWindowState, NativeBrowserInspector,
 };
 pub use display::{
     bounds_visible_on_any_display, fit_bounds_to_displays, AdaptedBounds, DisplayTopology,
@@ -29,6 +33,9 @@ pub use version::{
     VersionProbe,
 };
 pub use vscode::{
-    parse_editor_position, EditorPosition, EditorSessionInspector, EditorSessionState,
-    EditorWindowState, OpenEditorFile, VSCodeAdapter,
+    parse_editor_position, EditorOsBackend, EditorOsProfile, EditorOsSnapshot, EditorOsWindow,
+    EditorPosition, EditorSessionInspector, EditorSessionState, EditorWindowState,
+    NativeEditorInspector, OpenEditorFile, VSCodeAdapter,
 };
+#[cfg(windows)]
+pub use windows_native::WindowsNativeOsBackend;

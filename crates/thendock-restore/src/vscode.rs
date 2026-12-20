@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thendock_core::{
@@ -8,10 +9,12 @@ use thendock_core::{
     RestoreTarget, SourceKind, VersionDiff, VersionEvidence, WindowBounds,
 };
 
-use crate::installation::{AppKind, InstallationInfo, InstallationProbe};
-use crate::launcher::{CommandSpec, ProcessLauncher};
+use crate::installation::{AppKind, InstallationInfo, InstallationProbe, SystemInstallationProbe};
+use crate::launcher::{CommandSpec, ProcessLauncher, SystemProcessLauncher};
+use crate::native::{run_with_timeout, DEFAULT_INSPECTION_TIMEOUT};
 use crate::version::{
-    assess_versioned_file, FileKind, FileProbe, FileProbeResult, FileTargetCheck, VersionProbe,
+    assess_versioned_file, FileKind, FileProbe, FileProbeResult, FileTargetCheck, SystemFileProbe,
+    SystemVersionProbe, VersionProbe,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +59,137 @@ pub trait EditorSessionInspector: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorOsProfile {
+    Default,
+    Named(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorOsWindow {
+    pub window_id: String,
+    pub profile: EditorOsProfile,
+    pub workspace_root: Option<PathBuf>,
+    pub workspace_file: Option<PathBuf>,
+    pub open_files: Vec<OpenEditorFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorOsSnapshot {
+    pub windows: Vec<EditorOsWindow>,
+}
+
+/// Raw, read-only editor window facts supplied by a platform backend.
+pub trait EditorOsBackend: Send + Sync {
+    fn inspect(&self) -> CoreResult<EditorOsSnapshot>;
+
+    /// Optional focus support. Implementations must revalidate the window
+    /// identity, profile and recorded targets before changing window state.
+    fn focus_window(&self, _window: &EditorWindowState) -> CoreResult<()> {
+        Err(CoreError::Unavailable(
+            "focusing an existing Visual Studio Code window is not supported".into(),
+        ))
+    }
+
+    /// Optional positioning support with the same revalidation requirement.
+    fn place_window(&self, _window: &EditorWindowState, _bounds: WindowBounds) -> CoreResult<()> {
+        Err(CoreError::Unavailable(
+            "positioning an existing Visual Studio Code window is not supported".into(),
+        ))
+    }
+}
+
+pub struct NativeEditorInspector {
+    backend: Arc<dyn EditorOsBackend>,
+    timeout: Duration,
+}
+
+impl NativeEditorInspector {
+    pub fn new(backend: Arc<dyn EditorOsBackend>, timeout: Duration) -> Self {
+        Self { backend, timeout }
+    }
+
+    pub fn with_default_timeout(backend: Arc<dyn EditorOsBackend>) -> Self {
+        Self::new(backend, DEFAULT_INSPECTION_TIMEOUT)
+    }
+
+    #[cfg(windows)]
+    pub fn windows_system() -> Self {
+        Self::with_default_timeout(Arc::new(crate::windows_native::WindowsNativeOsBackend))
+    }
+
+    #[cfg(not(windows))]
+    pub fn windows_system() -> Self {
+        Self::with_default_timeout(Arc::new(UnsupportedEditorOsBackend))
+    }
+
+    fn inspect_native(&self) -> CoreResult<EditorSessionState> {
+        let backend = Arc::clone(&self.backend);
+        let snapshot =
+            run_with_timeout(self.timeout, "editor inspection", move || backend.inspect())?;
+        let mut windows = Vec::with_capacity(snapshot.windows.len());
+        for window in snapshot.windows {
+            let profile = match window.profile {
+                EditorOsProfile::Default => None,
+                EditorOsProfile::Named(profile) if !profile.trim().is_empty() => Some(profile),
+                EditorOsProfile::Named(_) | EditorOsProfile::Unknown => {
+                    return Err(CoreError::Unavailable(
+                        "Visual Studio Code window profile identity could not be verified; existing-window reuse is unavailable."
+                            .into(),
+                    ));
+                }
+            };
+            windows.push(EditorWindowState {
+                window_id: window.window_id,
+                profile,
+                workspace_root: window.workspace_root,
+                workspace_file: window.workspace_file,
+                open_files: window
+                    .open_files
+                    .into_iter()
+                    .filter(|file| !file.path.as_os_str().is_empty())
+                    .collect(),
+            });
+        }
+        Ok(EditorSessionState { windows })
+    }
+}
+
+impl EditorSessionInspector for NativeEditorInspector {
+    fn inspect(&self) -> CoreResult<EditorSessionState> {
+        self.inspect_native()
+    }
+
+    fn focus_window(&self, window: &EditorWindowState) -> CoreResult<()> {
+        let backend = Arc::clone(&self.backend);
+        let window = window.clone();
+        run_with_timeout(self.timeout, "editor window focus", move || {
+            backend.focus_window(&window)
+        })
+    }
+
+    fn place_window(&self, window: &EditorWindowState, bounds: WindowBounds) -> CoreResult<()> {
+        let backend = Arc::clone(&self.backend);
+        let window = window.clone();
+        run_with_timeout(self.timeout, "editor window placement", move || {
+            backend.place_window(&window, bounds)
+        })
+    }
+}
+
+#[cfg(not(windows))]
+struct UnsupportedEditorOsBackend;
+
+#[cfg(not(windows))]
+impl EditorOsBackend for UnsupportedEditorOsBackend {
+    fn inspect(&self) -> CoreResult<EditorOsSnapshot> {
+        Err(CoreError::Unavailable(
+            "native Visual Studio Code window inspection is only implemented on Windows".into(),
+        ))
+    }
+}
+
 pub struct VSCodeAdapter {
     launcher: Arc<dyn ProcessLauncher>,
     inspector: Arc<dyn EditorSessionInspector>,
@@ -65,6 +199,16 @@ pub struct VSCodeAdapter {
 }
 
 impl VSCodeAdapter {
+    pub fn system() -> Self {
+        Self::new(
+            Arc::new(SystemProcessLauncher),
+            Arc::new(NativeEditorInspector::windows_system()),
+            Arc::new(SystemInstallationProbe),
+            Arc::new(SystemFileProbe),
+            Arc::new(SystemVersionProbe::default()),
+        )
+    }
+
     pub fn new(
         launcher: Arc<dyn ProcessLauncher>,
         inspector: Arc<dyn EditorSessionInspector>,
@@ -465,7 +609,7 @@ impl VSCodeAdapter {
             Ok(session) => (Some(session), false),
             Err(_) => (None, true),
         };
-        let existing = session.as_ref().and_then(|session| {
+        let mut existing = session.as_ref().and_then(|session| {
             match_existing_window(
                 session,
                 state.profile.as_deref(),
@@ -474,11 +618,26 @@ impl VSCodeAdapter {
                 &state.files,
             )
         });
-        if let Some(matched) = existing.as_ref().filter(|matched| matched.all_files_open) {
-            let mut notes: Vec<String> = Vec::new();
-            match self.place_window_for_bounds(matched.window, state.adapted_bounds) {
+        let mut notes: Vec<String> = Vec::new();
+        if existing
+            .as_ref()
+            .is_some_and(|matched| matched.all_files_open)
+        {
+            let matched_window = existing
+                .as_ref()
+                .expect("checked existing match")
+                .window
+                .clone();
+            match self.place_window_for_bounds(&matched_window, state.adapted_bounds) {
                 Ok(Some(note)) => notes.push(note.into()),
                 Ok(None) => {}
+                Err(CoreError::NotFound(_)) => {
+                    existing = None;
+                    notes.push(
+                        "matched window disappeared before placement; reopening current targets"
+                            .into(),
+                    );
+                }
                 Err(error) => {
                     return Ok(item_result(
                         item,
@@ -490,30 +649,49 @@ impl VSCodeAdapter {
                     ));
                 }
             }
-            let focus_note = match self.inspector.focus_window(matched.window) {
-                Ok(()) => "window focused",
-                Err(CoreError::Unavailable(_)) => "window reused without focus support",
-                Err(_) => "window reused; focus request failed",
-            };
-            notes.push(focus_note.into());
-            return Ok(item_result(
-                item,
-                RestoreStatus::Succeeded,
-                format!(
-                    "Reused existing Visual Studio Code window without launching duplicates ({}).",
-                    notes.join("; ")
-                ),
-                true,
-            ));
+            if existing.is_some() {
+                match self.inspector.focus_window(&matched_window) {
+                    Ok(()) => notes.push("window focused".into()),
+                    Err(CoreError::Unavailable(_)) => {
+                        notes.push("window reused without focus support".into())
+                    }
+                    Err(CoreError::NotFound(_)) => {
+                        existing = None;
+                        notes.push(
+                            "matched window disappeared before reuse; reopening current targets"
+                                .into(),
+                        );
+                    }
+                    Err(_) => notes.push("window reused; focus request failed".into()),
+                }
+            }
+            if existing.is_some() {
+                return Ok(item_result(
+                    item,
+                    RestoreStatus::Succeeded,
+                    format!(
+                        "Reused existing Visual Studio Code window without launching duplicates ({}).",
+                        notes.join("; ")
+                    ),
+                    true,
+                ));
+            }
         }
-        let mut notes: Vec<String> = Vec::new();
         if let Some(matched) = existing.as_ref() {
-            match self.inspector.focus_window(matched.window) {
+            let matched_window = matched.window.clone();
+            match self.inspector.focus_window(&matched_window) {
                 Ok(()) => {
                     notes.push("matched window focused before opening remaining targets".into())
                 }
                 Err(CoreError::Unavailable(_)) => {
                     notes.push("matched window reused without focus support".into())
+                }
+                Err(CoreError::NotFound(_)) => {
+                    existing = None;
+                    notes.push(
+                        "matched window disappeared before opening remaining targets; reopening current targets"
+                            .into(),
+                    );
                 }
                 Err(_) => notes.push("matched window reuse requested; focus failed".into()),
             }
@@ -658,7 +836,7 @@ impl RestoreAdapter for VSCodeAdapter {
                     CapabilitySupport::Partial
                 },
                 format!(
-                    "Visual Studio Code {} detected; existing-window reuse depends on the injected editor session inspector.",
+                    "Visual Studio Code {} detected; existing-window reuse depends on the configured editor session inspector.",
                     info.version.as_deref().unwrap_or("(version unknown)")
                 ),
             ),

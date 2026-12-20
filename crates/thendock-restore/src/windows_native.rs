@@ -1,0 +1,1107 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use thendock_core::{CoreError, CoreResult, WindowBounds};
+use windows::core::{IUnknown, BSTR, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL, HWND, LPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::Wmi::{
+    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
+    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    UIA_PROPERTY_ID,
+};
+use windows::Win32::UI::Shell::CommandLineToArgvW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
+    SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+    SW_SHOW, WS_EX_TOOLWINDOW,
+};
+
+use crate::browser::{
+    looks_like_url, BrowserKind, BrowserOsBackend, BrowserOsSnapshot, BrowserOsTab, BrowserOsWindow,
+};
+use crate::vscode::{
+    EditorOsBackend, EditorOsProfile, EditorOsSnapshot, EditorOsWindow, EditorWindowState,
+    OpenEditorFile,
+};
+
+/// Read-only Win32/WMI/UI Automation backend.
+///
+/// Profile, workspace, tab URL and open-file facts are emitted only when they
+/// are observable. Missing or ambiguous facts remain absent so the adapters
+/// degrade instead of guessing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowsNativeOsBackend;
+
+struct ComGuard {
+    initialized: bool,
+}
+
+impl ComGuard {
+    fn new() -> Self {
+        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            initialized: result.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EnumeratedWindow {
+    hwnd: usize,
+    pid: u32,
+    file_name: String,
+    title: Option<String>,
+}
+
+fn window_locator(hwnd: usize, pid: u32) -> String {
+    format!("hwnd:{hwnd:x}:pid:{pid}")
+}
+
+fn parse_window_locator(value: &str) -> Option<(usize, u32)> {
+    let mut parts = value.split(':');
+    if parts.next()? != "hwnd" {
+        return None;
+    }
+    let hwnd = usize::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next()? != "pid" {
+        return None;
+    }
+    let pid = parts.next()?.parse().ok()?;
+    (parts.next().is_none() && hwnd != 0 && pid != 0).then_some((hwnd, pid))
+}
+
+fn enumerate_windows() -> Vec<EnumeratedWindow> {
+    let mut windows = Vec::new();
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_window_proc),
+            LPARAM((&mut windows as *mut Vec<EnumeratedWindow>) as isize),
+        )
+    };
+    windows
+}
+
+unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam.0 == 0 || hwnd.0.is_null() {
+        return true.into();
+    }
+    let windows = &mut *(lparam.0 as *mut Vec<EnumeratedWindow>);
+    let visible = IsWindowVisible(hwnd).0 != 0;
+    let minimized = IsIconic(hwnd).0 != 0;
+    if !visible && !minimized {
+        return true.into();
+    }
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+        return true.into();
+    }
+    if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null()) {
+        return true.into();
+    }
+    let mut pid = 0_u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return true.into();
+    }
+    let Some(executable) = query_process_image(pid) else {
+        return true.into();
+    };
+    let Some(file_name) = executable
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+    else {
+        return true.into();
+    };
+    windows.push(EnumeratedWindow {
+        hwnd: hwnd.0 as usize,
+        pid,
+        file_name,
+        title: get_window_title(hwnd),
+    });
+    true.into()
+}
+
+fn query_process_image(pid: u32) -> Option<PathBuf> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = OwnedHandle(handle);
+    let mut buffer = vec![0_u16; 32_768];
+    let mut length = buffer.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .ok()?;
+    (length > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])))
+}
+
+fn get_window_title(hwnd: HWND) -> Option<String> {
+    let length = unsafe { GetWindowTextLengthW(hwnd) };
+    if length <= 0 {
+        return None;
+    }
+    let mut buffer = vec![0_u16; (length as usize + 1).min(2049)];
+    let written = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    if written <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&buffer[..written as usize]);
+    let title = title.trim_end_matches('\0').trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+fn split_command_line(command_line: &str) -> Option<Vec<String>> {
+    let wide: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    let mut count = 0_i32;
+    let argv = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count) };
+    if argv.is_null() {
+        return None;
+    }
+    if count <= 0 {
+        unsafe {
+            LocalFree(HLOCAL(argv.cast::<c_void>()));
+        }
+        return None;
+    }
+    let args = (0..count)
+        .map(|index| unsafe { (*argv.add(index as usize)).to_string().ok() })
+        .collect::<Option<Vec<_>>>();
+    unsafe {
+        LocalFree(HLOCAL(argv.cast::<c_void>()));
+    }
+    args
+}
+
+fn query_command_lines() -> Option<HashMap<u32, String>> {
+    unsafe {
+        let locator: IWbemLocator =
+            CoCreateInstance(&WbemLocator, None::<&IUnknown>, CLSCTX_INPROC_SERVER).ok()?;
+        let namespace = BSTR::from("ROOT\\CIMV2");
+        let empty = BSTR::new();
+        let services = locator
+            .ConnectServer(&namespace, &empty, &empty, &empty, 0, &empty, None)
+            .ok()?;
+        CoSetProxyBlanket(
+            &services,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+        .ok()?;
+        let query = "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'chrome.exe' OR Name = 'msedge.exe' OR Name = 'Code.exe'";
+        let enumerator = services
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(query),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .ok()?;
+        let mut result = HashMap::new();
+        loop {
+            let mut objects = [None];
+            let mut returned = 0_u32;
+            let _ = enumerator.Next(1, &mut objects, &mut returned);
+            if returned == 0 {
+                break;
+            }
+            let Some(object) = objects[0].as_ref() else {
+                continue;
+            };
+            let Some(pid) = wmi_u32(object, "ProcessId") else {
+                continue;
+            };
+            let Some(command_line) = wmi_string(object, "CommandLine") else {
+                continue;
+            };
+            if !command_line.trim().is_empty() {
+                result.insert(pid, command_line);
+            }
+        }
+        Some(result)
+    }
+}
+
+unsafe fn wmi_string(object: &IWbemClassObject, field: &str) -> Option<String> {
+    let wide: Vec<u16> = field.encode_utf16().chain(Some(0)).collect();
+    let mut value = VARIANT::default();
+    object
+        .Get(PCWSTR(wide.as_ptr()), 0, &mut value, None, None)
+        .ok()?;
+    BSTR::try_from(&value).ok().map(|text| text.to_string())
+}
+
+unsafe fn wmi_u32(object: &IWbemClassObject, field: &str) -> Option<u32> {
+    let wide: Vec<u16> = field.encode_utf16().chain(Some(0)).collect();
+    let mut value = VARIANT::default();
+    object
+        .Get(PCWSTR(wide.as_ptr()), 0, &mut value, None, None)
+        .ok()?;
+    u32::try_from(&value)
+        .ok()
+        .or_else(|| {
+            i32::try_from(&value)
+                .ok()
+                .and_then(|number| u32::try_from(number).ok())
+        })
+        .or_else(|| {
+            u64::try_from(&value)
+                .ok()
+                .and_then(|number| u32::try_from(number).ok())
+        })
+}
+
+fn split_option<'a>(arg: &'a str, name: &str) -> Option<Option<&'a str>> {
+    if arg.eq_ignore_ascii_case(name) {
+        return Some(None);
+    }
+    let prefix = arg.get(..name.len())?;
+    if prefix.eq_ignore_ascii_case(name) && arg.as_bytes().get(name.len()) == Some(&b'=') {
+        Some(Some(&arg[name.len() + 1..]))
+    } else {
+        None
+    }
+}
+
+fn valid_browser_profile(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !value.chars().any(char::is_control)
+        && !value.contains('/')
+        && !value.contains('\\')
+        && value != "."
+        && value != ".."
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BrowserLaunchFacts {
+    profile: Option<String>,
+    private: bool,
+    ambiguous_profile: bool,
+}
+
+fn parse_browser_launch_facts(args: &[String]) -> BrowserLaunchFacts {
+    let mut facts = BrowserLaunchFacts::default();
+    let mut profiles = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if ["--incognito", "--inprivate", "--guest"]
+            .iter()
+            .any(|flag| arg.eq_ignore_ascii_case(flag))
+        {
+            facts.private = true;
+        }
+        if let Some(inline) = split_option(arg, "--profile-directory") {
+            let value = match inline {
+                Some(value) => Some(value.to_owned()),
+                None => {
+                    index += 1;
+                    args.get(index)
+                        .filter(|value| !value.starts_with("--"))
+                        .cloned()
+                }
+            };
+            match value.filter(|value| valid_browser_profile(value)) {
+                Some(value) => profiles.push(value.trim().to_owned()),
+                None => facts.ambiguous_profile = true,
+            }
+        }
+        index += 1;
+    }
+    let unique: HashSet<&str> = profiles.iter().map(String::as_str).collect();
+    if !facts.private && !facts.ambiguous_profile && unique.len() == 1 {
+        facts.profile = profiles.first().cloned();
+    }
+    facts
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditorLaunchFacts {
+    profile: EditorOsProfile,
+    workspace_root: Option<PathBuf>,
+    workspace_file: Option<PathBuf>,
+}
+
+fn is_workspace_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("code-workspace"))
+}
+
+fn title_confirms_workspace(title: Option<&str>, path: &Path, workspace_file: bool) -> bool {
+    let Some(title) = title else {
+        return false;
+    };
+    let Some(label) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let label = if workspace_file {
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or(label)
+    } else {
+        label
+    };
+    let Some(body) = title.trim().strip_suffix(" - Visual Studio Code") else {
+        return false;
+    };
+    let workspace_label = format!("{label} (Workspace)");
+    body.split(" - ").map(str::trim).any(|segment| {
+        let normalized = segment.trim_start_matches(['●', '•', '*', ' ']);
+        normalized == label || normalized == workspace_label
+    })
+}
+
+fn parse_editor_launch_facts(args: &[String], single_window: bool) -> EditorLaunchFacts {
+    const VALUE_FLAGS: &[&str] = &[
+        "--user-data-dir",
+        "--extensions-dir",
+        "--remote",
+        "--locale",
+        "--goto",
+        "--folder-uri",
+        "--file-uri",
+        "--command",
+        "--log",
+        "--extensionDevelopmentPath",
+        "--extensionTestsPath",
+    ];
+    let mut profiles = Vec::new();
+    let mut profile_invalid = false;
+    let mut custom_user_data = false;
+    let mut roots = Vec::new();
+    let mut workspace_files = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(inline) = split_option(arg, "--profile") {
+            let value = match inline {
+                Some(value) => Some(value.to_owned()),
+                None => {
+                    index += 1;
+                    args.get(index)
+                        .filter(|value| !value.starts_with("--"))
+                        .cloned()
+                }
+            };
+            match value
+                .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+            {
+                Some(value) => profiles.push(value.trim().to_owned()),
+                None => profile_invalid = true,
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(inline) = split_option(arg, "--user-data-dir") {
+            custom_user_data = true;
+            let inline_value = inline.is_some();
+            if !inline_value {
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if VALUE_FLAGS
+            .iter()
+            .any(|flag| split_option(arg, flag).is_some())
+        {
+            if !arg.contains('=') {
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        let path = PathBuf::from(arg);
+        if path.is_absolute() {
+            if let Ok(metadata) = fs::metadata(&path) {
+                if metadata.is_dir() {
+                    push_path_unique(&mut roots, path);
+                } else if is_workspace_file(&path) {
+                    push_path_unique(&mut workspace_files, path);
+                }
+            }
+        }
+        index += 1;
+    }
+
+    // Process-level flags are only trusted when this PID owns one window.
+    // Multiple windows in one process can use different profiles.
+    let profile = if !single_window || profile_invalid || custom_user_data {
+        EditorOsProfile::Unknown
+    } else {
+        let unique: HashSet<&str> = profiles.iter().map(String::as_str).collect();
+        if profiles.is_empty() {
+            EditorOsProfile::Default
+        } else if unique.len() == 1 {
+            EditorOsProfile::Named(profiles[0].clone())
+        } else {
+            EditorOsProfile::Unknown
+        }
+    };
+    EditorLaunchFacts {
+        profile,
+        workspace_root: single_path(roots),
+        workspace_file: single_path(workspace_files),
+    }
+}
+
+fn single_path(paths: Vec<PathBuf>) -> Option<PathBuf> {
+    (paths.len() == 1)
+        .then(|| paths.into_iter().next())
+        .flatten()
+}
+
+fn push_path_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.iter().any(|existing| path_eq(existing, &path)) {
+        paths.push(path);
+    }
+}
+
+fn path_eq(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+const MAX_UIA_ELEMENTS: i32 = 256;
+
+struct UiaSession {
+    automation: IUIAutomation,
+}
+
+impl UiaSession {
+    fn new() -> Option<Self> {
+        let automation =
+            unsafe { CoCreateInstance(&CUIAutomation, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
+                .ok()?;
+        Some(Self { automation })
+    }
+}
+
+fn property_condition(
+    automation: &IUIAutomation,
+    property: UIA_PROPERTY_ID,
+    value: VARIANT,
+) -> Option<IUIAutomationCondition> {
+    unsafe { automation.CreatePropertyCondition(property, &value) }.ok()
+}
+
+fn element_value(element: &IUIAutomationElement) -> Option<String> {
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()?;
+    let value = unsafe { pattern.CurrentValue() }.ok()?.to_string();
+    let value = value.trim();
+    (!value.is_empty() && !value.chars().any(char::is_control)).then(|| value.to_owned())
+}
+
+fn valid_ui_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    (looks_like_url(value) && !value.chars().any(char::is_control)).then(|| value.to_owned())
+}
+
+fn private_window_marker(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    lowered.contains("incognito") || lowered.contains("inprivate")
+}
+
+fn uia_indicates_private(automation: &IUIAutomation, root: &IUIAutomationElement) -> bool {
+    if unsafe { root.CurrentName() }
+        .ok()
+        .is_some_and(|name| private_window_marker(&name.to_string()))
+    {
+        return true;
+    }
+    ["Incognito", "InPrivate"].iter().any(|marker| {
+        let Some(condition) =
+            property_condition(automation, UIA_NamePropertyId, VARIANT::from(*marker))
+        else {
+            return false;
+        };
+        unsafe { root.FindFirst(TreeScope_Descendants, &condition) }.is_ok()
+    })
+}
+
+fn address_bar_url(automation: &IUIAutomation, root: &IUIAutomationElement) -> Option<String> {
+    let edit = property_condition(
+        automation,
+        UIA_ControlTypePropertyId,
+        VARIANT::from(UIA_EditControlTypeId.0),
+    )?;
+    let mut candidates = Vec::new();
+    // Web content can also contain Edit controls with similar names, so only
+    // stable browser automation identifiers are accepted for the omnibox.
+    let identifiers = ["omnibox", "addressbar-input", "address-bar", "addressbar"];
+    for identifier in identifiers {
+        let exact = property_condition(
+            automation,
+            UIA_AutomationIdPropertyId,
+            VARIANT::from(identifier),
+        )?;
+        let condition = unsafe { automation.CreateAndCondition(&edit, &exact) }.ok()?;
+        let Ok(element) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) }) else {
+            continue;
+        };
+        if let Some(url) = element_value(&element).and_then(|value| valid_ui_url(&value)) {
+            if !candidates.contains(&url) {
+                candidates.push(url);
+            }
+        }
+    }
+    (candidates.len() == 1).then(|| candidates.remove(0))
+}
+
+fn browser_uia_tabs(
+    automation: &IUIAutomation,
+    hwnd: usize,
+    title: Option<&str>,
+) -> Option<Vec<BrowserOsTab>> {
+    if title.is_some_and(private_window_marker) {
+        return None;
+    }
+    let root = unsafe { automation.ElementFromHandle(HWND(hwnd as *mut c_void)) }.ok()?;
+    if uia_indicates_private(automation, &root) {
+        return None;
+    }
+    let condition = property_condition(
+        automation,
+        UIA_ControlTypePropertyId,
+        VARIANT::from(UIA_TabItemControlTypeId.0),
+    )?;
+    let elements = unsafe { root.FindAll(TreeScope_Descendants, &condition) }.ok()?;
+    let count = unsafe { elements.Length() }.ok()?;
+    if count <= 0 || count > MAX_UIA_ELEMENTS {
+        return None;
+    }
+    let address_url = address_bar_url(automation, &root);
+    let mut selected_index = None;
+    let mut selected_count = 0_usize;
+    let mut tabs = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let element = unsafe { elements.GetElement(index) }.ok()?;
+        let selected = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        }
+        .ok()
+        .and_then(|pattern| unsafe { pattern.CurrentIsSelected() }.ok())
+        .is_some_and(|selected| selected.0 != 0);
+        if selected {
+            selected_count += 1;
+            selected_index = Some(index as usize);
+        }
+        tabs.push(BrowserOsTab {
+            tab_id: format!("uia-tab-{index}"),
+            url: None,
+            tab_group: None,
+        });
+    }
+    if let Some(index) = selected_index.filter(|_| selected_count == 1) {
+        if tabs[index].url.is_none() {
+            tabs[index].url = address_url;
+        }
+    } else if tabs.len() == 1 && tabs[0].url.is_none() {
+        tabs[0].url = address_url;
+    }
+    Some(tabs)
+}
+
+fn editor_uia_open_files(automation: &IUIAutomation, hwnd: usize) -> Vec<OpenEditorFile> {
+    let Ok(root) = (unsafe { automation.ElementFromHandle(HWND(hwnd as *mut c_void)) }) else {
+        return Vec::new();
+    };
+    let Some(condition) = property_condition(
+        automation,
+        UIA_ControlTypePropertyId,
+        VARIANT::from(UIA_TabItemControlTypeId.0),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(elements) = (unsafe { root.FindAll(TreeScope_Descendants, &condition) }) else {
+        return Vec::new();
+    };
+    let Ok(count) = (unsafe { elements.Length() }) else {
+        return Vec::new();
+    };
+    if count <= 0 || count > MAX_UIA_ELEMENTS {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    for index in 0..count {
+        let Ok(element) = (unsafe { elements.GetElement(index) }) else {
+            continue;
+        };
+        let mut candidates = Vec::new();
+        if let Ok(name) = unsafe { element.CurrentName() } {
+            candidates.push(name.to_string());
+        }
+        if let Ok(help) = unsafe { element.CurrentHelpText() } {
+            candidates.push(help.to_string());
+        }
+        if let Some(value) = element_value(&element) {
+            candidates.push(value);
+        }
+        for candidate in candidates {
+            let path = PathBuf::from(candidate.trim());
+            if path.is_absolute()
+                && fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
+                && !files
+                    .iter()
+                    .any(|file: &OpenEditorFile| path_eq(&file.path, &path))
+            {
+                files.push(OpenEditorFile {
+                    path,
+                    position: None,
+                });
+            }
+        }
+    }
+    files
+}
+
+impl WindowsNativeOsBackend {
+    fn inspect_browser(self, browser: BrowserKind) -> CoreResult<BrowserOsSnapshot> {
+        let _com = ComGuard::new();
+        let expected = match browser {
+            BrowserKind::Chrome => "chrome.exe",
+            BrowserKind::Edge => "msedge.exe",
+        };
+        let windows: Vec<EnumeratedWindow> = enumerate_windows()
+            .into_iter()
+            .filter(|window| window.file_name == expected)
+            .collect();
+        if windows.is_empty() {
+            return Ok(BrowserOsSnapshot::default());
+        }
+        let command_lines = query_command_lines().unwrap_or_default();
+        let mut by_pid: HashMap<u32, usize> = HashMap::new();
+        for window in &windows {
+            *by_pid.entry(window.pid).or_default() += 1;
+        }
+        let uia = UiaSession::new();
+        let mut snapshot = BrowserOsSnapshot::default();
+        for window in windows {
+            let facts = command_lines
+                .get(&window.pid)
+                .and_then(|command_line| split_command_line(command_line))
+                .map(|args| parse_browser_launch_facts(args.get(1..).unwrap_or_default()))
+                .unwrap_or_default();
+            let single_window = by_pid.get(&window.pid).copied() == Some(1);
+            let private =
+                facts.private || window.title.as_deref().is_some_and(private_window_marker);
+            let profile = (single_window && !private)
+                .then_some(facts.profile)
+                .flatten();
+            let tabs = if profile.is_some() && !private {
+                uia.as_ref().and_then(|uia| {
+                    browser_uia_tabs(&uia.automation, window.hwnd, window.title.as_deref())
+                })
+            } else {
+                None
+            };
+            if !unsafe { IsWindow(HWND(window.hwnd as *mut c_void)) }.as_bool() {
+                continue;
+            }
+            snapshot.windows.push(BrowserOsWindow {
+                browser: Some(browser),
+                window_id: window_locator(window.hwnd, window.pid),
+                profile,
+                tabs,
+            });
+        }
+        Ok(snapshot)
+    }
+}
+
+impl BrowserOsBackend for WindowsNativeOsBackend {
+    fn inspect(&self, browser: BrowserKind) -> CoreResult<BrowserOsSnapshot> {
+        self.inspect_browser(browser)
+    }
+}
+
+impl WindowsNativeOsBackend {
+    fn inspect_editor_windows(self) -> CoreResult<Vec<EditorOsWindow>> {
+        let _com = ComGuard::new();
+        let windows: Vec<EnumeratedWindow> = enumerate_windows()
+            .into_iter()
+            .filter(|window| window.file_name == "code.exe")
+            .collect();
+        if windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let command_lines = query_command_lines().unwrap_or_default();
+        let mut by_pid: HashMap<u32, usize> = HashMap::new();
+        for window in &windows {
+            *by_pid.entry(window.pid).or_default() += 1;
+        }
+        let uia = UiaSession::new();
+        let mut result = Vec::new();
+        for window in windows {
+            let single_window = by_pid.get(&window.pid).copied() == Some(1);
+            let args = command_lines
+                .get(&window.pid)
+                .and_then(|command_line| split_command_line(command_line));
+            let facts = args
+                .map(|args| {
+                    parse_editor_launch_facts(args.get(1..).unwrap_or_default(), single_window)
+                })
+                .unwrap_or(EditorLaunchFacts {
+                    profile: EditorOsProfile::Unknown,
+                    workspace_root: None,
+                    workspace_file: None,
+                });
+            let profile_verified = !matches!(facts.profile, EditorOsProfile::Unknown);
+            let workspace_root = facts
+                .workspace_root
+                .filter(|path| title_confirms_workspace(window.title.as_deref(), path, false));
+            let workspace_file = facts
+                .workspace_file
+                .filter(|path| title_confirms_workspace(window.title.as_deref(), path, true));
+            let mut open_files: Vec<OpenEditorFile> = Vec::new();
+            if profile_verified {
+                if let Some(uia) = uia.as_ref() {
+                    for file in editor_uia_open_files(&uia.automation, window.hwnd) {
+                        if !open_files
+                            .iter()
+                            .any(|existing| path_eq(&existing.path, &file.path))
+                        {
+                            open_files.push(file);
+                        }
+                    }
+                }
+            }
+            if !unsafe { IsWindow(HWND(window.hwnd as *mut c_void)) }.as_bool() {
+                continue;
+            }
+            result.push(EditorOsWindow {
+                window_id: window_locator(window.hwnd, window.pid),
+                profile: facts.profile,
+                workspace_root,
+                workspace_file,
+                open_files,
+            });
+        }
+        Ok(result)
+    }
+}
+
+fn same_editor_window(left: &EditorWindowState, right: &EditorWindowState) -> bool {
+    left.window_id == right.window_id
+        && left.profile == right.profile
+        && match (&left.workspace_root, &right.workspace_root) {
+            (None, None) => true,
+            (Some(left), Some(right)) => path_eq(left, right),
+            _ => false,
+        }
+        && match (&left.workspace_file, &right.workspace_file) {
+            (None, None) => true,
+            (Some(left), Some(right)) => path_eq(left, right),
+            _ => false,
+        }
+        && left.open_files.iter().all(|expected| {
+            right.open_files.iter().any(|actual| {
+                path_eq(&expected.path, &actual.path)
+                    && match (expected.position, actual.position) {
+                        (Some(expected), Some(actual)) => expected == actual,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    }
+            })
+        })
+}
+
+impl WindowsNativeOsBackend {
+    fn verified_editor_hwnd(&self, expected: &EditorWindowState) -> CoreResult<HWND> {
+        let current = self.inspect_editor_windows()?;
+        let Some(window) = current.into_iter().find(|candidate| {
+            candidate.window_id == expected.window_id
+                && candidate.profile
+                    == match expected.profile.as_deref() {
+                        Some(profile) => EditorOsProfile::Named(profile.to_owned()),
+                        None => EditorOsProfile::Default,
+                    }
+        }) else {
+            return Err(CoreError::NotFound(
+                "the matched Visual Studio Code window disappeared".into(),
+            ));
+        };
+        let current_state = EditorWindowState {
+            window_id: window.window_id,
+            profile: expected.profile.clone(),
+            workspace_root: window.workspace_root,
+            workspace_file: window.workspace_file,
+            open_files: window.open_files,
+        };
+        if !same_editor_window(expected, &current_state) {
+            return Err(CoreError::NotFound(
+                "the matched Visual Studio Code window changed before reuse".into(),
+            ));
+        }
+        let (hwnd, pid) = parse_window_locator(&expected.window_id)
+            .ok_or_else(|| CoreError::InvalidInput("editor window locator is invalid".into()))?;
+        let hwnd = HWND(hwnd as *mut c_void);
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return Err(CoreError::NotFound(
+                "the matched Visual Studio Code window disappeared".into(),
+            ));
+        }
+        let mut live_pid = 0_u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut live_pid));
+        }
+        let executable_matches = query_process_image(live_pid).is_some_and(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("Code.exe"))
+        });
+        if live_pid != pid || !executable_matches {
+            return Err(CoreError::NotFound(
+                "the matched Visual Studio Code window no longer refers to the same process".into(),
+            ));
+        }
+        Ok(hwnd)
+    }
+
+    fn focus_editor_window(&self, expected: &EditorWindowState) -> CoreResult<()> {
+        let hwnd = self.verified_editor_hwnd(expected)?;
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            } else if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            }
+            if !SetForegroundWindow(hwnd).as_bool() {
+                if !IsWindow(hwnd).as_bool() {
+                    return Err(CoreError::NotFound(
+                        "the matched Visual Studio Code window disappeared before focus".into(),
+                    ));
+                }
+                return Err(CoreError::Unavailable(
+                    "Windows rejected focusing the verified Visual Studio Code window".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn place_editor_window(
+        &self,
+        expected: &EditorWindowState,
+        bounds: WindowBounds,
+    ) -> CoreResult<()> {
+        if bounds.width == 0 || bounds.height == 0 {
+            return Err(CoreError::InvalidInput(
+                "window bounds must have positive dimensions".into(),
+            ));
+        }
+        let width = i32::try_from(bounds.width)
+            .map_err(|_| CoreError::InvalidInput("window width exceeds the Win32 range".into()))?;
+        let height = i32::try_from(bounds.height)
+            .map_err(|_| CoreError::InvalidInput("window height exceeds the Win32 range".into()))?;
+        let hwnd = self.verified_editor_hwnd(expected)?;
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            } else if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            }
+            let positioned = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                bounds.x,
+                bounds.y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Err(error) = positioned {
+                if !IsWindow(hwnd).as_bool() {
+                    return Err(CoreError::NotFound(
+                        "the matched Visual Studio Code window disappeared before placement".into(),
+                    ));
+                }
+                return Err(CoreError::Unavailable(format!(
+                    "Windows rejected positioning the verified Visual Studio Code window: {error}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+impl EditorOsBackend for WindowsNativeOsBackend {
+    fn inspect(&self) -> CoreResult<EditorOsSnapshot> {
+        Ok(EditorOsSnapshot {
+            windows: self.inspect_editor_windows()?,
+        })
+    }
+
+    fn focus_window(&self, window: &EditorWindowState) -> CoreResult<()> {
+        self.focus_editor_window(window)
+    }
+
+    fn place_window(&self, window: &EditorWindowState, bounds: WindowBounds) -> CoreResult<()> {
+        self.place_editor_window(window, bounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_locator_round_trips_and_rejects_malformed_values() {
+        let locator = window_locator(0xabc, 4321);
+        assert_eq!(locator, "hwnd:abc:pid:4321");
+        assert_eq!(parse_window_locator(&locator), Some((0xabc, 4321)));
+        for invalid in [
+            "",
+            "hwnd:0:pid:1",
+            "hwnd:abc:pid:0",
+            "hwnd:xyz:pid:1",
+            "window:abc:pid:1",
+            "hwnd:abc:pid:1:extra",
+        ] {
+            assert_eq!(parse_window_locator(invalid), None);
+        }
+    }
+
+    #[test]
+    fn synthetic_command_line_parses_quoted_arguments() {
+        let args = split_command_line(
+            r#""C:\Synthetic\Chrome\chrome.exe" --profile-directory="Work Profile" --new-tab "https://example.test/a b""#,
+        )
+        .unwrap();
+        assert_eq!(args[0], r"C:\Synthetic\Chrome\chrome.exe");
+        assert_eq!(args[1], "--profile-directory=Work Profile");
+        assert_eq!(args[3], "https://example.test/a b");
+    }
+
+    #[test]
+    fn browser_launch_facts_require_one_explicit_safe_profile() {
+        let work = vec![
+            "--profile-directory".to_owned(),
+            "Work".to_owned(),
+            "--new-tab".to_owned(),
+        ];
+        let facts = parse_browser_launch_facts(&work);
+        assert_eq!(facts.profile.as_deref(), Some("Work"));
+        assert!(!facts.private);
+
+        let conflicting = vec![
+            "--profile-directory=Work".to_owned(),
+            "--profile-directory=Personal".to_owned(),
+        ];
+        assert_eq!(parse_browser_launch_facts(&conflicting).profile, None);
+
+        let private = vec![
+            "--profile-directory=Work".to_owned(),
+            "--incognito".to_owned(),
+        ];
+        let facts = parse_browser_launch_facts(&private);
+        assert!(facts.private);
+        assert_eq!(facts.profile, None);
+    }
+
+    #[test]
+    fn editor_launch_facts_only_use_existing_explicit_paths_for_single_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let workspace_file = temp.path().join("demo.code-workspace");
+        fs::write(&workspace_file, "{}").unwrap();
+        let root_arg = root.to_string_lossy().into_owned();
+        let file_arg = file.to_string_lossy().into_owned();
+        let workspace_arg = workspace_file.to_string_lossy().into_owned();
+        let args = vec![
+            "--profile".to_owned(),
+            "Work".to_owned(),
+            "--new-window".to_owned(),
+            root_arg.clone(),
+            file_arg,
+        ];
+        let facts = parse_editor_launch_facts(&args, true);
+        assert_eq!(facts.profile, EditorOsProfile::Named("Work".into()));
+        assert!(facts
+            .workspace_root
+            .as_deref()
+            .is_some_and(|path| path_eq(path, &root)));
+        assert!(title_confirms_workspace(
+            Some("main.rs - workspace - Visual Studio Code"),
+            &root,
+            false
+        ));
+        assert!(!title_confirms_workspace(
+            Some("main.rs - other - Visual Studio Code"),
+            &root,
+            false
+        ));
+
+        assert_eq!(
+            parse_editor_launch_facts(&args, false).profile,
+            EditorOsProfile::Unknown
+        );
+        let custom = vec!["--user-data-dir".to_owned(), root_arg];
+        assert_eq!(
+            parse_editor_launch_facts(&custom, true).profile,
+            EditorOsProfile::Unknown
+        );
+        let workspace = parse_editor_launch_facts(&[workspace_arg], true);
+        assert!(workspace
+            .workspace_file
+            .as_deref()
+            .is_some_and(|path| path_eq(path, &workspace_file)));
+        assert!(title_confirms_workspace(
+            Some("main.rs - demo (Workspace) - Visual Studio Code"),
+            &workspace_file,
+            true
+        ));
+    }
+}
