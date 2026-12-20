@@ -2,15 +2,13 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use thendock_capture::{
     CaptureEngine, CapturePolicy, DisplayPrivacy, EvidenceRemovalReason, EvidenceSink, PrivacyGate,
+    PrivacyPolicyGate,
 };
 use thendock_core::{
-    BlobStore, Clock, ContextStore, CoreResult, DisplayInfo, Gap, GapReason, Timestamp,
-    VisualEvidence, WindowBounds, WindowSnapshot,
+    BlobStore, Clock, ContextStore, CoreResult, DisplayInfo, Gap, Timestamp, VisualEvidence,
+    WindowSnapshot,
 };
-use thendock_privacy::{
-    ExclusionPolicy, PrivacyWindow, RecordingController, ScreenPrivacyDecision, WindowContext,
-    WindowVisibility,
-};
+use thendock_privacy::{ExclusionPolicy, RecordingController};
 
 use crate::encrypted_store::EncryptedSqliteContextStore;
 
@@ -106,74 +104,12 @@ impl PrivacyGate for RuntimePrivacyGate {
         if !self.recording.can_capture().unwrap_or(false) {
             return DisplayPrivacy::Excluded;
         }
-        let privacy_windows = windows
-            .iter()
-            .filter(|window| {
-                window.bounds.is_none()
-                    || display.bounds.is_none()
-                    || window
-                        .bounds
-                        .zip(display.bounds)
-                        .is_some_and(|(window, display)| intersects(window, display))
-            })
-            .map(|window| privacy_window(display, window))
-            .collect::<Vec<_>>();
         let policy = self
             .policy
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match policy.evaluate_screen(&display.id, &privacy_windows) {
-            ScreenPrivacyDecision {
-                allowed: true,
-                must_mask: false,
-                ..
-            } => DisplayPrivacy::Allowed,
-            ScreenPrivacyDecision { allowed: true, .. } => DisplayPrivacy::Uncertain,
-            ScreenPrivacyDecision {
-                gap_reason: Some(GapReason::PrivacyExcluded),
-                ..
-            } => DisplayPrivacy::Excluded,
-            _ => DisplayPrivacy::Uncertain,
-        }
-    }
-}
-
-fn intersects(left: WindowBounds, right: WindowBounds) -> bool {
-    let left_right = i64::from(left.x) + i64::from(left.width);
-    let left_bottom = i64::from(left.y) + i64::from(left.height);
-    let right_right = i64::from(right.x) + i64::from(right.width);
-    let right_bottom = i64::from(right.y) + i64::from(right.height);
-    i64::from(left.x) < right_right
-        && left_right > i64::from(right.x)
-        && i64::from(left.y) < right_bottom
-        && left_bottom > i64::from(right.y)
-}
-
-fn privacy_window(display: &DisplayInfo, window: &WindowSnapshot) -> PrivacyWindow {
-    let website = window
-        .restore
-        .as_ref()
-        .map(|target| target.value.as_str())
-        .filter(|value| value.starts_with("http://") || value.starts_with("https://"))
-        .map(str::to_owned);
-    let visibility = if window.minimized || !window.visible {
-        WindowVisibility::Minimized
-    } else if window.bounds.is_none() || display.bounds.is_none() {
-        WindowVisibility::Unknown
-    } else {
-        WindowVisibility::Visible {
-            display_ids: vec![display.id.clone()],
-            masking_reliable: false,
-        }
-    };
-    PrivacyWindow {
-        window_id: window.stable_id.clone(),
-        context: WindowContext {
-            process: Some(window.app.clone()),
-            title: window.title.clone(),
-            website,
-        },
-        visibility,
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        PrivacyPolicyGate::new(policy).evaluate(display, windows)
     }
 }
 
@@ -215,5 +151,54 @@ pub fn build_capture_engine(
     {
         let _ = (device_id, clock, privacy_gate, blobs, sink);
         Ok(Mutex::new(None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::RwLock;
+    use thendock_capture::MaskRegion;
+    use thendock_core::WindowBounds;
+
+    #[test]
+    fn runtime_gate_returns_executable_mask_for_sensitive_window() {
+        let display = DisplayInfo {
+            id: "display-synthetic".into(),
+            bounds: Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            scale_factor: Some(1.0),
+            primary: true,
+        };
+        let window = WindowSnapshot {
+            app: "KeePassXC".into(),
+            title: Some("Synthetic vault".into()),
+            stable_id: Some("exe:c:/synthetic/keepassxc.exe".into()),
+            pid: Some(42),
+            focused: false,
+            minimized: false,
+            visible: true,
+            bounds: Some(WindowBounds {
+                x: 100,
+                y: 50,
+                width: 300,
+                height: 200,
+            }),
+            virtual_desktop: None,
+            restore: None,
+        };
+        let gate = RuntimePrivacyGate::new(
+            Arc::new(RecordingController::new()),
+            Arc::new(RwLock::new(ExclusionPolicy::with_defaults())),
+        );
+
+        assert_eq!(
+            gate.evaluate(&display, &[window]),
+            DisplayPrivacy::Mask(vec![MaskRegion::new(100, 50, 300, 200)])
+        );
     }
 }

@@ -550,12 +550,14 @@ fn write_ready_file(path: &Path, url: &str) -> Result<()> {
 
 fn unknown_capabilities() -> Vec<String> {
     vec![
-        "real screen capture and privacy masking have not been validated on real displays".to_owned(),
+        "screen capture and executable privacy masking are connected, but real multi-display behavior is unverified"
+            .to_owned(),
         "real Windows foreground activity, idle and lock-state capture have not been validated"
             .to_owned(),
-        "Chrome/Edge live session inspection and focus are not connected; restore remains conservative"
+        "Chrome/Edge native inspection is connected conservatively, but real profile, UIA and tab reuse remain unverified"
             .to_owned(),
-        "VS Code live window inspection and focus are not connected".to_owned(),
+        "VS Code native inspection is connected conservatively, but real window, workspace and position reuse remain unverified"
+            .to_owned(),
         "agent session reopening is not connected and reports unsupported".to_owned(),
         "OCR indexing is disabled in the production UI and no OCR worker is connected".to_owned(),
         "the system tray runtime is local and not yet wired to a native Windows tray icon".to_owned(),

@@ -7,17 +7,9 @@ use thendock_agent_adapters::{
     ClaudeCodeAdapter, CodexAdapter, CursorAdapter, SessionOpenRequest, SessionOpenResult,
     AGENT_EXPORT_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV,
 };
-use thendock_core::{
-    AgentGrant, CoreResult, Observation, RestoreConfirmation, RestoreItemResult, RestorePlan,
-};
+use thendock_core::{AgentGrant, Observation, RestoreConfirmation, RestoreItemResult, RestorePlan};
 use thendock_mcp::{RestoreBackend, ServiceError, ServiceResult};
-use thendock_restore::{
-    BrowserAdapter, BrowserSessionInspector, BrowserSessionQuery, BrowserSessionState,
-    BrowserTabState, BrowserWindowState, EditorSessionInspector, EditorSessionState,
-    EditorWindowState, InstallationProbe, ProcessLauncher, RestoreEngine, SystemFileProbe,
-    SystemInstallationProbe, SystemProcessLauncher, SystemVersionProbe, VSCodeAdapter,
-    VersionProbe,
-};
+use thendock_restore::{BrowserAdapter, RestoreEngine, VSCodeAdapter};
 use thendock_terminal_office::{
     ExcelAdapter, PowerPointAdapter, PowerShellAdapter, WindowsTerminalAdapter, WordAdapter,
 };
@@ -68,30 +60,10 @@ impl RestoreBackend for RuntimeRestoreBackend {
 }
 
 pub fn assemble() -> AdapterAssembly {
-    let launcher: Arc<dyn ProcessLauncher> = Arc::new(SystemProcessLauncher);
-    let installation: Arc<dyn InstallationProbe> = Arc::new(SystemInstallationProbe);
-    let browser_inspector: Arc<dyn BrowserSessionInspector> = Arc::new(UnavailableBrowserInspector);
-    let editor_inspector: Arc<dyn EditorSessionInspector> = Arc::new(UnavailableEditorInspector);
-    let file_probe: Arc<dyn thendock_restore::FileProbe> = Arc::new(SystemFileProbe);
-    let version_probe: Arc<dyn VersionProbe> = Arc::new(SystemVersionProbe::new());
     let adapters: Vec<Arc<dyn thendock_core::RestoreAdapter>> = vec![
-        Arc::new(BrowserAdapter::chrome(
-            launcher.clone(),
-            browser_inspector.clone(),
-            installation.clone(),
-        )),
-        Arc::new(BrowserAdapter::edge(
-            launcher.clone(),
-            browser_inspector,
-            installation.clone(),
-        )),
-        Arc::new(VSCodeAdapter::new(
-            launcher,
-            editor_inspector,
-            installation,
-            file_probe,
-            version_probe,
-        )),
+        Arc::new(BrowserAdapter::chrome_system()),
+        Arc::new(BrowserAdapter::edge_system()),
+        Arc::new(VSCodeAdapter::system()),
         Arc::new(PowerShellAdapter::system()),
         Arc::new(WindowsTerminalAdapter::system()),
         Arc::new(WordAdapter::system()),
@@ -141,51 +113,6 @@ pub fn assemble() -> AdapterAssembly {
         agent_registry: Mutex::new(registry),
         agent_sources,
         agent_configuration,
-    }
-}
-
-#[derive(Debug, Default)]
-struct UnavailableBrowserInspector;
-
-impl BrowserSessionInspector for UnavailableBrowserInspector {
-    fn inspect(&self, _query: &BrowserSessionQuery) -> CoreResult<BrowserSessionState> {
-        Err(thendock_core::CoreError::Unavailable(
-            "browser session inspection backend is not connected".into(),
-        ))
-    }
-
-    fn focus_tab(&self, _tab: &BrowserTabState) -> CoreResult<()> {
-        Err(thendock_core::CoreError::Unavailable(
-            "browser tab focus backend is not connected".into(),
-        ))
-    }
-
-    fn open_tab_in_window(
-        &self,
-        _window: &BrowserWindowState,
-        _url: &str,
-        _tab_group: Option<&str>,
-    ) -> CoreResult<Option<BrowserTabState>> {
-        Err(thendock_core::CoreError::Unavailable(
-            "browser window-tab backend is not connected".into(),
-        ))
-    }
-}
-
-#[derive(Debug, Default)]
-struct UnavailableEditorInspector;
-
-impl EditorSessionInspector for UnavailableEditorInspector {
-    fn inspect(&self) -> CoreResult<EditorSessionState> {
-        Err(thendock_core::CoreError::Unavailable(
-            "VS Code session inspection backend is not connected".into(),
-        ))
-    }
-
-    fn focus_window(&self, _window: &EditorWindowState) -> CoreResult<()> {
-        Err(thendock_core::CoreError::Unavailable(
-            "VS Code window focus backend is not connected".into(),
-        ))
     }
 }
 
