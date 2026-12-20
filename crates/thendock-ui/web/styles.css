@@ -377,7 +377,7 @@ svg.icon {
   position: absolute;
   top: 18px;
   width: min(154px, calc(100% - 8px));
-  min-height: 52px;
+  height: 64px;
   padding: 6px 8px 6px 9px;
   text-align: left;
   display: flex;

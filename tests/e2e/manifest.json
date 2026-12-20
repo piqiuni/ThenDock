@@ -6,12 +6,14 @@
     ],
     "ci": [
       "search",
-      "local-date"
+      "local-date",
+      "timeline-search"
     ]
   },
   "required_features": [
     "search",
-    "local-date"
+    "local-date",
+    "timeline-search"
   ],
   "features": {
     "search": {
@@ -20,6 +22,10 @@
     },
     "local-date": {
       "runner": "features/local-date.cjs",
+      "synthetic": true
+    },
+    "timeline-search": {
+      "runner": "features/timeline-search.cjs",
       "synthetic": true
     }
   }
