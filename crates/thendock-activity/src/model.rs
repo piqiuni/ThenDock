@@ -109,6 +109,7 @@ pub struct ProviderSample {
 /// Asynchronous notification sent by a provider. Payload-free invalidations
 /// let callbacks trigger a fresh sample without trusting callback timestamps.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ProviderEvent {
     ForegroundChanged(WindowInfo),
     ForegroundInvalidated,
@@ -117,6 +118,7 @@ pub enum ProviderEvent {
 /// Event accepted by the pure engine. `at` is passed separately to preserve
 /// monotonic observation time even when a payload carries an older input time.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ActivityEvent {
     ForegroundChanged(Option<WindowInfo>),
     InputActivity { last_input_at: Timestamp },

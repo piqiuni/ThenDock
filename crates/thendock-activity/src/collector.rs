@@ -9,6 +9,7 @@ use crate::{
     CollectorConfig, ProviderEvent, ProviderEventSender, RunMarkerStore,
 };
 
+#[allow(clippy::large_enum_variant)]
 enum CollectorCommand {
     Stop,
     SetPaused {
