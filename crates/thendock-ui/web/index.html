@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ThenDock · 时光坞</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true">
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5 8.5 8.5 0 1 0 20.5 14.5Z"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-reset" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8M3 3v5h5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M3 21v-5h5"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-5-6-5M12 19h8"/></symbol>
+    <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 4v4M9 13h.01M15 13h.01M8 19l-1 2M16 19l1 2"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.7 2.5 17a2 2 0 0 0 1.7 3h15.6a2 2 0 0 0 1.7-3L13.7 3.7a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m7 4 13 8-13 8Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 5h14v5H5zM5 14h8v5H5zM16 14h3v5h-3z"/></svg></span>
+      <div><h1>ThenDock</h1><span>时光坞</span></div>
+    </div>
+    <form id="search-form" class="search-shell" role="search">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+      <input id="search-input" name="q" type="search" autocomplete="off" aria-label="搜索历史" placeholder="搜索标题、文件名、网址或报错">
+      <button class="search-submit" type="submit" title="搜索" aria-label="搜索"><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+      <kbd>Ctrl Alt K</kbd>
+    </form>
+    <div class="top-actions">
+      <div class="segmented" role="group" aria-label="主题">
+        <button type="button" data-theme-choice="system" title="跟随系统" aria-label="跟随系统" aria-pressed="true"><svg class="icon"><use href="#i-monitor"></use></svg></button>
+        <button type="button" data-theme-choice="light" title="浅色" aria-label="浅色" aria-pressed="false"><svg class="icon"><use href="#i-sun"></use></svg></button>
+        <button type="button" data-theme-choice="dark" title="深色" aria-label="深色" aria-pressed="false"><svg class="icon"><use href="#i-moon"></use></svg></button>
+      </div>
+      <button id="close-window" class="icon-button danger" type="button" title="关闭界面" aria-label="关闭界面"><svg class="icon"><use href="#i-x"></use></svg></button>
+    </div>
+  </header>
+
+  <nav class="filter-bar" aria-label="时间轴筛选">
+    <label class="field compact"><span>日期</span><input id="date-filter" type="date"></label>
+    <div class="segmented granularity" role="group" aria-label="时间粒度">
+      <button type="button" data-granularity="fifteen_minutes" aria-pressed="false">15m</button>
+      <button type="button" data-granularity="hour" aria-pressed="true">1h</button>
+      <button type="button" data-granularity="day" aria-pressed="false">1d</button>
+    </div>
+    <label class="field"><span>来源</span><select id="source-filter"><option value="">全部来源</option></select></label>
+    <label class="field"><span>应用</span><select id="app-filter"><option value="">全部应用</option></select></label>
+    <label class="field"><span>项目</span><select id="project-filter"><option value="">全部项目</option></select></label>
+    <label class="field time-field"><span>起始</span><input id="from-filter" type="datetime-local"></label>
+    <label class="field time-field"><span>截止</span><input id="to-filter" type="datetime-local"></label>
+    <div class="filter-actions">
+      <button id="reset-filters" class="icon-button" type="button" title="重置筛选" aria-label="重置筛选"><svg class="icon"><use href="#i-reset"></use></svg></button>
+      <button id="refresh-timeline" class="icon-button" type="button" title="刷新时间轴" aria-label="刷新时间轴"><svg class="icon"><use href="#i-refresh"></use></svg></button>
+    </div>
+  </nav>
+
+  <main class="workspace">
+    <section class="timeline-pane" aria-label="时间轴">
+      <div class="section-head">
+        <div><h2>时间轴</h2><p id="timeline-summary">正在载入合成记录</p></div>
+        <div class="legend" aria-label="状态图例">
+          <span><i class="dot valid"></i>有效</span>
+          <span><i class="dot stale"></i>过期</span>
+          <span><i class="dot invalid"></i>失效</span>
+          <span><i class="dot gap"></i>缺口</span>
+        </div>
+      </div>
+      <div id="timeline-grid" class="timeline-grid" role="grid" aria-label="分来源时间轴"></div>
+    </section>
+
+    <aside class="inspector" aria-label="证据核对">
+      <div class="section-head inspector-head">
+        <div><h2 id="inspector-title">证据核对</h2><p id="inspector-subtitle">选择一条记录查看画面与对象</p></div>
+        <button id="clear-selection" class="icon-button" type="button" title="清除选择" aria-label="清除选择" hidden><svg class="icon"><use href="#i-x"></use></svg></button>
+      </div>
+      <div class="compare-grid">
+        <figure class="visual-panel">
+          <figcaption><svg class="icon"><use href="#i-image"></use></svg><span>画面证据</span><span id="visual-meta"></span></figcaption>
+          <div class="visual-stage">
+            <img id="evidence-image" alt="合成屏幕证据" hidden>
+            <div id="visual-empty" class="empty-state"><svg class="icon"><use href="#i-image"></use></svg><span>未选择截图证据</span></div>
+          </div>
+        </figure>
+        <section class="object-panel" aria-label="对象信息">
+          <h3>对象信息</h3>
+          <dl id="object-details"></dl>
+        </section>
+      </div>
+      <section class="status-panel">
+        <h3>采样校验</h3>
+        <dl id="validity-details"></dl>
+      </section>
+      <section class="gap-panel">
+        <h3>缺口区间</h3>
+        <ul id="gap-list" class="gap-list"></ul>
+      </section>
+      <div class="inspector-actions">
+        <button id="delete-evidence" class="text-button danger" type="button" disabled><svg class="icon"><use href="#i-trash"></use></svg>删除所选证据</button>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <div class="ocr-cluster">
+      <button id="ocr-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-label="屏幕 OCR"><span class="switch-track"><span class="switch-thumb"></span></span></button>
+      <div class="ocr-copy">
+        <div class="status-line"><strong>屏幕 OCR</strong><span id="ocr-status" class="status-chip muted">已关闭</span></div>
+        <div class="progress-line">
+          <div class="progress-track" aria-hidden="true"><div id="ocr-progress" class="progress-fill"></div></div>
+          <span id="ocr-counts">0 已索引 · 0 待处理</span>
+        </div>
+      </div>
+      <button id="ocr-cancel" class="icon-button" type="button" title="取消 OCR 处理" aria-label="取消 OCR 处理" hidden><svg class="icon"><use href="#i-x"></use></svg></button>
+    </div>
+    <div class="runtime-stats">
+      <span><svg class="icon"><use href="#i-window"></use></svg><b id="stat-observations">0</b> 观测</span>
+      <span><svg class="icon"><use href="#i-image"></use></svg><b id="stat-evidence">0</b> 证据</span>
+      <span><svg class="icon"><use href="#i-alert"></use></svg><b id="stat-gaps">0</b> 缺口</span>
+      <span class="tray-state"><i id="tray-dot" class="dot valid"></i><span id="tray-label">托盘运行中</span></span>
+      <button id="tray-pause" class="text-button" type="button" title="切换托盘暂停">暂停</button>
+    </div>
+  </footer>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
