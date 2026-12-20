@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use common::{document_path, ts};
 use thendock_core::{
-    CapabilitySupport, RestoreAdapter, RestoreConfirmation, RestoreDisposition, RestorePlan,
-    RestorePlanItem, RestoreStatus,
+    CapabilitySupport, Observation, RestoreAdapter, RestoreConfirmation, RestoreDisposition,
+    RestorePlan, RestorePlanItem, RestoreStatus,
 };
+use thendock_restore::RestoreEngine;
 use thendock_terminal_office::testing::{
     FakeAppProbe, FakeFileProbe, FakeOfficePositionRestorer, FakeProcessLauncher,
 };
@@ -84,6 +85,63 @@ fn confirmation(approved: Vec<String>) -> RestoreConfirmation {
         plan_id: "plan-office".to_owned(),
         approved_item_ids: approved,
         confirmed_at: ts(),
+        second_confirmation: false,
+    }
+}
+
+fn run_engine_roundtrip(
+    fixture: &Fixture,
+    adapter: Arc<dyn RestoreAdapter>,
+    observation: Observation,
+    expected_app: OfficeApp,
+    expected_position: OfficePosition,
+) {
+    let engine = RestoreEngine::new(vec![adapter]);
+    let plan = engine.build_plan(&[observation]);
+    assert_eq!(plan.items[0].disposition, RestoreDisposition::Reopenable);
+    assert!(plan.items[0].id.starts_with("restore-plan-"));
+    assert_eq!(
+        fixture.launcher.call_count(),
+        0,
+        "preview launched a process"
+    );
+    assert!(
+        fixture.restorer.requests().is_empty(),
+        "preview restored a position"
+    );
+
+    let report = engine
+        .confirm(&plan, engine_confirmation(&plan))
+        .expect("confirmed engine restore");
+    assert_eq!(
+        report.results[0].status,
+        RestoreStatus::Succeeded,
+        "{report:?}"
+    );
+    assert_eq!(fixture.launcher.call_count(), 1);
+    let requests = fixture.restorer.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].app, expected_app);
+    assert_eq!(requests[0].position, expected_position);
+
+    assert!(
+        engine.confirm(&plan, engine_confirmation(&plan)).is_err(),
+        "a confirmed plan must remain single-use"
+    );
+    assert_eq!(fixture.launcher.call_count(), 1);
+    assert_eq!(fixture.restorer.requests().len(), 1);
+}
+
+fn engine_confirmation(plan: &RestorePlan) -> RestoreConfirmation {
+    RestoreConfirmation {
+        plan_id: plan.id.clone(),
+        approved_item_ids: plan
+            .items
+            .iter()
+            .filter(|item| item.disposition == RestoreDisposition::Reopenable)
+            .map(|item| item.id.clone())
+            .collect(),
+        confirmed_at: chrono::Utc::now(),
         second_confirmation: false,
     }
 }
@@ -590,4 +648,191 @@ fn invalid_position_and_wrong_document_type_are_degraded_or_unavailable() {
     let adapters: Vec<Box<dyn RestoreAdapter>> = vec![Box::new(adapter)];
     execute_confirmed(&preview_plan, &approved, &adapters);
     assert_eq!(mismatch_fixture.launcher.call_count(), 0);
+}
+
+#[test]
+fn restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_ids() {
+    let word = Fixture::new();
+    let word_document = document_path("engine-review.docx");
+    let word_metadata =
+        FileMetadata::file(2_048, Some(1_700_000_000_000)).with_hash("sha256:word-engine");
+    word.files
+        .insert(word_document.clone(), word_metadata.clone());
+    word.apps
+        .insert_installed("word", r"C:\Fake\Office\WINWORD.EXE", Some("16.0.1"));
+    word.restorer
+        .set_support(OfficeApp::Word, CapabilitySupport::Supported);
+    word.restorer.set_success(OfficeApp::Word, true);
+    let word_position = OfficePosition::Word(WordReadingPosition::page(4));
+    let word_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "engine-word",
+            "device-synthetic",
+            OfficeApp::Word,
+            word_document,
+            ts(),
+        )
+        .with_position(word_position.clone())
+        .with_file_metadata(word_metadata)
+        .with_app_version("16.0.1"),
+    )
+    .unwrap();
+    run_engine_roundtrip(
+        &word,
+        Arc::new(word.word()),
+        word_observation,
+        OfficeApp::Word,
+        word_position,
+    );
+
+    let excel = Fixture::new();
+    let excel_document = document_path("engine-budget.xlsx");
+    let excel_metadata =
+        FileMetadata::file(3_096, Some(1_700_000_001_000)).with_hash("sha256:excel-engine");
+    excel
+        .files
+        .insert(excel_document.clone(), excel_metadata.clone());
+    excel
+        .apps
+        .insert_installed("excel", r"C:\Fake\Office\EXCEL.EXE", Some("16.0.2"));
+    excel
+        .restorer
+        .set_support(OfficeApp::Excel, CapabilitySupport::Supported);
+    excel.restorer.set_success(OfficeApp::Excel, true);
+    let excel_position = OfficePosition::Excel {
+        sheet: "Plan".to_owned(),
+        cell: "C12".to_owned(),
+    };
+    let excel_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "engine-excel",
+            "device-synthetic",
+            OfficeApp::Excel,
+            excel_document,
+            ts(),
+        )
+        .with_position(excel_position.clone())
+        .with_file_metadata(excel_metadata)
+        .with_app_version("16.0.2"),
+    )
+    .unwrap();
+    run_engine_roundtrip(
+        &excel,
+        Arc::new(excel.excel()),
+        excel_observation,
+        OfficeApp::Excel,
+        excel_position,
+    );
+
+    let powerpoint = Fixture::new();
+    let powerpoint_document = document_path("engine-story.pptx");
+    let powerpoint_metadata =
+        FileMetadata::file(4_096, Some(1_700_000_002_000)).with_hash("sha256:ppt-engine");
+    powerpoint
+        .files
+        .insert(powerpoint_document.clone(), powerpoint_metadata.clone());
+    powerpoint
+        .apps
+        .insert_installed("powerpoint", r"C:\Fake\Office\POWERPNT.EXE", Some("16.0.3"));
+    powerpoint
+        .restorer
+        .set_support(OfficeApp::PowerPoint, CapabilitySupport::Supported);
+    powerpoint.restorer.set_success(OfficeApp::PowerPoint, true);
+    let powerpoint_position = OfficePosition::PowerPoint { slide: 7 };
+    let powerpoint_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "engine-powerpoint",
+            "device-synthetic",
+            OfficeApp::PowerPoint,
+            powerpoint_document,
+            ts(),
+        )
+        .with_position(powerpoint_position.clone())
+        .with_file_metadata(powerpoint_metadata)
+        .with_app_version("16.0.3"),
+    )
+    .unwrap();
+    run_engine_roundtrip(
+        &powerpoint,
+        Arc::new(powerpoint.powerpoint()),
+        powerpoint_observation,
+        OfficeApp::PowerPoint,
+        powerpoint_position,
+    );
+}
+
+#[test]
+fn engine_cancel_and_changed_target_never_launch_after_preview() {
+    let cancelled = Fixture::new();
+    let cancelled_document = document_path("cancelled.docx");
+    let cancelled_metadata = FileMetadata::file(512, Some(1_700_000_010_000));
+    cancelled
+        .files
+        .insert(cancelled_document.clone(), cancelled_metadata.clone());
+    cancelled
+        .apps
+        .insert_installed("word", r"C:\Fake\Office\WINWORD.EXE", Some("16.0.1"));
+    cancelled
+        .restorer
+        .set_support(OfficeApp::Word, CapabilitySupport::Supported);
+    let cancelled_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "cancel-word",
+            "device-synthetic",
+            OfficeApp::Word,
+            cancelled_document,
+            ts(),
+        )
+        .with_position(OfficePosition::Word(WordReadingPosition::page(2)))
+        .with_file_metadata(cancelled_metadata)
+        .with_app_version("16.0.1"),
+    )
+    .unwrap();
+    let engine = RestoreEngine::new(vec![Arc::new(cancelled.word())]);
+    let plan = engine.build_plan(&[cancelled_observation]);
+    engine.cancel_plan(&plan).unwrap();
+    assert!(engine.confirm(&plan, engine_confirmation(&plan)).is_err());
+    assert_eq!(cancelled.launcher.call_count(), 0);
+    assert!(cancelled.restorer.requests().is_empty());
+
+    let changed = Fixture::new();
+    let changed_document = document_path("changed.xlsx");
+    let changed_metadata = FileMetadata::file(1_024, Some(1_700_000_020_000));
+    changed
+        .files
+        .insert(changed_document.clone(), changed_metadata.clone());
+    changed
+        .apps
+        .insert_installed("excel", r"C:\Fake\Office\EXCEL.EXE", Some("16.0.2"));
+    changed
+        .restorer
+        .set_support(OfficeApp::Excel, CapabilitySupport::Supported);
+    let changed_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "changed-excel",
+            "device-synthetic",
+            OfficeApp::Excel,
+            changed_document.clone(),
+            ts(),
+        )
+        .with_position(OfficePosition::Excel {
+            sheet: "Budget".to_owned(),
+            cell: "D9".to_owned(),
+        })
+        .with_file_metadata(changed_metadata)
+        .with_app_version("16.0.2"),
+    )
+    .unwrap();
+    let engine = RestoreEngine::new(vec![Arc::new(changed.excel())]);
+    let plan = engine.build_plan(&[changed_observation]);
+    assert_eq!(plan.items[0].disposition, RestoreDisposition::Reopenable);
+    changed
+        .files
+        .insert(changed_document, FileMetadata::missing());
+    let report = engine
+        .confirm(&plan, engine_confirmation(&plan))
+        .expect("missing target should be reported, not panic");
+    assert_eq!(report.results[0].status, RestoreStatus::Skipped);
+    assert_eq!(changed.launcher.call_count(), 0);
+    assert!(changed.restorer.requests().is_empty());
 }

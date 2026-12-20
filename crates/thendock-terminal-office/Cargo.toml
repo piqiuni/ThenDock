@@ -17,7 +17,9 @@ winreg = "0.55"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
 ] }
 
 [dev-dependencies]
 tempfile = "3"
+thendock-restore = { path = "../thendock-restore" }

@@ -12,7 +12,9 @@ use crate::app_probe::{executable_name, SystemAppProbe};
 use crate::launcher::{LaunchRequest, ProcessLauncher, SystemProcessLauncher};
 use crate::positions::{parse_office_position, OfficePosition};
 use crate::probe::{AppProbe, FileProbe};
-use crate::restorer::{NoOfficePositionRestorer, OfficePositionRequest, OfficePositionRestorer};
+use crate::restorer::{
+    OfficePositionRequest, OfficePositionRestorer, SystemOfficePositionRestorer,
+};
 use crate::system_probe::SystemFileProbe;
 use crate::version::compare_file_version;
 
@@ -95,6 +97,7 @@ enum PreparedPosition {
 
 #[derive(Debug, Clone)]
 struct PreparedOfficeAction {
+    observation_id: String,
     executable: PathBuf,
     document: PathBuf,
     position: PreparedPosition,
@@ -514,6 +517,7 @@ impl OfficeAdapter {
         self.store_prepared(
             &item_id,
             PreparedOfficeAction {
+                observation_id: observation.id.clone(),
                 executable: executable.expect("available app has executable"),
                 document: document_path.clone(),
                 position: prepared_position.clone(),
@@ -560,7 +564,7 @@ impl OfficeAdapter {
                 "Item belongs to a different adapter; nothing was launched.",
             ));
         }
-        let Some(action) = self.remove_prepared(&item.id) else {
+        let Some(action) = self.take_prepared(&item.id, &item.observation_id) else {
             return Ok(skipped_result(
                 &item.id,
                 "A matching confirmed preview is required; no Office document was opened.",
@@ -688,6 +692,21 @@ impl OfficeAdapter {
             .remove(item_id)
     }
 
+    fn take_prepared(&self, item_id: &str, observation_id: &str) -> Option<PreparedOfficeAction> {
+        let mut prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if prepared.contains_key(item_id) {
+            return prepared.remove(item_id);
+        }
+        let key = prepared
+            .iter()
+            .find(|(_, action)| action.observation_id == observation_id)
+            .map(|(key, _)| key.clone())?;
+        prepared.remove(&key)
+    }
+
     fn store_prepared(&self, item_id: &str, action: PreparedOfficeAction) {
         let mut prepared = self
             .prepared
@@ -786,7 +805,7 @@ impl WordAdapter {
             Arc::new(SystemProcessLauncher),
             Arc::new(SystemFileProbe),
             Arc::new(SystemAppProbe),
-            Arc::new(NoOfficePositionRestorer),
+            Arc::new(SystemOfficePositionRestorer::new()),
         )
     }
 
@@ -838,7 +857,7 @@ impl ExcelAdapter {
             Arc::new(SystemProcessLauncher),
             Arc::new(SystemFileProbe),
             Arc::new(SystemAppProbe),
-            Arc::new(NoOfficePositionRestorer),
+            Arc::new(SystemOfficePositionRestorer::new()),
         )
     }
 
@@ -890,7 +909,7 @@ impl PowerPointAdapter {
             Arc::new(SystemProcessLauncher),
             Arc::new(SystemFileProbe),
             Arc::new(SystemAppProbe),
-            Arc::new(NoOfficePositionRestorer),
+            Arc::new(SystemOfficePositionRestorer::new()),
         )
     }
 
@@ -929,5 +948,40 @@ impl RestoreAdapter for PowerPointAdapter {
 
     fn verify(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
         self.inner.verify(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_adapters_use_the_platform_office_position_restorer() {
+        let expected = SystemOfficePositionRestorer::new();
+        for (app, actual) in [
+            (
+                OfficeApp::Word,
+                WordAdapter::system()
+                    .inner
+                    .restorer
+                    .support(OfficeApp::Word),
+            ),
+            (
+                OfficeApp::Excel,
+                ExcelAdapter::system()
+                    .inner
+                    .restorer
+                    .support(OfficeApp::Excel),
+            ),
+            (
+                OfficeApp::PowerPoint,
+                PowerPointAdapter::system()
+                    .inner
+                    .restorer
+                    .support(OfficeApp::PowerPoint),
+            ),
+        ] {
+            assert_eq!(actual, expected.support(app));
+        }
     }
 }
