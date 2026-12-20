@@ -36,6 +36,30 @@ fn field_cipher_uses_random_nonces_and_rejects_wrong_context_or_tampering() {
     assert!(other.decrypt(&first, b"synthetic-aad").is_err());
 }
 
+#[test]
+fn field_cipher_keyed_digest_is_stable_domain_separated_and_keyed() {
+    let key = MasterKey::generate().unwrap();
+    let cipher = FieldCipher::new(&key);
+    let first = cipher.keyed_digest(b"domain-a", b"same-input").unwrap();
+    assert_eq!(
+        first,
+        cipher.keyed_digest(b"domain-a", b"same-input").unwrap()
+    );
+    assert_ne!(
+        first,
+        cipher.keyed_digest(b"domain-b", b"same-input").unwrap()
+    );
+    assert_ne!(
+        first,
+        cipher.keyed_digest(b"domain-a", b"other-input").unwrap()
+    );
+    let other = FieldCipher::new(&MasterKey::generate().unwrap());
+    assert_ne!(
+        first,
+        other.keyed_digest(b"domain-a", b"same-input").unwrap()
+    );
+}
+
 fn unlocked_provider(passphrase: &str) -> Arc<PassphraseKeyProvider> {
     let provider = Arc::new(
         PassphraseKeyProvider::create_with_config(passphrase, PassphraseConfig::fast_for_tests())

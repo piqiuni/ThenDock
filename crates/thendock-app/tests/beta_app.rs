@@ -197,7 +197,7 @@ fn encrypted_store_requires_unlock_survives_restart_and_rejects_corruption() {
     );
     let doctor = reopened.doctor().expect("doctor report");
     assert_eq!(doctor.status, "ok");
-    assert_eq!(doctor.metadata.schema_version, 1);
+    assert_eq!(doctor.metadata.schema_version, 2);
     assert_eq!(doctor.metadata.records.observations, 1);
     assert!(doctor.restore.adapters.contains(&"chrome".to_owned()));
     assert!(doctor
@@ -257,11 +257,12 @@ fn tampered_ciphertext_fails_closed_without_returning_plaintext() {
         runtime.store().import_scene(&synthetic_scene()).unwrap();
     }
     let connection = rusqlite::Connection::open(config.database_path()).unwrap();
-    let mut envelope: Vec<u8> = connection
+    let (object_key, mut envelope): (Vec<u8>, Vec<u8>) = connection
         .query_row(
-            "SELECT envelope FROM encrypted_context_records ORDER BY row_id LIMIT 1",
+            "SELECT object_key, envelope FROM encrypted_context_records
+             WHERE kind = 'observation' LIMIT 1",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
     let last = envelope.len() - 1;
@@ -269,18 +270,24 @@ fn tampered_ciphertext_fails_closed_without_returning_plaintext() {
     connection
         .execute(
             "UPDATE encrypted_context_records SET envelope = ?1
-             WHERE row_id = (SELECT MIN(row_id) FROM encrypted_context_records)",
-            [envelope],
+             WHERE kind = 'observation' AND object_key = ?2",
+            rusqlite::params![envelope, object_key],
         )
         .unwrap();
     drop(connection);
-    let error = match AppRuntime::open(config) {
-        Ok(_) => panic!("tampered ciphertext was accepted"),
-        Err(error) => error,
-    };
+    let reopened = AppRuntime::open(config).expect("reopen must not decrypt all history");
+    assert_eq!(reopened.store().stats().unwrap().observations, 1);
+    let error = reopened
+        .store()
+        .search(&SearchQuery {
+            text: Some(BODY_SECRET.to_owned()),
+            ..SearchQuery::default()
+        })
+        .expect_err("tampered ciphertext was accepted");
     let message = format!("{error:#}");
     assert!(message.contains("cannot decrypt"), "{message}");
     assert!(!message.contains(BODY_SECRET), "{message}");
+    drop(reopened);
     temp.close().unwrap();
 }
 
@@ -391,7 +398,7 @@ async fn production_binaries_share_encrypted_state_and_authorization() {
     let doctor = assert_success(&doctor, "production doctor");
     assert_eq!(doctor["status"], "ok");
     assert_eq!(doctor["key_unlocked"], true);
-    assert_eq!(doctor["metadata"]["schema_version"], 1);
+    assert_eq!(doctor["metadata"]["schema_version"], 2);
     assert_eq!(doctor["metadata"]["records"]["observations"], 1);
     assert_eq!(doctor["capture"]["status"], "assembled_on_demand");
     assert_eq!(doctor["activity"]["status"], "assembled_on_demand");
@@ -489,7 +496,7 @@ async fn production_binaries_share_encrypted_state_and_authorization() {
     assert_eq!(health_response.status(), reqwest::StatusCode::OK);
     let health: Value = health_response.json().await.expect("health JSON");
     assert_eq!(health["status"], "ok");
-    assert_eq!(health["metadata"]["schema_version"], 1);
+    assert_eq!(health["metadata"]["schema_version"], 2);
 
     let ui_full: Value = client
         .get(format!("{base_url}/api/quick-search"))

@@ -4,8 +4,10 @@ use std::sync::{Arc, RwLock};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hmac::{Hmac, Mac};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use thendock_core::{CoreError, CoreResult};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -111,6 +113,18 @@ impl FieldCipher {
         envelope.extend_from_slice(&nonce);
         envelope.extend_from_slice(&ciphertext);
         Ok(envelope)
+    }
+
+    pub fn keyed_digest(&self, domain: &[u8], input: &[u8]) -> CoreResult<[u8; 32]> {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.key.as_bytes())
+            .map_err(|_| CoreError::Unavailable("keyed_digest_unavailable".into()))?;
+        mac.update(&(domain.len() as u64).to_le_bytes());
+        mac.update(domain);
+        mac.update(input);
+        let bytes = mac.finalize().into_bytes();
+        let mut digest = [0_u8; 32];
+        digest.copy_from_slice(&bytes);
+        Ok(digest)
     }
 
     pub fn decrypt(&self, envelope: &[u8], aad: &[u8]) -> CoreResult<SecretBytes> {

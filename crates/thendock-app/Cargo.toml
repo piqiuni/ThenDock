@@ -19,7 +19,6 @@ thendock-core = { path = "../thendock-core" }
 thendock-mcp = { path = "../thendock-mcp" }
 thendock-privacy = { path = "../thendock-privacy" }
 thendock-restore = { path = "../thendock-restore" }
-thendock-store = { path = "../thendock-store" }
 thendock-terminal-office = { path = "../thendock-terminal-office" }
 thendock-ui = { path = "../thendock-ui" }
 thiserror.workspace = true
@@ -40,3 +39,11 @@ path = "src/bin/thendock-mcp.rs"
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tempfile = "3"
+thendock-store = { path = "../thendock-store" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
