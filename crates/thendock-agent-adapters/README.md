@@ -12,19 +12,42 @@ Issue #9 的只读 AI Agent 历史适配器。它把已获授权的 Codex、Clau
 
 ## 支持来源
 
-| 来源 | 本地输入 | 默认入口 | 降级规则 |
-|---|---|---|---|
-| Codex | 已授权的 JSONL sessions 目录 | `Supported` | 无效记录跳过；全部不可解析时标为 `Unknown` |
-| Claude Code | 已授权的 projects 目录 | `Supported` | 同上 |
-| Cursor | 明确授权且符合 `thendock.cursor.sessions.v1` 的 JSON 快照 | `ViewOnly` | 未知 schema 标为 `Unknown` |
-| ChatGPT Web | 用户明确提供的导出 JSON（单会话或 `conversations` 数组） | `ViewOnly` | 无官方本地入口时保持 `NotConfigured` / `Unsupported` |
+| 来源 | 本地输入 | 默认可检索/定位 | 安全重开 | 降级规则 |
+|---|---|---|---|---|
+| Codex | 已授权的 JSONL sessions 目录 | 元数据；正文独立授权 | 显式配置的本地原生可执行文件执行 `resume <session-id>` | 版本未知、身份不符或入口不可用时只读；无效记录跳过，全部不可解析标为 `Unknown` |
+| Claude Code | 已授权的 projects 目录 | 元数据；正文独立授权 | 显式配置的本地原生可执行文件执行 `--resume <session-id>` | 同上 |
+| Cursor | 明确授权且符合 `thendock.cursor.sessions.v1` 的 JSON 快照 | 元数据；正文独立授权 | 无经验证入口，保持 `ViewOnly` | 未知 schema 标为 `Unknown` |
+| ChatGPT Web | 用户明确提供的导出 JSON（单会话或 `conversations` 数组） | 元数据；正文独立授权 | 无官方本地入口，保持 `ViewOnly` | 无显式导出时保持 `NotConfigured` / `Unsupported` |
+
+生产打开器只读取两个显式配置项：`THENDOCK_CODEX_EXECUTABLE` 与
+`THENDOCK_CLAUDE_EXECUTABLE`，值必须是原生可执行文件的绝对路径。它直接传递
+argv，不经过 shell，不拼接命令；稳定会话 ID 不以 `-` 开头且不含控制字符，
+命令中不附带 prompt、消息、工具或分支参数。预览阶段不启动进程；确认执行前
+再次检查共享来源状态，撤权、禁用、来源身份不符或版本依据缺失都会在启动前
+拒绝。
+
+生产流程先使用 `thendock agents status|sync` 查看能力或把已显式配置来源的
+**无正文元数据**加密写入本地存储，再用现有 `search`、`preview-restore` 与
+`confirm-restore` 检索和逐项确认。`sync` 幂等；它不导入提示词、回复或工具
+输出。可用原生入口不存在时，Codex/Claude 会话仍可查看和检索已保存元数据。
 
 ## 验证
 
-`cargo test -p thendock-agent-adapters` 使用临时目录和合成会话，覆盖四来源授权与降级、显式 provenance、跨来源授权检索、独立禁用/撤销/删除、确认打开及元数据 Observation 不泄露正文。
+`cargo test -p thendock-agent-adapters` 使用临时目录和合成会话，覆盖四来源稳定
+ID、来源、项目与显式版本关联，授权与降级、显式 provenance、跨来源授权检索、
+独立禁用/撤销/删除、打开前实时复核、确认打开及元数据 Observation 不泄露正文。
+`cargo test -p thendock-app --test agent_sessions` 使用生产二进制和无真实进程的
+注入测试，验证 `agents status|sync`、幂等加密导入、搜索与只读预览。
+
+本轮合成夹具版本：适配器 `0.1.0`；Codex/Claude 合成 JSONL；Cursor
+`thendock.cursor.sessions.v1`（`schema_version=1`）；ChatGPT 合成导出
+`mapping/create_time`。打开命令语法另于 2026-12-21 对照本机
+`codex-cli 0.172.0` 与 `Claude Code 2.1.138` 的 `--help` 核对，但没有启动
+真实会话。
 
 ## 未实测限制
 
 - 未读取本机真实 Codex、Claude Code、Cursor 或 ChatGPT 数据；真实安装版本、历史格式变化与导出权限需要在授权环境中逐项验证。
-- 真实桌面打开器未接入；测试只验证确认门闸和“不重放动作”契约，不能替代对各应用入口的实际验收。
+- 受控打开器已接入，但自动测试使用注入的假 launcher；真实终端窗口、应用版本
+  兼容和逐应用定位仍须在获准的专用桌面环境验收。
 - `ChatGptWebAdapter` 不访问网页、Cookies 或非公开接口；没有授权导出时明确返回未配置/不支持。

@@ -14,6 +14,8 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Settings](settings.md): theme selection and reload.
 - [Privacy](privacy.md): pause controls and negative capture checks.
 - [Restore](restore.md): preview boundaries; no external launches.
+- [AI agent sessions](agent-sessions.md): four-source synthetic metadata sync,
+  per-source access, version evidence and preview-first reopen boundaries.
 - [Authorization and audit](authorization.md): production CLI/MCP/UI grants,
   confirmations, revocation, prompt safety and metadata-only audit evidence.
 

@@ -7,10 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
 use serde_json::json;
+use thendock_agent_adapters::{AgentSource, CapabilityMatrixEntry, RefreshReport};
 use thendock_capture::CaptureStatus;
 use thendock_core::{
-    BlobStore, Clock, ContextStore, CoreError, CoreResult, PermissionScope, Principal,
-    PrincipalKind, RecordingState, RetentionPolicy, StoreStats, SystemClock,
+    BlobStore, Clock, ContextStore, CoreError, CoreResult, ImportReport, PermissionScope,
+    Principal, PrincipalKind, RecordingState, RetentionPolicy, StoreStats, SyntheticScene,
+    SystemClock,
 };
 use thendock_mcp::{
     ApplicationService, AuditLog as McpAuditLog, GrantStore, JsonlAuditLog, McpServer,
@@ -212,6 +214,82 @@ impl AppRuntime {
 
     pub fn restore_adapter_ids(&self) -> &[String] {
         &self.adapters.restore_adapter_ids
+    }
+
+    pub fn refresh_agent_sources(&self) -> RefreshReport {
+        self.adapters
+            .agent_registry
+            .lock()
+            .expect("agent registry lock poisoned")
+            .refresh()
+    }
+
+    pub fn agent_capability_matrix(&self) -> Vec<CapabilityMatrixEntry> {
+        self.adapters
+            .agent_registry
+            .lock()
+            .expect("agent registry lock poisoned")
+            .capability_matrix()
+    }
+
+    pub fn sync_agent_observations(
+        &self,
+        device_id: &str,
+    ) -> CoreResult<(RefreshReport, ImportReport)> {
+        let (refresh, observations) = {
+            let mut registry = self
+                .adapters
+                .agent_registry
+                .lock()
+                .map_err(|_| CoreError::Unavailable("agent_registry_lock_poisoned".into()))?;
+            let refresh = registry.refresh();
+            let observations = registry.observations(device_id, self.clock.now());
+            (refresh, observations)
+        };
+        let report = self.store.import_scene(&SyntheticScene {
+            schema_version: 1,
+            observations,
+            snapshots: Vec::new(),
+            visual_evidence: Vec::new(),
+            gaps: Vec::new(),
+        })?;
+        Ok((refresh, report))
+    }
+
+    pub fn disable_agent_source(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry
+            .lock()
+            .map_err(|_| CoreError::Unavailable("agent_registry_lock_poisoned".into()))?
+            .disable_source(source)?;
+        self.adapters.agent_restore.invalidate_source(source);
+        Ok(())
+    }
+
+    pub fn enable_agent_source(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry
+            .lock()
+            .map_err(|_| CoreError::Unavailable("agent_registry_lock_poisoned".into()))?
+            .enable_source(source)
+    }
+
+    pub fn revoke_agent_source(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry
+            .lock()
+            .map_err(|_| CoreError::Unavailable("agent_registry_lock_poisoned".into()))?
+            .revoke_source(source)?;
+        self.adapters.agent_restore.invalidate_source(source);
+        Ok(())
+    }
+
+    pub fn clear_agent_source_revocation(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry
+            .lock()
+            .map_err(|_| CoreError::Unavailable("agent_registry_lock_poisoned".into()))?
+            .clear_revocation(source)
     }
 
     pub fn capture_assembled(&self) -> bool {
