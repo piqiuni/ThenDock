@@ -1342,6 +1342,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "thendock-mcp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thendock-core",
+ "thiserror",
+]
+
+[[package]]
 name = "thendock-privacy"
 version = "0.1.0"
 dependencies = [
