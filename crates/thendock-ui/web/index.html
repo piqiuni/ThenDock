@@ -147,6 +147,12 @@
       <button id="tray-pause" class="text-button" type="button" title="切换托盘暂停">暂停</button>
     </div>
   </footer>
+  <section id="window-closed" class="window-closed" aria-labelledby="window-closed-title" hidden>
+    <div class="window-closed-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 5h14v5H5zM5 14h8v5H5zM16 14h3v5h-3z"/></svg></div>
+    <h2 id="window-closed-title">界面已关闭</h2>
+    <p>ThenDock 仍在系统托盘运行，记录状态以托盘菜单为准。</p>
+    <button id="reopen-window" class="text-button primary" type="button">重新打开界面</button>
+  </section>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/app.js" defer></script>
 </body>

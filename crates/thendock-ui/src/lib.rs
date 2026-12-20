@@ -21,7 +21,7 @@ pub use hotkey::{
 };
 pub use lifecycle::{
     RecordingConsentState, ResolvedTheme, ThemePreference, TrayControl, TrayRuntime, TrayStatus,
-    UiLifecycle,
+    UiLifecycle, WindowClosePolicy,
 };
 pub use ocr::{
     DisabledOcr, OcrAction, OcrEngine, OcrIndexStore, OcrPhase, OcrProgress, OcrService, OcrStatus,

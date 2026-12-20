@@ -9,8 +9,8 @@ use thendock_core::{AgentGrant, CoreResult};
 use thendock_ui::{
     canonical_evidence_path, DisabledOcr, EvidenceDetail, MemoryBlobStore, MemoryContextStore,
     ResolvedTheme, SessionSnapshot, ThemePreference, TimelineResult, TrayControl, UiLifecycle,
-    UiServer, UiServerConfig, UiServerOptions, UiService, UiSettingsStore, APP_JS, INDEX_HTML,
-    STYLES_CSS,
+    UiServer, UiServerConfig, UiServerOptions, UiService, UiSettingsStore, WindowClosePolicy,
+    APP_JS, INDEX_HTML, STYLES_CSS,
 };
 
 #[derive(Default)]
@@ -51,6 +51,8 @@ fn static_assets_expose_theme_filters_ocr_and_lifecycle_controls() {
     assert!(INDEX_HTML.contains("data-granularity=\"hour\""));
     assert!(INDEX_HTML.contains("id=\"ocr-toggle\""));
     assert!(INDEX_HTML.contains("id=\"close-window\""));
+    assert!(INDEX_HTML.contains("id=\"window-closed\""));
+    assert!(INDEX_HTML.contains("id=\"reopen-window\""));
     assert!(STYLES_CSS.contains("prefers-color-scheme: dark"));
     assert!(STYLES_CSS.contains(":root[data-theme=\"dark\"]"));
     assert!(STYLES_CSS.contains(":root[data-theme=\"light\"]"));
@@ -59,6 +61,8 @@ fn static_assets_expose_theme_filters_ocr_and_lifecycle_controls() {
     assert!(APP_JS.contains("/api/ocr"));
     assert!(APP_JS.contains("/api/theme"));
     assert!(APP_JS.contains("/api/window/close"));
+    assert!(APP_JS.contains("window-closed"));
+    assert!(APP_JS.contains("reopen-window"));
 }
 
 #[test]
@@ -142,6 +146,9 @@ async fn closing_window_exits_ui_server_while_tray_runtime_continues() {
         .await
         .expect("close json");
     assert_eq!(closing["closing"], true);
+    assert_eq!(closing["window_closed"], true);
+    assert_eq!(closing["server_stopping"], true);
+    assert_eq!(closing["background_running"], false);
     assert_eq!(closing["tray"]["running"], true);
     let server_result = tokio::time::timeout(Duration::from_secs(4), join)
         .await
@@ -156,6 +163,82 @@ async fn closing_window_exits_ui_server_while_tray_runtime_continues() {
         tray.status().paused,
         "tray must keep operating after UI exits"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_window_close_keeps_background_server_and_controller_alive() {
+    let control = Arc::new(SharedTrayControl {
+        paused: AtomicBool::new(false),
+        updates: AtomicUsize::new(0),
+    });
+    let lifecycle = Arc::new(UiLifecycle::with_control_and_window_close_policy(
+        control.clone(),
+        WindowClosePolicy::KeepServerRunning,
+    ));
+    let service = UiService::new(
+        Arc::new(MemoryContextStore::demo()),
+        Arc::new(MemoryBlobStore::demo()),
+        Arc::new(DisabledOcr),
+        lifecycle.clone(),
+    );
+    let server = UiServer::bind(service, UiServerConfig::default())
+        .await
+        .expect("bind detached server");
+    let base = format!("http://{}", server.local_addr().expect("local address"));
+    let join = tokio::spawn(server.run());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("http client");
+
+    let closing: serde_json::Value = client
+        .post(format!("{base}/api/window/close"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("close response")
+        .error_for_status()
+        .expect("close status")
+        .json()
+        .await
+        .expect("close json");
+    assert_eq!(closing["window_closed"], true);
+    assert_eq!(closing["server_stopping"], false);
+    assert_eq!(closing["background_running"], true);
+    assert_eq!(closing["tray"]["running"], true);
+    assert!(!join.is_finished());
+    assert!(!lifecycle.is_closed());
+
+    let health = client
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .expect("health after detached close")
+        .error_for_status()
+        .expect("health status");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    let paused: serde_json::Value = client
+        .post(format!("{base}/api/tray"))
+        .json(&serde_json::json!({"paused": true}))
+        .send()
+        .await
+        .expect("tray pause")
+        .error_for_status()
+        .expect("tray pause status")
+        .json()
+        .await
+        .expect("tray pause json");
+    assert_eq!(paused["paused"], true);
+    assert!(control.paused.load(Ordering::SeqCst));
+    assert_eq!(control.updates.load(Ordering::SeqCst), 1);
+
+    lifecycle.request_close();
+    let result = tokio::time::timeout(Duration::from_secs(4), join)
+        .await
+        .expect("detached server should exit on host shutdown")
+        .expect("server task");
+    assert!(result.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

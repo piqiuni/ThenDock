@@ -16,6 +16,12 @@ pub trait TrayControl: Send + Sync {
     fn paused(&self) -> CoreResult<bool>;
     fn set_paused(&self, paused: bool) -> CoreResult<()>;
 
+    fn pause_for(&self, _duration: std::time::Duration) -> CoreResult<()> {
+        Err(CoreError::Unavailable(
+            "timed_pause_control_unavailable".into(),
+        ))
+    }
+
     /// Existing pause-only controls remain valid and represent an already
     /// consented process. Production controls override all three methods.
     fn consent(&self) -> CoreResult<RecordingConsentState> {
@@ -59,6 +65,13 @@ pub enum ThemePreference {
 pub enum ResolvedTheme {
     Light,
     Dark,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowClosePolicy {
+    #[default]
+    StopServer,
+    KeepServerRunning,
 }
 
 impl ThemePreference {
@@ -179,20 +192,39 @@ pub struct UiLifecycle {
     tray: Arc<TrayRuntime>,
     shutdown: watch::Sender<bool>,
     closed: AtomicBool,
+    window_close_policy: WindowClosePolicy,
 }
 
 impl UiLifecycle {
     pub fn new(tray: Arc<TrayRuntime>) -> Self {
+        Self::with_window_close_policy(tray, WindowClosePolicy::StopServer)
+    }
+
+    fn with_window_close_policy(
+        tray: Arc<TrayRuntime>,
+        window_close_policy: WindowClosePolicy,
+    ) -> Self {
         let (shutdown, _) = watch::channel(false);
         Self {
             tray,
             shutdown,
             closed: AtomicBool::new(false),
+            window_close_policy,
         }
     }
 
     pub fn with_control(control: Arc<dyn TrayControl>) -> Self {
         Self::new(Arc::new(TrayRuntime::with_control(control)))
+    }
+
+    pub fn with_control_and_window_close_policy(
+        control: Arc<dyn TrayControl>,
+        window_close_policy: WindowClosePolicy,
+    ) -> Self {
+        Self::with_window_close_policy(
+            Arc::new(TrayRuntime::with_control(control)),
+            window_close_policy,
+        )
     }
 
     pub fn tray(&self) -> Arc<TrayRuntime> {
@@ -203,6 +235,12 @@ impl UiLifecycle {
         if !self.closed.swap(true, Ordering::SeqCst) {
             let _ = self.shutdown.send(true);
         }
+    }
+
+    /// In detached mode the HTTP server and background controller remain alive
+    /// until the host requests shutdown.
+    pub fn window_close_stops_server(&self) -> bool {
+        self.window_close_policy == WindowClosePolicy::StopServer
     }
 
     pub fn is_closed(&self) -> bool {

@@ -15,6 +15,7 @@ mod keyring;
 pub mod runtime;
 mod runtime_support;
 pub mod scheduler;
+mod tray;
 mod ui_preferences;
 
 pub use config::{AppConfig, KeySource};
