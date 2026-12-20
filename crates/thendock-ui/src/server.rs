@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -28,6 +28,7 @@ use crate::{
     demo::{MemoryBlobStore, MemoryContextStore},
     lifecycle::{ThemePreference, TrayStatus, UiLifecycle},
     ocr::{OcrAction, OcrService, OcrStatus, OcrStatusProvider, SyntheticOcrEngine},
+    settings::UiSettingsStore,
     timeline::{
         build_timeline, EvidenceValidity, TimelineItemKind, TimelineRequest, TimelineResult,
     },
@@ -94,7 +95,8 @@ pub struct UiService {
     clock: Arc<dyn Clock>,
     lifecycle: Arc<UiLifecycle>,
     options: UiServerOptions,
-    theme: ThemePreference,
+    theme: Arc<RwLock<ThemePreference>>,
+    settings_store: Option<Arc<dyn UiSettingsStore>>,
     application: Option<Arc<ApplicationService>>,
     principal: Option<Principal>,
     health: Option<Arc<dyn UiHealthProvider>>,
@@ -118,7 +120,8 @@ impl UiService {
             clock: Arc::new(SystemClock),
             lifecycle,
             options: UiServerOptions::default(),
-            theme: ThemePreference::System,
+            theme: Arc::new(RwLock::new(ThemePreference::System)),
+            settings_store: None,
             application: None,
             principal: None,
             health: None,
@@ -147,9 +150,46 @@ impl UiService {
         self
     }
 
-    pub fn with_theme(mut self, theme: ThemePreference) -> Self {
-        self.theme = theme;
+    pub fn with_theme(self, theme: ThemePreference) -> Self {
+        self.replace_theme(theme);
         self
+    }
+
+    pub fn with_settings_store(mut self, store: Arc<dyn UiSettingsStore>) -> Self {
+        self.settings_store = Some(store);
+        self
+    }
+
+    pub fn theme(&self) -> ThemePreference {
+        *self
+            .theme
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_theme_for_current(&self, theme: ThemePreference) -> CoreResult<ThemePreference> {
+        let grant = self.current_grant()?;
+        if !grant.allows(PermissionScope::Manage, self.clock.now()) {
+            return Err(CoreError::PermissionDenied(
+                "manage permission is required to change theme".to_owned(),
+            ));
+        }
+        let mut current = self
+            .theme
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(store) = self.settings_store.as_ref() {
+            store.save_theme(theme)?;
+        }
+        *current = theme;
+        Ok(theme)
+    }
+
+    fn replace_theme(&self, theme: ThemePreference) {
+        *self
+            .theme
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = theme;
     }
 
     pub fn with_application(
@@ -559,6 +599,16 @@ struct TrayRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct ThemeRequest {
+    theme: ThemePreference,
+}
+
+#[derive(Debug, Serialize)]
+struct ThemeResponse {
+    theme: ThemePreference,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ConsentDecision {
     Grant,
@@ -622,6 +672,15 @@ async fn health(State(state): State<AppState>) -> Response {
 
 async fn session(State(state): State<AppState>) -> ApiResult<Json<SessionSnapshot>> {
     Ok(Json(state.service.session_snapshot()?))
+}
+
+async fn update_theme(
+    State(state): State<AppState>,
+    Json(request): Json<ThemeRequest>,
+) -> ApiResult<Json<ThemeResponse>> {
+    Ok(Json(ThemeResponse {
+        theme: state.service.set_theme_for_current(request.theme)?,
+    }))
 }
 
 async fn quick_search(
@@ -775,11 +834,8 @@ pub struct UiServer {
 }
 
 impl UiServer {
-    pub async fn bind(
-        mut service: UiService,
-        config: UiServerConfig,
-    ) -> Result<Self, UiServerError> {
-        service.theme = config.theme;
+    pub async fn bind(service: UiService, config: UiServerConfig) -> Result<Self, UiServerError> {
+        service.replace_theme(config.theme);
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
         Ok(Self { listener, service })
     }
@@ -826,6 +882,7 @@ fn build_router(service: UiService) -> Router {
         .route("/styles.css", get(styles_css))
         .route("/healthz", get(health))
         .route("/api/session", get(session))
+        .route("/api/theme", post(update_theme))
         .route("/api/search", get(management_search))
         .route("/api/quick-search", get(quick_search))
         .route("/api/timeline", get(timeline))
@@ -1251,7 +1308,7 @@ impl UiService {
         let reference_at = latest.unwrap_or(now);
         let default_date = reference_at.format("%Y-%m-%d").to_string();
         Ok(SessionSnapshot {
-            theme: self.theme,
+            theme: self.theme(),
             stats,
             ocr: self.ocr.status(),
             tray: self.lifecycle.tray().status(),
