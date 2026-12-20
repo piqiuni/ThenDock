@@ -1,21 +1,83 @@
 # Restore
 
-Preview a historical observation without opening anything.
+Verify preview-first planning, one-shot confirmation and fail-closed application
+identity checks without opening a user browser, editor, Office document or Agent
+session. All automated evidence uses injected launchers/probes and synthetic
+targets in fresh temporary state.
 
 ## Sub-features
-- `denied`, `view-only`, `cancel`.
 
-## How to get to it (user POV)
-Use `thendock preview-restore` with the observation ID. Stop before confirmation.
+- `permission`: preview and confirm require the shared `restore` grant; a
+  confirmation rechecks the current grant, cancels on external revocation and
+  never calls the restore backend after denial.
+- `cancel`: preview and explicit cancellation perform no launch. A cancelled or
+  already-confirmed plan cannot be replayed.
+- `browser`: Chrome and Edge remain separate; matching browser/profile/window is
+  required, existing tabs/windows are reused before launching, positions adapt
+  to current displays and an inspector failure never claims verification.
+- `vscode`: workspace, workspace file, files, profile and editor positions are
+  preserved; matching windows/files are reused; missing or removed files are
+  skipped and a later failure is verified before claiming success.
+- `office`: Word reading position, Excel sheet/cell and PowerPoint slide are
+  passed only after the engine's one-shot confirmation. The engine-normalized
+  plan ID must still resolve the previewed action. Cancellation, a missing
+  document or a changed target never launches content chosen from history.
+- `version-change`: changed or unknown historical metadata is shown as
+  `VersionDiff.changed`; execution opens only the current file and never
+  overwrites or rolls it back.
+- `office-locator`: Windows production construction attempts position readback
+  through a fixed non-interactive PowerShell COM helper attached to the already
+  opened document. It never creates/opens another Office instance or edits
+  content. Unsupported/unverified positions degrade without a success claim.
 
-## Driving it with CLI
-Preconditions: isolated seed. Use the default restricted principal for denial;
-view-only requires a separate synthetic principal with restore permission.
+## Synthetic commands
 
-- **Denied:** `cli('preview-restore','--agent-id','verify','--observation-id','obs-0')`; capture the permission error, not just a nonzero exit.
-- **Preview:** repeat with the authorized test principal. Require a non-executable disposition with a reason for the missing target.
-- **Cancel:** discard the plan without calling `confirm-restore`. Compare process and window inventory before and after preview in an isolated test desktop; no launch or navigation is allowed.
+Run from this checkout with pwsh 7:
+
+```powershell
+$env:CARGO_BUILD_JOBS = "2"
+cargo test --locked -p thendock-restore -- --test-threads=1
+cargo test --locked -p thendock-terminal-office -- --test-threads=1
+cargo test --locked -p thendock-mcp --test restore_permissions -- --test-threads=1
+pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
+```
+
+Key regression names:
+
+- `preview_explains_dispositions_and_cancel_has_no_side_effects`
+- `chrome_and_edge_keep_browser_and_profile_identity_separate`
+- `confirmation_revalidates_target_and_skips_file_removed_after_preview`
+- `restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_ids`
+- `engine_cancel_and_changed_target_never_launch_after_preview`
+- `restore_is_previewed_owned_and_confirmed`
+
+## Real application evidence
+
+The separately authorized Windows procedure and report template are in
+[`docs/RESTORE_WINDOWS_ACCEPTANCE.md`](../../../../docs/RESTORE_WINDOWS_ACCEPTANCE.md).
+Do not run it on a personal configuration. Chrome, Edge, VS Code, Word, Excel
+and PowerPoint real launches and position readback remain `BLOCKED` until that
+profile supplies explicit authorization and observed evidence.
+
+## Recorded results
+
+- `PASS` (synthetic): browser and VS Code engine tests cover identity, reuse,
+  position, version changes, removed targets and confirmation replay.
+- `PASS` (synthetic): Office engine tests confirm Word/Excel/PowerPoint once,
+  preserve position requests, reject replays and skip a target removed after
+  preview.
+- `PASS` (synthetic): the system Office host is tested with a stub; the fixed
+  helper script is parsed and checked not to contain Office creation/open or
+  command evaluation.
+- `PASS`: permission revocation/cancellation through the shared MCP service is
+  covered by the existing production-oriented `restore_permissions` tests.
+- `BLOCKED`: real application versions, dedicated configuration identities and
+  actual Word/Excel/PowerPoint location readback; no application was started.
 
 ## Gotchas
-The default seed lacks an authorized restore principal and positive RestoreTarget.
-Fail any requested positive journey without those fixtures. A denied preview is not a successful restore.
+
+The default A01 search fixtures have no positive RestoreTarget. A denied preview
+is not a successful restore. Never treat an Office preview with
+`locate=Partial` as proof of location; only an independently read-back,
+`verified=true` result in the authorized desktop checklist counts as real
+evidence.

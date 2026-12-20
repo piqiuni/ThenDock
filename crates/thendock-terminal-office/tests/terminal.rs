@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use common::{ts, workspace_dir};
 use thendock_core::{
-    CapabilitySupport, RestoreAdapter, RestoreConfirmation, RestoreDisposition, RestorePlan,
-    RestorePlanItem, RestoreStatus,
+    CapabilitySupport, Observation, RestoreAdapter, RestoreConfirmation, RestoreDisposition,
+    RestorePlan, RestorePlanItem, RestoreStatus,
 };
+use thendock_restore::RestoreEngine;
 use thendock_terminal_office::testing::{FakeAppProbe, FakeFileProbe, FakeProcessLauncher};
 use thendock_terminal_office::{
     build_terminal_observation, execute_confirmed, LaunchRequest, PowerShellAdapter, TerminalApp,
@@ -62,6 +63,36 @@ fn confirmation(plan_id: &str, approved: Vec<String>) -> RestoreConfirmation {
         confirmed_at: ts(),
         second_confirmation: false,
     }
+}
+
+fn run_engine_roundtrip(
+    fixture: &Fixture,
+    adapter: Arc<dyn RestoreAdapter>,
+    observation: Observation,
+) {
+    let engine = RestoreEngine::new(vec![adapter]);
+    let plan = engine.build_plan(&[observation]);
+    assert_eq!(plan.items[0].disposition, RestoreDisposition::Reopenable);
+    assert_eq!(fixture.launcher.call_count(), 0);
+    let confirmation = RestoreConfirmation {
+        plan_id: plan.id.clone(),
+        approved_item_ids: vec![plan.items[0].id.clone()],
+        confirmed_at: chrono::Utc::now(),
+        second_confirmation: false,
+    };
+    let report = engine
+        .confirm(&plan, confirmation)
+        .expect("confirmed launch");
+    assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
+    assert_eq!(fixture.launcher.call_count(), 1);
+    let replay = RestoreConfirmation {
+        plan_id: plan.id.clone(),
+        approved_item_ids: vec![plan.items[0].id.clone()],
+        confirmed_at: chrono::Utc::now(),
+        second_confirmation: false,
+    };
+    assert!(engine.confirm(&plan, replay).is_err());
+    assert_eq!(fixture.launcher.call_count(), 1);
 }
 
 #[test]
@@ -388,4 +419,53 @@ fn credential_like_remote_metadata_is_withheld_and_stays_view_only() {
     assert_eq!(results[0].status, RestoreStatus::Skipped);
     assert!(!serde_json::to_string(&results).unwrap().contains(secret));
     assert_eq!(fixture.launcher.call_count(), 0);
+}
+
+#[test]
+fn restore_engine_confirms_terminal_targets_once_with_normalized_item_ids() {
+    let powershell = Fixture::new();
+    let powershell_cwd = workspace_dir("engine-powershell");
+    let powershell_exe = PathBuf::from(r"C:\Fake\PowerShell\pwsh.exe");
+    powershell.files.insert_dir(powershell_cwd.clone(), None);
+    powershell
+        .apps
+        .insert_installed("powershell", powershell_exe, Some("7.4.6"));
+    let powershell_observation = build_terminal_observation(TerminalObservationSpec::new(
+        "engine-terminal-powershell",
+        "device-synthetic",
+        TerminalApp::PowerShell,
+        powershell_cwd,
+        ts(),
+    ))
+    .unwrap();
+    run_engine_roundtrip(
+        &powershell,
+        Arc::new(powershell.powershell()),
+        powershell_observation,
+    );
+
+    let windows_terminal = Fixture::new();
+    let windows_terminal_cwd = workspace_dir("engine-windows-terminal");
+    let windows_terminal_exe = PathBuf::from(r"C:\Fake\Terminal\wt.exe");
+    windows_terminal
+        .files
+        .insert_dir(windows_terminal_cwd.clone(), None);
+    windows_terminal.apps.insert_installed(
+        "windows-terminal",
+        windows_terminal_exe,
+        Some("1.25.1"),
+    );
+    let windows_terminal_observation = build_terminal_observation(TerminalObservationSpec::new(
+        "engine-terminal-windows-terminal",
+        "device-synthetic",
+        TerminalApp::WindowsTerminal,
+        windows_terminal_cwd,
+        ts(),
+    ))
+    .unwrap();
+    run_engine_roundtrip(
+        &windows_terminal,
+        Arc::new(windows_terminal.windows_terminal()),
+        windows_terminal_observation,
+    );
 }

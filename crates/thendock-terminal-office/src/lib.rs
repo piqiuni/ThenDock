@@ -35,7 +35,7 @@ pub use positions::{
 pub use probe::{AppInfo, AppProbe, FileMetadata, FileProbe, ProbeError};
 pub use restorer::{
     NoOfficePositionRestorer, OfficePositionRequest, OfficePositionRestorer, PositionRestoreError,
-    PositionRestoreOutcome,
+    PositionRestoreOutcome, SystemOfficePositionRestorer,
 };
 pub use system_probe::SystemFileProbe;
 pub use terminal::{PowerShellAdapter, TerminalApp, WindowsTerminalAdapter};

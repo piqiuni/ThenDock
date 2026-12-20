@@ -10,6 +10,7 @@ Issue #8 的终端与 Office 恢复适配器，实现 `thendock-core::RestoreAda
 - 终端适配器只保存工作目录、shell 标识和远程目标元数据，不保存或重放命令、密码、token 等凭据。检测到凭据样式的远程目标时会隐藏该值。
 - 远程目标在预览中固定为 `ViewOnly`；即使被确认，`execute` 也返回 `Skipped`，不会自动重连或启动本地 shell。
 - Office 只向应用传递当前文档路径，不写入、不覆盖、不回滚。版本不一致或无法核对时仍默认打开当前版本，并在 `VersionDiff` 中说明。
+- Windows 系统的 Office 位置恢复只附着到刚打开且路径已确认的运行中实例；它从不创建第二个 Office 应用、打开第二份文档或修改正文。成功只在页码、表/单元格或幻灯片可独立读回时标记 `verified=true`。
 - 取消（未确认）或计划 ID 不匹配时不会调用任何 launcher。
 
 ## 适配器与目标格式
@@ -48,9 +49,9 @@ Office 位置放在 `restore_target.position`（也兼容 `metadata` / `payload`
 |---|---|---|---|---|---|
 | PowerShell | Supported | Supported | Supported | Supported | 本地目录打开；含远程目标时该项降级为 ViewOnly |
 | Windows Terminal | Supported | Supported | Supported | Supported | `wt.exe -d <cwd>`；含远程目标时该项降级为 ViewOnly |
-| Word | Supported | Partial | Supported | 由 restorer 决定 | 默认 `Unsupported`（降级）；注入接口后可 Supported/Partial |
-| Excel | Supported | Partial | Supported | 由 restorer 决定 | 验证工作簿存在与 sheet/cell 语法；真实定位取决于 restorer |
-| PowerPoint | Supported | Partial | Supported | 由 restorer 决定 | 验证演示文稿存在与 slide 元数据；真实定位取决于 restorer |
+| Word | Supported | Partial | Supported | 由 restorer 决定 | Windows `SystemOfficePositionRestorer` 为 Partial；未通过实机验收前不声明 Supported |
+| Excel | Supported | Partial | Supported | 由 restorer 决定 | 验证工作簿存在与 sheet/cell 语法并尝试读回当前 sheet/cell；真实结果取决于实例与授权验收 |
+| PowerPoint | Supported | Partial | Supported | 由 restorer 决定 | 验证演示文稿存在与 slide 元数据并尝试读回当前页码；真实结果取决于实例与授权验收 |
 
 `locate=Unsupported/Unknown/ViewOnly` 时，预览会给出 `Degraded:` 原因，执行后仍可打开当前文档但 `verified=false`。若 restorer 执行失败，结果为 `Failed`、`verified=false`，消息明确标记 `Partial restore`；若 restorer 返回未经验证的结果，也不会声称位置已验证。
 
@@ -62,8 +63,8 @@ Office 位置放在 `restore_target.position`（也兼容 `metadata` / `payload`
   - Windows Terminal `1.25.2611.9001`
   - Word / Excel / PowerPoint `16.0.17932.21222`
   - 版本来源均为 `windows_file_version`。这些版本是可变的观测值，可用同一命令重新探测。
-- 真实应用启动与位置恢复（待人工/实机验证）：自动测试未打开真实终端窗口、Word、Excel 或 PowerPoint 文档。Office 默认使用 `NoOfficePositionRestorer`，因此当前版本如实声明 `locate=Unsupported`；真实 COM/UI Automation 定位接口仍未实现/验收。
-- 真实 Office 的工作簿内 sheet/cell 是否存在、阅读位置坐标以及 slide 是否可跳转，只有在接入并实测位置恢复接口后才能声称验证通过；当前预览仅验证文件、版本、位置结构和能力降级。
+- 真实应用启动与位置恢复（待人工/实机验证）：自动测试未打开真实终端窗口、Word、Excel 或 PowerPoint 文档。Windows 生产构造器接入 `SystemOfficePositionRestorer`，能力仍保守声明为 `Partial`；它使用固定、非交互的 Windows PowerShell COM 辅助脚本，通过 `GetActiveObject` 附着已打开文档并尝试设置/读回位置，不创建 Office 实例、不打开新文档、不修改正文，路径和位置只经环境变量传入固定脚本，不经字符串拼接。
+- 真实 Office 的工作簿内 sheet/cell 是否存在、阅读位置坐标以及 slide 是否可跳转，仍需按获准的专用桌面步骤实测；测试仅证明固定脚本不含创建/打开/命令执行、注入式 host 契约、计划确认、取消、缺失目标和版本/位置降级。
 
 ## 快速用法
 
@@ -73,9 +74,9 @@ use std::sync::Arc;
 use chrono::Utc;
 use thendock_core::{RestoreAdapter, RestoreConfirmation};
 use thendock_terminal_office::{
-    build_terminal_observation, execute_confirmed, preview_plan, NoOfficePositionRestorer,
-    PowerShellAdapter, SystemAppProbe, SystemFileProbe, SystemProcessLauncher, TerminalApp,
-    TerminalObservationSpec, WordAdapter,
+    build_terminal_observation, execute_confirmed, preview_plan, PowerShellAdapter,
+    SystemAppProbe, SystemFileProbe, SystemOfficePositionRestorer, SystemProcessLauncher,
+    TerminalApp, TerminalObservationSpec, WordAdapter,
 };
 
 let launcher = Arc::new(SystemProcessLauncher);
@@ -86,7 +87,7 @@ let word = WordAdapter::new(
     launcher.clone(),
     files.clone(),
     apps.clone(),
-    Arc::new(NoOfficePositionRestorer),
+    Arc::new(SystemOfficePositionRestorer::new()),
 );
 let adapters: Vec<Box<dyn RestoreAdapter>> = vec![
     Box::new(powershell),
@@ -133,7 +134,7 @@ let results = execute_confirmed(&plan, &confirmation, &adapters);
 
 ## 已知限制
 
-- 未实现真实 Office COM / UI Automation restorer；它通过 `OfficePositionRestorer` trait 保留扩展点，默认安全降级。
+- Windows COM 位置恢复是保守的最佳努力实现：仅附着已经运行且完整路径匹配的 Office 实例；受保护视图、多个未注册实例、没有可用 Windows PowerShell、组合 Word 位置或无法读回目标时返回未验证/降级，不会创建第二个应用或修改文档。截至本任务，真实 Office 启动与位置读回仍为 `BLOCKED`。
 - `SystemFileProbe` 默认不读取文档内容计算 hash；需要 hash 场景可注入带 `content_hash` 的 `FileProbe` 实现。
 - Windows Terminal 的 `wt.exe` 若只暴露 0.0.0.0 的执行别名版本，视为未知版本。
 - `verify` 返回适配器记录的执行/核验结果，不启动或修改真实应用来重复核验。
