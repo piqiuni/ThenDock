@@ -694,7 +694,13 @@ fn native_inspection_timeout_degrades_one_item_without_failing_the_next() {
             )]),
         )],
     }));
-    let fast_inspector = Arc::new(NativeBrowserInspector::new(fast_backend.clone(), TIMEOUT));
+    // The slow item intentionally exercises the 40 ms timeout. The healthy
+    // next item must not inherit that tiny budget and time out under parallel
+    // workspace test scheduling.
+    let fast_inspector = Arc::new(NativeBrowserInspector::new(
+        fast_backend.clone(),
+        Duration::from_secs(1),
+    ));
     let launcher = Arc::new(RecordingLauncher::default());
     let chrome = Arc::new(BrowserAdapter::chrome(
         launcher.clone(),
