@@ -36,6 +36,7 @@ impl RecordingStatus {
 
 struct Inner {
     status: RecordingStatus,
+    capture_consent_granted: bool,
     next_subscription: SubscriptionId,
     callbacks: BTreeMap<SubscriptionId, Callback>,
 }
@@ -55,6 +56,29 @@ impl RecordingController {
     }
 
     pub fn with_initial_state(clock: Arc<dyn Clock>, state: RecordingState) -> Self {
+        Self::with_capture_consent(clock, state, true)
+    }
+
+    /// Production constructor for an unrecorded or refused privacy decision.
+    /// The controller starts paused and rejects every resume, including timed
+    /// pause expiry, until `grant_capture_consent` is called explicitly.
+    pub fn with_clock_and_capture_consent(
+        clock: Arc<dyn Clock>,
+        capture_consent_granted: bool,
+    ) -> Self {
+        let state = if capture_consent_granted {
+            RecordingState::Active
+        } else {
+            RecordingState::Paused
+        };
+        Self::with_capture_consent(clock, state, capture_consent_granted)
+    }
+
+    fn with_capture_consent(
+        clock: Arc<dyn Clock>,
+        state: RecordingState,
+        capture_consent_granted: bool,
+    ) -> Self {
         let pause_mode = if state == RecordingState::Paused {
             PauseMode::Manual
         } else {
@@ -64,6 +88,7 @@ impl RecordingController {
             clock,
             inner: Mutex::new(Inner {
                 status: RecordingStatus::new(state, pause_mode, None),
+                capture_consent_granted,
                 next_subscription: 1,
                 callbacks: BTreeMap::new(),
             }),
@@ -89,7 +114,11 @@ impl RecordingController {
             let expired = inner.status.pause_mode == PauseMode::Timed
                 && inner.status.pause_until.is_some_and(|until| until <= now);
             if expired {
-                inner.status = RecordingStatus::new(RecordingState::Active, PauseMode::None, None);
+                inner.status = if inner.capture_consent_granted {
+                    RecordingStatus::new(RecordingState::Active, PauseMode::None, None)
+                } else {
+                    RecordingStatus::new(RecordingState::Paused, PauseMode::Manual, None)
+                };
                 let status = inner.status.clone();
                 let callbacks: Vec<Callback> = inner.callbacks.values().cloned().collect();
                 (status, Some(callbacks))
@@ -113,6 +142,10 @@ impl RecordingController {
 
     pub fn can_capture(&self) -> CoreResult<bool> {
         Ok(self.status()?.state == RecordingState::Active)
+    }
+
+    pub fn capture_consent_granted(&self) -> CoreResult<bool> {
+        Ok(self.inner_guard()?.capture_consent_granted)
     }
 
     pub fn ensure_capture_allowed(&self) -> CoreResult<()> {
@@ -170,15 +203,71 @@ impl RecordingController {
     }
 
     pub fn resume_manual(&self) -> CoreResult<RecordingStatus> {
-        self.transition(RecordingStatus::new(
-            RecordingState::Active,
-            PauseMode::None,
-            None,
-        ))
+        self.refresh_due()?;
+        let (changed, callbacks) = {
+            let mut inner = self.inner_guard()?;
+            if !inner.capture_consent_granted {
+                return Err(CoreError::PermissionDenied(
+                    "recording_consent_required".into(),
+                ));
+            }
+            let next = RecordingStatus::new(RecordingState::Active, PauseMode::None, None);
+            if inner.status == next {
+                return Ok(inner.status.clone());
+            }
+            inner.status = next;
+            let status = inner.status.clone();
+            let callbacks: Vec<Callback> = inner.callbacks.values().cloned().collect();
+            (status, callbacks)
+        };
+        Self::notify(callbacks, &changed);
+        Ok(changed)
     }
 
     pub fn resume(&self) -> CoreResult<RecordingStatus> {
         self.resume_manual()
+    }
+
+    pub fn grant_capture_consent(&self) -> CoreResult<RecordingStatus> {
+        self.refresh_due()?;
+        let (changed, callbacks) = {
+            let mut inner = self.inner_guard()?;
+            if inner.capture_consent_granted {
+                return Ok(inner.status.clone());
+            }
+            inner.capture_consent_granted = true;
+            if inner.status.state != RecordingState::Paused {
+                return Ok(inner.status.clone());
+            }
+            let next = RecordingStatus::new(RecordingState::Active, PauseMode::None, None);
+            if inner.status == next {
+                return Ok(inner.status.clone());
+            }
+            inner.status = next;
+            let status = inner.status.clone();
+            let callbacks: Vec<Callback> = inner.callbacks.values().cloned().collect();
+            (status, callbacks)
+        };
+        Self::notify(callbacks, &changed);
+        Ok(changed)
+    }
+
+    pub fn revoke_capture_consent(&self) -> CoreResult<RecordingStatus> {
+        self.refresh_due()?;
+        let (changed, callbacks) = {
+            let mut inner = self.inner_guard()?;
+            inner.capture_consent_granted = false;
+            let next = RecordingStatus::new(RecordingState::Paused, PauseMode::Manual, None);
+            if inner.status == next {
+                return Ok(inner.status.clone());
+            }
+            inner.status = next;
+            let status = inner.status.clone();
+            let callbacks: Vec<Callback> = inner.callbacks.values().cloned().collect();
+            (status, callbacks)
+        };
+        Self::notify(callbacks, &changed);
+        Ok(changed)
     }
 
     pub fn mark_locked(&self) -> CoreResult<RecordingStatus> {
