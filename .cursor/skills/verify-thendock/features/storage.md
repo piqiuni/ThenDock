@@ -5,7 +5,8 @@ reconciliation with synthetic records in temporary directories.
 
 ## Sub-features
 
-- `migration`, `retention`, `manual-delete`, `orphan-reconcile`, `restart`.
+- `migration`, `retention`, `manual-delete`, `orphan-reconcile`, `restart`,
+  `atomic-replace-contention`.
 
 ## Preconditions
 
@@ -45,6 +46,22 @@ Set `CARGO_BUILD_JOBS=2` while Alpha workers compile concurrently.
   Require one test to pass. The first delete fails after only unreferenced IDs
   are attempted; retry recomputes the inventory, deletes the remaining orphans
   and leaves every referenced key untouched.
+- **Windows atomic replacement:** run
+  `cargo test --locked -p thendock-privacy --lib fsutil::tests -- --nocapture`.
+  Require all tests to pass. The deterministic policy tests cover transient
+  access-denied, sharing-violation and lock-violation retries, immediate failure
+  for non-retryable errors, and bounded exhaustion. The real Windows file test
+  holds the destination without delete sharing, requires the original bytes and
+  unique temporary-file cleanup to remain intact, then succeeds after release.
+- **Concurrent consent transitions:** run
+  `cargo test --locked -p thendock-app --lib runtime::tests::concurrent_consent_reads_and_many_transitions_never_fail_or_corrupt -- --exact --nocapture`
+  repeatedly. Require every round to pass. Two independent production
+  `AppRuntime` objects share one real encrypted consent file while two readers
+  continuously snapshot it and the writer performs 64 alternating explicit
+  transitions plus a final denial. Every successful save must be immediately
+  visible with a new transition identifier; readers must never observe unknown,
+  torn, fabricated or regressed state, and the final scheduler counts must stop
+  increasing.
 - **Storage benchmark:** run
   `cargo test --locked -p thendock-app --release --test encrypted_store_benchmark -- --ignored --nocapture --test-threads=1`.
   This synthetic metadata benchmark reports record counts, database bytes,
@@ -55,6 +72,7 @@ Set `CARGO_BUILD_JOBS=2` while Alpha workers compile concurrently.
 
 PowerShell must be version 7. Migration and cleanup tests are synthetic only.
 They do not replace real disk failure injection, power loss, backup restore,
-physical secure erasure, multi-process contention or authorized Windows
-acceptance. A benchmark must never be reported as the 200 MB / CPU / eight-hour
-capture budget result.
+physical secure erasure or authorized Windows acceptance. The contention test
+uses two independent runtimes and real Windows file replacement, but does not
+replace a crash/power-loss harness or clean-machine measurement. A benchmark
+must never be reported as the 200 MB / CPU / eight-hour capture budget result.

@@ -958,7 +958,7 @@ fn unknown_capabilities() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use chrono::{TimeZone, Utc};
     use thendock_capture::{CaptureContext, CaptureOutcome, CaptureStatus};
@@ -1051,6 +1051,14 @@ mod tests {
         runtime: &mut AppRuntime,
         capture_tick_interval: Duration,
     ) -> Arc<Counts> {
+        install_test_scheduler_with_poll(runtime, capture_tick_interval, Duration::from_millis(5))
+    }
+
+    fn install_test_scheduler_with_poll(
+        runtime: &mut AppRuntime,
+        capture_tick_interval: Duration,
+        supervisor_poll_interval: Duration,
+    ) -> Arc<Counts> {
         let counts = Arc::new(Counts::default());
         let activity_state = counts.clone();
         let activity_factory: ActivityFactory = Arc::new(move || {
@@ -1073,7 +1081,7 @@ mod tests {
                 capture_tick_interval,
                 retention_purge_interval: Duration::from_secs(3600),
                 activity_retry_interval: Duration::from_secs(60),
-                supervisor_poll_interval: Duration::from_millis(5),
+                supervisor_poll_interval,
             },
             runtime.clock.clone(),
             runtime.recording.clone(),
@@ -1347,6 +1355,154 @@ mod tests {
         assert_eq!(restarted_counts.capture_creates.load(Ordering::SeqCst), 0);
         assert_eq!(restarted_counts.capture_ticks.load(Ordering::SeqCst), 0);
         restarted.stop_runtime().expect("stop restarted scheduler");
+    }
+
+    #[test]
+    fn concurrent_consent_reads_and_many_transitions_never_fail_or_corrupt() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-consent-contention-passphrase", true);
+        let mut primary = AppRuntime::open(config.clone()).expect("open primary runtime");
+        let counts = install_test_scheduler_with_poll(
+            &mut primary,
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+        );
+        let external = AppRuntime::open(config.clone()).expect("open external runtime");
+        let scheduler = primary.scheduler();
+        external
+            .grant_recording_consent()
+            .expect("seed consented state before contention");
+        let mut saved_states = vec![external.consent_store.snapshot()];
+        scheduler
+            .start()
+            .expect("start consent reconcile scheduler");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let store = primary.consent_store.clone();
+            let stop = stop.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut reads = 0_usize;
+                let mut snapshots = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let snapshot = store.snapshot();
+                    reads += 1;
+                    snapshots.push(snapshot);
+                    std::thread::yield_now();
+                }
+                (reads, snapshots)
+            }));
+        }
+
+        let mut write_error = None;
+        for transition in 0..64_u32 {
+            let expected = if transition % 2 == 0 {
+                RecordingConsentState::Denied
+            } else {
+                RecordingConsentState::Granted
+            };
+            let result = if expected == RecordingConsentState::Denied {
+                external.decline_recording_consent()
+            } else {
+                external.grant_recording_consent()
+            }
+            .map(|_| ());
+            if let Err(error) = result {
+                write_error = Some(format!("transition {transition}: {error:#}"));
+                break;
+            }
+            let saved = external.consent_store.snapshot();
+            if saved.state != expected
+                || saved.transition_id == saved_states.last().unwrap().transition_id
+            {
+                write_error = Some(format!(
+                    "transition {transition} was not durably visible: {saved:?}"
+                ));
+                break;
+            }
+            saved_states.push(saved);
+        }
+        if write_error.is_none() {
+            if let Err(error) = external.decline_recording_consent() {
+                write_error = Some(format!("final decline: {error:#}"));
+            } else {
+                let saved = external.consent_store.snapshot();
+                if saved.state != RecordingConsentState::Denied
+                    || saved.transition_id == saved_states.last().unwrap().transition_id
+                {
+                    write_error = Some(format!("final decline was not visible: {saved:?}"));
+                } else {
+                    saved_states.push(saved);
+                }
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        let mut total_reads = 0_usize;
+        let mut reader_histories = Vec::new();
+        for reader in readers {
+            let (reads, snapshots) = reader.join().expect("consent reader thread");
+            total_reads += reads;
+            reader_histories.push(snapshots);
+        }
+
+        assert!(
+            write_error.is_none(),
+            "consent write failed: {write_error:?}"
+        );
+        let state_indices: std::collections::HashMap<&str, usize> = saved_states
+            .iter()
+            .enumerate()
+            .map(|(index, snapshot)| (snapshot.transition_id.as_str(), index))
+            .collect();
+        for snapshots in reader_histories {
+            let mut last_seen = 0_usize;
+            for snapshot in snapshots {
+                assert_ne!(
+                    snapshot.state,
+                    RecordingConsentState::Unknown,
+                    "reader observed an unreadable or corrupt consent record"
+                );
+                let index = *state_indices
+                    .get(snapshot.transition_id.as_str())
+                    .unwrap_or_else(|| {
+                        panic!("reader observed a transition that was never saved: {snapshot:?}")
+                    });
+                assert_eq!(snapshot.state, saved_states[index].state);
+                assert!(
+                    index >= last_seen,
+                    "reader state regressed from transition {last_seen} to {index}"
+                );
+                last_seen = index;
+            }
+        }
+        assert!(
+            total_reads >= 100,
+            "stress test did not produce enough concurrent reads"
+        );
+
+        wait_for_condition("stress final consent stops tasks", || {
+            let status = scheduler.status();
+            !status.activity.live && !status.capture.live
+        });
+        let final_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        let final_runs = scheduler.status().capture.runs;
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), final_ticks);
+        assert_eq!(scheduler.status().capture.runs, final_runs);
+
+        let external_final = external.consent_store.snapshot();
+        let primary_final = primary.consent_store.snapshot();
+        assert_eq!(external_final.state, RecordingConsentState::Denied);
+        assert_eq!(primary_final, external_final);
+        let restarted = AppRuntime::open(config).expect("reopen after contention");
+        assert_eq!(restarted.recording_consent(), RecordingConsentState::Denied);
+        assert_eq!(
+            restarted.recording().state().unwrap(),
+            RecordingState::Paused
+        );
+        scheduler.stop().expect("stop stress scheduler");
     }
 
     #[test]

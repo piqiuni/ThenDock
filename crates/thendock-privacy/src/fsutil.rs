@@ -2,6 +2,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::time::Duration;
 
 use thendock_core::{CoreError, CoreResult};
 
@@ -59,15 +61,223 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
 
+    const RETRY_POLICY: ReplaceRetryPolicy = ReplaceRetryPolicy {
+        max_attempts: 12,
+        initial_backoff: Duration::from_millis(2),
+        max_backoff: Duration::from_millis(40),
+    };
+
     let wide =
         |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
     let source = wide(source);
     let destination = wide(destination);
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
-    if moved == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    retry_atomic_replace(
+        || {
+            let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
+            if moved == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        std::thread::sleep,
+        RETRY_POLICY,
+        is_transient_windows_replace_error,
+    )
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct ReplaceRetryPolicy {
+    max_attempts: u32,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+}
+
+#[cfg(windows)]
+fn retry_atomic_replace<F, S, R>(
+    mut replace: F,
+    mut sleep: S,
+    policy: ReplaceRetryPolicy,
+    retryable: R,
+) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+    S: FnMut(Duration),
+    R: Fn(&io::Error) -> bool,
+{
+    assert!(
+        policy.max_attempts > 0,
+        "replace retry limit must be non-zero"
+    );
+    let mut delay = policy.initial_backoff.min(policy.max_backoff);
+    for attempt in 1..=policy.max_attempts {
+        match replace() {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < policy.max_attempts && retryable(&error) => {
+                sleep(delay);
+                delay = delay
+                    .checked_mul(2)
+                    .map(|next| next.min(policy.max_backoff))
+                    .unwrap_or(policy.max_backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the final replace attempt must return success or an error")
+}
+
+#[cfg(windows)]
+fn is_transient_windows_replace_error(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32
+                || code == ERROR_SHARING_VIOLATION as i32
+                || code == ERROR_LOCK_VIOLATION as i32
+    )
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    fn short_policy(max_attempts: u32) -> ReplaceRetryPolicy {
+        ReplaceRetryPolicy {
+            max_attempts,
+            initial_backoff: Duration::from_millis(2),
+            max_backoff: Duration::from_millis(8),
+        }
+    }
+
+    #[test]
+    fn transient_windows_replace_errors_back_off_and_succeed_with_bounded_sleeps() {
+        let mut failures = VecDeque::from([
+            io::Error::from_raw_os_error(5),
+            io::Error::from_raw_os_error(32),
+            io::Error::from_raw_os_error(33),
+        ]);
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        retry_atomic_replace(
+            || {
+                calls += 1;
+                failures.pop_front().map_or(Ok(()), Err)
+            },
+            |delay| sleeps.push(delay),
+            short_policy(5),
+            is_transient_windows_replace_error,
+        )
+        .expect("transient replace errors should recover");
+
+        assert_eq!(calls, 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8)
+            ]
+        );
+    }
+
+    #[test]
+    fn non_retryable_windows_replace_error_fails_immediately() {
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let error = retry_atomic_replace(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(2))
+            },
+            |delay| sleeps.push(delay),
+            short_policy(5),
+            is_transient_windows_replace_error,
+        )
+        .expect_err("non-retryable errors must be returned");
+
+        assert_eq!(error.raw_os_error(), Some(2));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn exhausted_windows_replace_retries_return_last_error_without_waiting_forever() {
+        let its_policy = ReplaceRetryPolicy {
+            max_attempts: 12,
+            initial_backoff: Duration::from_millis(2),
+            max_backoff: Duration::from_millis(40),
+        };
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let error = retry_atomic_replace(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(5))
+            },
+            |delay| sleeps.push(delay),
+            its_policy,
+            is_transient_windows_replace_error,
+        )
+        .expect_err("access-denied must remain visible after bounded retries");
+
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(calls, 12);
+        assert_eq!(sleeps.len(), 11);
+        assert!(sleeps
+            .iter()
+            .all(|delay| *delay <= Duration::from_millis(40)));
+        assert_eq!(sleeps.last(), Some(&Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn locked_destination_fails_after_bounded_retries_without_damaging_old_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("consent.tdj");
+        atomic_write(&path, b"old encrypted consent").expect("seed destination");
+        let locked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("hold destination without delete sharing");
+
+        let started = std::time::Instant::now();
+        let error = atomic_write(&path, b"new encrypted consent")
+            .expect_err("a held destination must not produce a false success");
+        let elapsed = started.elapsed();
+        let CoreError::Io(error) = error else {
+            panic!("unexpected atomic write error: {error:?}");
+        };
+        assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "bounded retries completed unexpectedly quickly: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "retry bound too long");
+        assert_eq!(
+            fs::read_dir(directory.path()).expect("directory").count(),
+            1,
+            "failed replacement must remove its unique temporary file"
+        );
+
+        drop(locked);
+        assert_eq!(
+            fs::read(&path).expect("old destination remains readable after lock release"),
+            b"old encrypted consent"
+        );
+        atomic_write(&path, b"new encrypted consent").expect("replace after lock released");
+        assert_eq!(
+            fs::read(&path).expect("new destination"),
+            b"new encrypted consent"
+        );
     }
 }
