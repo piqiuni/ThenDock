@@ -64,12 +64,12 @@ and no real agent history, export, cookie, credential or account data was read.
 ## Recorded results
 
 On 2026-12-21, with `integration/beta` at
-`bf512eef6db2d10c496cac21f20620534fed501a` merged into the task branch:
+`b8f43cdcfbd684ccd64cd7eb0498b96ae58d398e` merged into the task branch:
 
 - `PASS`: `cargo fmt --all -- --check`.
 - `PASS`: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
 - `PASS`: `cargo test --workspace --all-targets --locked -- --test-threads=1`
-  (72 suites, 272 passed, 0 failed, one intentional ignored encrypted-store
+  (72 suites, 275 passed, 0 failed, one intentional ignored encrypted-store
   benchmark).
 - `PASS`: `cargo test --locked -p thendock-agent-adapters -- --test-threads=1`
   (3 opener unit tests and 6 integration tests).
