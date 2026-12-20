@@ -246,7 +246,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     if let Some(window) = describe_window(
         hwnd,
-        context.foreground.unwrap_or(HWND::default()),
+        context.foreground.unwrap_or_default(),
         is_foreground,
         context.desktop_manager,
     ) {
@@ -336,8 +336,10 @@ unsafe fn get_window_title(hwnd: HWND) -> Option<String> {
 
 unsafe fn window_bounds(hwnd: HWND, minimized: bool) -> Option<WindowBounds> {
     if minimized {
-        let mut placement = WINDOWPLACEMENT::default();
-        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
         if GetWindowPlacement(hwnd, &mut placement).is_ok() {
             if let Some(bounds) = rect_to_bounds(placement.rcNormalPosition) {
                 return Some(bounds);
