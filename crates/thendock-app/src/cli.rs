@@ -49,6 +49,7 @@ Environment:
   THENDOCK_CAPTURE_TICK_INTERVAL_SECS  capture scheduler tick interval (default: 5)
   THENDOCK_RETENTION_PURGE_INTERVAL_SECS  background purge interval (default: 3600)
 
+UI theme is stored encrypted per data directory; --theme sets that stored preference.
 Legacy --scene, --grant-file, --audit-file and in-memory stores are not accepted.
 ";
 
@@ -345,7 +346,7 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
     }
     let mut config = build_config(data_dir)?;
     let mut ready_file = None;
-    let mut theme = ThemePreference::System;
+    let mut theme = None;
     let mut duration = None;
     let mut runtime_enabled = true;
     let mut json_status = false;
@@ -396,7 +397,7 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
                 config.ui_agent_id = value;
             }
             "--theme" => {
-                theme = parse_theme(&value)?;
+                theme = Some(parse_theme(&value)?);
             }
             "--ready-file" => ready_file = Some(PathBuf::from(value)),
             "--duration" => {
@@ -420,7 +421,7 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
         .build()
         .context("failed to initialize UI runtime")?;
     tokio_runtime
-        .block_on(runtime.serve_ui_with_options(
+        .block_on(runtime.serve_ui_with_optional_theme(
             bind,
             agent_id,
             theme,

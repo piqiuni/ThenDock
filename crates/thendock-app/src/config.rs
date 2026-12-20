@@ -142,6 +142,10 @@ impl AppConfig {
         self.data_dir.join("policy")
     }
 
+    pub fn preferences_dir(&self) -> PathBuf {
+        self.data_dir.join("preferences")
+    }
+
     pub fn markers_dir(&self) -> PathBuf {
         self.data_dir.join("activity")
     }

@@ -7,13 +7,17 @@
     "ci": [
       "search",
       "local-date",
-      "timeline-search"
+      "timeline-search",
+      "settings",
+      "settings-empty"
     ]
   },
   "required_features": [
     "search",
     "local-date",
-    "timeline-search"
+    "timeline-search",
+    "settings",
+    "settings-empty"
   ],
   "features": {
     "search": {
@@ -26,6 +30,14 @@
     },
     "timeline-search": {
       "runner": "features/timeline-search.cjs",
+      "synthetic": true
+    },
+    "settings": {
+      "runner": "features/settings.cjs",
+      "synthetic": true
+    },
+    "settings-empty": {
+      "runner": "features/settings-empty.cjs",
       "synthetic": true
     }
   }

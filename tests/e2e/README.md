@@ -77,7 +77,11 @@ stops only the current UI child, verifies its listener is released, and starts
 a new `--no-runtime` UI on the same data directory with a fresh dynamic port;
 it returns the new loopback origin. Passing `{ requireDifferentPort: true }`
 retries a bounded number of times if the operating system immediately reuses
-the prior port. `recordStep` accepts only synthetic metadata.
+the prior port. `{ gracefulClose: true }` never calls `kill`: it waits for the
+child to exit naturally with code 0 after the journey clicks the real close
+control. The default remains a bounded forced termination and is reported as
+`forced_termination`; graceful shutdown is reported as `graceful_close`.
+`recordStep` accepts only synthetic metadata.
 
 ## Isolation lifecycle
 
@@ -124,11 +128,12 @@ timestamp, step and cleanup fields plus the sanitized `failure` code. The
 aggregate `report.md` is generated from the same data.
 
 The CI profile currently runs `search` (deterministic UTC text smoke),
-`local-date` (Asia/Shanghai default/reset plus UTC boundary) and
-`timeline-search` (granularity, filters, cross-day records, real synthetic PNG
-selection, intentional missing-image isolation and independent CLI readback).
-`Quick` remains the short `search` profile; all required CI features are checked
-for manifest coverage.
+`local-date` (Asia/Shanghai default/reset plus UTC boundary), `timeline-search`
+(granularity, filters, cross-day records, real synthetic PNG selection,
+intentional missing-image isolation and independent CLI readback), `settings`
+(application theme, graceful close, new-port and abnormal recovery) and
+`settings-empty` (fresh-directory close/restart). `Quick` remains the short
+`search` profile; every required CI feature is checked for manifest coverage.
 
 These results are synthetic automation evidence. They do not establish real
 recording, lock-screen behavior, native tray operation, third-party restore,

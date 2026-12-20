@@ -192,6 +192,17 @@ async function stopChild(child) {
   return Promise.race([exited, delay(5000).then(() => false)]);
 }
 
+async function waitForChildExit(child, timeoutMs = 10000) {
+  if (!child) return { exited: true, code: 0, signal: null };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return { exited: true, code: child.exitCode, signal: child.signalCode };
+  }
+  return Promise.race([
+    once(child, 'exit').then(([code, signal]) => ({ exited: true, code, signal })),
+    delay(timeoutMs).then(() => ({ exited: false, code: null, signal: null }))
+  ]);
+}
+
 async function removeScratch(root, scratch, leaf) {
   if (!fs.existsSync(scratch)) return true;
   assertSafeScratch(root, scratch, leaf);
@@ -498,10 +509,16 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     return nextOrigin;
   }
 
-  async function restartUi({ requireDifferentPort = false } = {}) {
+  async function restartUi({ requireDifferentPort = false, gracefulClose = false } = {}) {
     const previousOrigin = origin;
     const previousPid = child?.pid;
-    if (!(await stopChild(child))) {
+    if (gracefulClose) {
+      const exit = await waitForChildExit(child);
+      if (!exit.exited || exit.code !== 0 || exit.signal !== null) {
+        throw new VerificationError('GRACEFUL_CLOSE_FAILED', 'FAIL',
+          'UI did not exit cleanly after window close');
+      }
+    } else if (!(await stopChild(child))) {
       throw new VerificationError('RESTART_STOP_FAILED', 'FAIL',
         'UI process did not stop before restart');
     }
@@ -520,7 +537,8 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
         recordStep('ui.restart', 'PASS', {
           same_data: true,
           new_port: changedPort,
-          runtime_status: 'stopped'
+          runtime_status: 'stopped',
+          termination: gracefulClose ? 'graceful_close' : 'forced_termination'
         });
         return nextOrigin;
       }
