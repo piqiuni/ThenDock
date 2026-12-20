@@ -13,6 +13,9 @@
 | `scripts/convert-windows-beta-measurement.ps1` | 把基线与采集 JSON 转成 `BenchmarkDataset` |
 | `scripts/check-windows11-beta-acceptance.ps1` | 被动检查安装包哈希、进程状态、卸载残留与系统预检 |
 | `scripts/test-windows-beta-acceptance-harness.ps1` | 短时合成进程冒烟；不是 Beta 验收证据 |
+| `scripts/verify-windows-beta-package.ps1` | 校验 zip、清单、构建信息和隔离 `doctor`；只输出脱敏结果 |
+| `scripts/test-windows-beta-package-verifier.ps1` | 解析全部 PowerShell 并以真实包副本验证正反例 |
+| `ci-and-verification.md` | 说明 Windows runner 自动范围与未覆盖的真实验收 |
 | `clean-windows11-acceptance-checklist.md` | 干净 Windows 11 安装/启动/退出/卸载人工清单 |
 
 ## 运行命令
