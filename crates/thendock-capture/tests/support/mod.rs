@@ -328,7 +328,7 @@ impl PrivacyGate for TestGate {
             .lock()
             .expect("gate lock")
             .get(&display.id)
-            .copied()
+            .cloned()
             .unwrap_or(DisplayPrivacy::Allowed)
     }
 }

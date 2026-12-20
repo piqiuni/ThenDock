@@ -1350,7 +1350,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thendock-core",
+ "thendock-privacy",
  "uuid",
  "windows 0.62.2",
 ]

@@ -4,14 +4,15 @@ use std::sync::Arc;
 use chrono::Duration;
 use thendock_core::{
     BlobStore, Clock, CoreError, CoreResult, DisplayInfo, Gap, GapReason, RecordingState,
-    RetentionPolicy, Timestamp, VisualEvidence, WindowBounds, WindowSnapshot,
+    RetentionPolicy, Timestamp, VisualEvidence, WindowSnapshot,
 };
 use uuid::Uuid;
 
 use crate::frame::{encode_png_rgba, make_thumbnail, thumbnail_blob_id};
 use crate::policy::{CapturePolicy, DisplayCadence, EffectiveCadence};
 use crate::traits::{
-    DisplayPrivacy, DisplaySession, EvidenceRemovalReason, EvidenceSink, PrivacyGate, ScreenSource,
+    DisplayPrivacy, DisplaySession, EvidenceRemovalReason, EvidenceSink, MaskRegion, OcrInput,
+    PrivacyGate, ScreenSource,
 };
 
 /// Inputs supplied by the activity, workspace and privacy modules for one tick.
@@ -162,6 +163,7 @@ pub struct CaptureEngine {
     clock: Arc<dyn Clock>,
     source: Arc<dyn ScreenSource>,
     privacy_gate: Arc<dyn PrivacyGate>,
+    ocr_input: Option<Arc<dyn OcrInput>>,
     blobs: Arc<dyn BlobStore>,
     sink: Arc<dyn EvidenceSink>,
     running: bool,
@@ -188,6 +190,7 @@ impl CaptureEngine {
             clock,
             source,
             privacy_gate,
+            ocr_input: None,
             blobs,
             sink,
             running: true,
@@ -196,6 +199,11 @@ impl CaptureEngine {
             sessions: BTreeMap::new(),
             runtimes: BTreeMap::new(),
         })
+    }
+
+    pub fn with_ocr_input(mut self, ocr_input: Arc<dyn OcrInput>) -> Self {
+        self.ocr_input = Some(ocr_input);
+        self
     }
 
     pub fn policy(&self) -> &CapturePolicy {
@@ -271,13 +279,14 @@ impl CaptureEngine {
         display_id: &str,
         now: Timestamp,
         related: &[String],
-    ) -> CoreResult<CaptureAttempt> {
+        mask_plan: Option<&PrivacyMask>,
+    ) -> CoreResult<CaptureAttemptResult> {
         if !self.sessions.contains_key(display_id) {
             let session = self.source.open_display(display_id)?;
             self.sessions.insert(display_id.to_owned(), session);
         }
 
-        let frame = match self
+        let mut frame = match self
             .sessions
             .get_mut(display_id)
             .expect("session was opened above")
@@ -292,6 +301,16 @@ impl CaptureEngine {
         if let Err(error) = frame.validate() {
             drop(self.sessions.remove(display_id));
             return Err(error);
+        }
+        if let Some(mask) = mask_plan {
+            if frame.width != mask.width || frame.height != mask.height {
+                drop(self.sessions.remove(display_id));
+                return Ok(CaptureAttemptResult::PrivacyUncertain);
+            }
+            if frame.apply_mask(&mask.regions).is_err() {
+                drop(self.sessions.remove(display_id));
+                return Ok(CaptureAttemptResult::PrivacyUncertain);
+            }
         }
 
         let width = frame.width;
@@ -327,14 +346,17 @@ impl CaptureEngine {
                 if let Some(runtime) = self.runtimes.get_mut(display_id) {
                     runtime.mark_captured(now);
                 }
-                return Ok(CaptureAttempt {
+                return Ok(CaptureAttemptResult::Captured(Box::new(CaptureAttempt {
                     evidence,
                     duplicate: true,
                     perceptual_hash,
-                });
+                })));
             }
         }
 
+        if let Some(ocr_input) = &self.ocr_input {
+            ocr_input.submit(display_id, &frame)?;
+        }
         let thumbnail = make_thumbnail(&frame, self.policy.thumbnail_max_edge)?;
         let png = encode_png_rgba(width, height, &frame.rgba)?;
         let thumbnail_png = encode_png_rgba(thumbnail.width, thumbnail.height, &thumbnail.rgba)?;
@@ -386,11 +408,11 @@ impl CaptureEngine {
             });
             runtime.mark_captured(now);
         }
-        Ok(CaptureAttempt {
+        Ok(CaptureAttemptResult::Captured(Box::new(CaptureAttempt {
             evidence,
             duplicate: false,
             perceptual_hash,
-        })
+        })))
     }
 
     pub fn set_display_enabled(&mut self, display_id: &str, enabled: bool) -> CoreResult<()> {
@@ -503,8 +525,26 @@ impl CaptureEngine {
                 Some(display) => display.clone(),
                 None => continue,
             };
-            let relevant = relevant_windows(&display, &context.windows);
-            match self.privacy_gate.evaluate(&display, &relevant) {
+            let relevant = relevant_windows(&context.windows);
+            let mask_plan = match self.privacy_gate.evaluate(&display, &relevant) {
+                DisplayPrivacy::Allowed => None,
+                DisplayPrivacy::Mask(regions) => match privacy_mask(&display, regions) {
+                    Ok(mask) => Some(mask),
+                    Err(_) => {
+                        drop(self.sessions.remove(&display_id));
+                        self.mark_blocked(
+                            &display_id,
+                            GapReason::PrivacyUncertain,
+                            now,
+                            &mut outcome,
+                        )?;
+                        outcome.events.push(CaptureEvent::Skipped {
+                            display_id,
+                            reason: GapReason::PrivacyUncertain,
+                        });
+                        continue;
+                    }
+                },
                 DisplayPrivacy::Excluded => {
                     drop(self.sessions.remove(&display_id));
                     self.mark_blocked(&display_id, GapReason::PrivacyExcluded, now, &mut outcome)?;
@@ -523,8 +563,7 @@ impl CaptureEngine {
                     });
                     continue;
                 }
-                DisplayPrivacy::Allowed => {}
-            }
+            };
 
             let is_active = self.active_display_id.as_deref() == Some(display_id.as_str());
             let cadence = self.policy.effective_cadence(&display_id, is_active);
@@ -534,8 +573,9 @@ impl CaptureEngine {
                 continue;
             }
 
-            match self.capture_display(&display_id, now, &related) {
-                Ok(attempt) => {
+            match self.capture_display(&display_id, now, &related, mask_plan.as_ref()) {
+                Ok(CaptureAttemptResult::Captured(attempt)) => {
+                    let attempt = *attempt;
                     self.mark_observed(&display_id, now, &mut outcome)?;
                     let event = if attempt.duplicate {
                         CaptureEvent::Duplicate {
@@ -551,6 +591,14 @@ impl CaptureEngine {
                         }
                     };
                     outcome.events.push(event);
+                }
+                Ok(CaptureAttemptResult::PrivacyUncertain) => {
+                    drop(self.sessions.remove(&display_id));
+                    self.mark_blocked(&display_id, GapReason::PrivacyUncertain, now, &mut outcome)?;
+                    outcome.events.push(CaptureEvent::Skipped {
+                        display_id,
+                        reason: GapReason::PrivacyUncertain,
+                    });
                 }
                 Err(_) => {
                     drop(self.sessions.remove(&display_id));
@@ -918,6 +966,17 @@ struct CaptureAttempt {
     perceptual_hash: u64,
 }
 
+struct PrivacyMask {
+    width: u32,
+    height: u32,
+    regions: Vec<MaskRegion>,
+}
+
+enum CaptureAttemptResult {
+    Captured(Box<CaptureAttempt>),
+    PrivacyUncertain,
+}
+
 fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", Uuid::new_v4().simple())
 }
@@ -953,6 +1012,25 @@ fn safe_gap_detail(reason: GapReason) -> Option<&'static str> {
     }
 }
 
+fn privacy_mask(display: &DisplayInfo, regions: Vec<MaskRegion>) -> CoreResult<PrivacyMask> {
+    let bounds = display.bounds.ok_or_else(|| {
+        CoreError::InvalidInput("display bounds required for privacy mask".into())
+    })?;
+    if regions.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "privacy mask requires at least one region".into(),
+        ));
+    }
+    for region in &regions {
+        region.validate_within(bounds.width, bounds.height)?;
+    }
+    Ok(PrivacyMask {
+        width: bounds.width,
+        height: bounds.height,
+        regions,
+    })
+}
+
 fn elapsed_at_least(last: Option<Timestamp>, now: Timestamp, seconds: u64) -> bool {
     match last {
         None => true,
@@ -963,27 +1041,10 @@ fn elapsed_at_least(last: Option<Timestamp>, now: Timestamp, seconds: u64) -> bo
     }
 }
 
-fn relevant_windows(display: &DisplayInfo, windows: &[WindowSnapshot]) -> Vec<WindowSnapshot> {
+fn relevant_windows(windows: &[WindowSnapshot]) -> Vec<WindowSnapshot> {
     windows
         .iter()
         .filter(|window| window.visible && !window.minimized)
-        .filter(|window| match (display.bounds, window.bounds) {
-            (Some(display_bounds), Some(window_bounds)) => {
-                intersects(display_bounds, window_bounds)
-            }
-            _ => true,
-        })
         .cloned()
         .collect()
-}
-
-fn intersects(left: WindowBounds, right: WindowBounds) -> bool {
-    let left_right = i64::from(left.x) + i64::from(left.width);
-    let left_bottom = i64::from(left.y) + i64::from(left.height);
-    let right_right = i64::from(right.x) + i64::from(right.width);
-    let right_bottom = i64::from(right.y) + i64::from(right.height);
-    i64::from(left.x) < right_right
-        && left_right > i64::from(right.x)
-        && i64::from(left.y) < right_bottom
-        && left_bottom > i64::from(right.y)
 }
