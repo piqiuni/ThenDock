@@ -319,6 +319,40 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     }
   };
 
+  const putBlob = (id, bytes) => {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(id) || id === '.' || id === '..') {
+      throw new VerificationError('BLOB_ID_INVALID', 'FAIL', 'synthetic blob id is invalid');
+    }
+    const value = Buffer.from(bytes);
+    const staged = scratchFile(`synthetic-images/${id}.bin`);
+    fs.writeFileSync(staged, value);
+    const result = runTool('cargo', [
+      'run', '--quiet', '--locked', '--package', 'thendock-app',
+      '--example', 'thendock-e2e-seed', '--', '--id', id, '--file', staged
+    ], { cwd: repoRoot, env: childEnv, timeout: 120000 });
+    if (result.status !== 0) {
+      throw new VerificationError('BLOB_SEED_FAILED', 'FAIL',
+        'synthetic encrypted blob could not be stored');
+    }
+    let output;
+    try {
+      output = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
+    } catch {
+      throw new VerificationError('BLOB_SEED_OUTPUT_INVALID', 'FAIL',
+        'synthetic blob seed did not return JSON');
+    }
+    if (output?.stored !== true || output?.bytes !== value.length) {
+      throw new VerificationError('BLOB_SEED_OUTPUT_INVALID', 'FAIL',
+        'synthetic blob seed returned an invalid receipt');
+    }
+    recordStep('blob.seed', 'PASS', {
+      blob_id: id,
+      bytes: value.length,
+      encrypted: true,
+      synthetic: true
+    });
+  };
+
   const savePageEvidence = async (name, page) => {
     if (!evidenceNamePattern.test(name)) {
       throw new VerificationError('EVIDENCE_NAME_INVALID', 'FAIL', 'evidence name is invalid');
@@ -330,6 +364,7 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
 
   const context = {
     cli,
+    putBlob,
     writeScratchJson: (name, value) => {
       const target = scratchFile(name);
       fs.writeFileSync(target, JSON.stringify(value), 'utf8');
