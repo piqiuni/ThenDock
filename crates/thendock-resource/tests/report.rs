@@ -9,6 +9,7 @@ fn at(minutes: i64) -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap() + Duration::minutes(minutes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample(
     minutes: i64,
     ws: f64,
