@@ -1,0 +1,325 @@
+use std::time::Duration;
+
+use chrono::{TimeZone, Utc};
+use thendock_ui::{
+    canonical_evidence_path, EvidenceDetail, ResolvedTheme, SessionSnapshot, ThemePreference,
+    TimelineResult, UiServer, UiServerConfig, UiService, APP_JS, INDEX_HTML, STYLES_CSS,
+};
+
+fn at(hour: u32, minute: u32, second: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 18, hour, minute, second)
+        .single()
+        .expect("valid timestamp")
+}
+
+#[test]
+fn theme_preference_supports_light_dark_and_system_resolution() {
+    assert_eq!(ThemePreference::Light.resolve(true), ResolvedTheme::Light);
+    assert_eq!(ThemePreference::Dark.resolve(false), ResolvedTheme::Dark);
+    assert_eq!(ThemePreference::System.resolve(false), ResolvedTheme::Light);
+    assert_eq!(ThemePreference::System.resolve(true), ResolvedTheme::Dark);
+}
+
+#[test]
+fn static_assets_expose_theme_filters_ocr_and_lifecycle_controls() {
+    assert!(INDEX_HTML.contains("data-theme-choice=\"system\""));
+    assert!(INDEX_HTML.contains("data-granularity=\"hour\""));
+    assert!(INDEX_HTML.contains("id=\"ocr-toggle\""));
+    assert!(INDEX_HTML.contains("id=\"close-window\""));
+    assert!(STYLES_CSS.contains("prefers-color-scheme: dark"));
+    assert!(STYLES_CSS.contains(":root[data-theme=\"dark\"]"));
+    assert!(STYLES_CSS.contains(":root[data-theme=\"light\"]"));
+    assert!(APP_JS.contains("/api/quick-search"));
+    assert!(APP_JS.contains("/api/timeline"));
+    assert!(APP_JS.contains("/api/ocr"));
+    assert!(APP_JS.contains("/api/window/close"));
+}
+
+#[test]
+fn canonical_evidence_path_encodes_path_segments() {
+    assert_eq!(
+        canonical_evidence_path("shot/demo 1?"),
+        "/api/evidence/shot%2Fdemo%201%3F/content"
+    );
+    assert_eq!(
+        canonical_evidence_path("shot-demo_1.svg"),
+        "/api/evidence/shot-demo_1.svg/content"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_window_exits_ui_server_while_tray_runtime_continues() {
+    let service = UiService::demo();
+    let lifecycle = service.lifecycle();
+    let tray = lifecycle.tray();
+    let server = UiServer::bind(
+        service,
+        UiServerConfig {
+            theme: ThemePreference::Dark,
+            ..UiServerConfig::default()
+        },
+    )
+    .await
+    .expect("bind server");
+    let base = format!("http://{}", server.local_addr().expect("local address"));
+    let join = tokio::spawn(server.run());
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("http client");
+    let session: SessionSnapshot = client
+        .get(format!("{base}/api/session"))
+        .send()
+        .await
+        .expect("session response")
+        .error_for_status()
+        .expect("session status")
+        .json()
+        .await
+        .expect("session json");
+    assert_eq!(session.theme, ThemePreference::Dark);
+    assert!(session.tray.running);
+    assert!(!session.ocr.enabled);
+
+    let closing: serde_json::Value = client
+        .post(format!("{base}/api/window/close"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("close response")
+        .error_for_status()
+        .expect("close status")
+        .json()
+        .await
+        .expect("close json");
+    assert_eq!(closing["closing"], true);
+    assert_eq!(closing["tray"]["running"], true);
+    let server_result = tokio::time::timeout(Duration::from_secs(4), join)
+        .await
+        .expect("UI process should exit after close")
+        .expect("server task");
+    assert!(server_result.is_ok());
+    assert!(lifecycle.is_closed());
+    assert!(tray.status().running);
+    assert!(!tray.status().paused);
+    tray.set_paused(true);
+    assert!(
+        tray.status().paused,
+        "tray must keep operating after UI exits"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
+    let service = UiService::demo();
+    let lifecycle = service.lifecycle();
+    let server = UiServer::bind(service, UiServerConfig::default())
+        .await
+        .expect("bind server");
+    let base = format!("http://{}", server.local_addr().expect("local address"));
+    let join = tokio::spawn(server.run());
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("http client");
+
+    let html = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .expect("index response")
+        .error_for_status()
+        .expect("index status")
+        .text()
+        .await
+        .expect("index body");
+    assert!(html.contains("ThenDock") && html.contains("id=\"ocr-toggle\""));
+    let css = client
+        .get(format!("{base}/styles.css"))
+        .send()
+        .await
+        .expect("css response")
+        .error_for_status()
+        .expect("css status")
+        .text()
+        .await
+        .expect("css body");
+    assert!(css.contains("prefers-color-scheme: dark"));
+
+    let query = [
+        ("from", at(15, 0, 0).to_rfc3339()),
+        ("to", at(16, 0, 0).to_rfc3339()),
+        ("at", at(15, 32, 0).to_rfc3339()),
+        ("granularity", "fifteen_minutes".to_owned()),
+        ("timezone_offset_minutes", "0".to_owned()),
+    ];
+    let timeline: TimelineResult = client
+        .get(format!("{base}/api/timeline"))
+        .query(&query)
+        .send()
+        .await
+        .expect("timeline response")
+        .error_for_status()
+        .expect("timeline status")
+        .json()
+        .await
+        .expect("timeline json");
+    assert_eq!(timeline.buckets.len(), 4);
+    assert_eq!(timeline.query_at, at(15, 32, 0));
+    assert_eq!(timeline.gaps.len(), 1);
+    let browser = timeline
+        .lanes
+        .iter()
+        .find(|lane| lane.source.adapter == "chrome")
+        .expect("browser lane");
+    assert_eq!(browser.observed_at, Some(at(15, 30, 0)));
+    assert_eq!(browser.delta_seconds, Some(120));
+    assert!(timeline
+        .lanes
+        .iter()
+        .flat_map(|lane| &lane.items)
+        .all(|item| item.id != "obs-future"));
+
+    let search_query = [
+        ("q", "ERR_42: [连接] 超时!".to_owned()),
+        ("limit", "10".to_owned()),
+    ];
+    let quick: serde_json::Value = client
+        .get(format!("{base}/api/quick-search"))
+        .query(&search_query)
+        .send()
+        .await
+        .expect("quick response")
+        .error_for_status()
+        .expect("quick status")
+        .json()
+        .await
+        .expect("quick json");
+    let management: serde_json::Value = client
+        .get(format!("{base}/api/search"))
+        .query(&search_query)
+        .send()
+        .await
+        .expect("search response")
+        .error_for_status()
+        .expect("search status")
+        .json()
+        .await
+        .expect("search json");
+    assert_eq!(quick, management);
+    assert_eq!(
+        quick["observations"][0]["observation"]["id"],
+        "obs-editor-error"
+    );
+
+    let at_query = [("at", at(15, 32, 0).to_rfc3339())];
+    let detail: EvidenceDetail = client
+        .get(format!("{base}/api/evidence/shot-demo-1"))
+        .query(&at_query)
+        .send()
+        .await
+        .expect("detail response")
+        .error_for_status()
+        .expect("detail status")
+        .json()
+        .await
+        .expect("detail json");
+    assert_eq!(detail.delta_seconds, 280);
+    assert_eq!(detail.related_observations[0].id, "obs-editor-error");
+    assert_eq!(detail.content_path, canonical_evidence_path("shot-demo-1"));
+    let content = client
+        .get(format!("{base}{}", detail.content_path))
+        .query(&at_query)
+        .send()
+        .await
+        .expect("content response");
+    assert_eq!(content.status(), reqwest::StatusCode::OK);
+    assert!(content
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("image/svg+xml")));
+    assert!(content
+        .text()
+        .await
+        .expect("content body")
+        .contains("SYNTHETIC EVIDENCE"));
+
+    let ocr_started: serde_json::Value = client
+        .post(format!("{base}/api/ocr"))
+        .json(&serde_json::json!({"action": "enable"}))
+        .send()
+        .await
+        .expect("ocr enable response")
+        .error_for_status()
+        .expect("ocr enable status")
+        .json()
+        .await
+        .expect("ocr enable json");
+    assert_eq!(ocr_started["enabled"], true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let completed: thendock_ui::OcrStatus = loop {
+        let status: thendock_ui::OcrStatus = client
+            .get(format!("{base}/api/ocr"))
+            .send()
+            .await
+            .expect("ocr status response")
+            .error_for_status()
+            .expect("ocr status")
+            .json()
+            .await
+            .expect("ocr status json");
+        if status.indexed_items == 1 && status.phase == thendock_ui::OcrPhase::Idle {
+            break status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "OCR did not complete: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(completed.pending_items, 0);
+    assert_eq!(
+        completed
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.total),
+        Some(1)
+    );
+    let ocr_search: serde_json::Value = client
+        .get(format!("{base}/api/quick-search"))
+        .query(&[("q", "synthetic OCR")])
+        .send()
+        .await
+        .expect("ocr search response")
+        .error_for_status()
+        .expect("ocr search status")
+        .json()
+        .await
+        .expect("ocr search json");
+    assert_eq!(
+        ocr_search["visual_evidence"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let paused: serde_json::Value = client
+        .post(format!("{base}/api/tray"))
+        .json(&serde_json::json!({"paused": true}))
+        .send()
+        .await
+        .expect("tray response")
+        .error_for_status()
+        .expect("tray status")
+        .json()
+        .await
+        .expect("tray json");
+    assert_eq!(paused["running"], true);
+    assert_eq!(paused["paused"], true);
+
+    lifecycle.request_close();
+    let server_result = tokio::time::timeout(Duration::from_secs(4), join)
+        .await
+        .expect("server should exit")
+        .expect("server task");
+    assert!(server_result.is_ok());
+}
