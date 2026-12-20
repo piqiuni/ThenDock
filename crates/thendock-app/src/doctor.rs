@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use thendock_core::StoreStats;
 
+use crate::scheduler::RuntimeTaskStatus;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub status: String,
@@ -13,6 +15,7 @@ pub struct DoctorReport {
     pub privacy: PrivacyReport,
     pub grants: GrantReport,
     pub audit: AuditReport,
+    pub runtime: RuntimeReport,
     pub capture: BackendReport,
     pub activity: BackendReport,
     pub restore: RestoreReport,
@@ -57,6 +60,20 @@ pub struct GrantReport {
 pub struct AuditReport {
     pub backend: String,
     pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeReport {
+    pub backend: String,
+    pub status: String,
+    pub recording_state: String,
+    pub capture_tick_interval_secs: u64,
+    pub retention_purge_interval_secs: u64,
+    pub activity: RuntimeTaskStatus,
+    pub capture: RuntimeTaskStatus,
+    pub retention: RuntimeTaskStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +122,14 @@ impl DoctorReport {
                 self.grants.count,
                 self.grants.ui_principal,
                 self.grants.ui_principal_ready
+            ),
+            format!(
+                "runtime: {} state={} recording={} capture_interval={}s purge_interval={}s",
+                self.runtime.backend,
+                self.runtime.status,
+                self.runtime.recording_state,
+                self.runtime.capture_tick_interval_secs,
+                self.runtime.retention_purge_interval_secs
             ),
             format!(
                 "capture: {} ({})",

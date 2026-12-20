@@ -18,7 +18,9 @@ pub use hotkey::{
     platform_hotkey_registrar, GlobalHotkey, GlobalHotkeyRegistrar, HotkeyCallback, HotkeyError,
     HotkeyKey, HotkeyModifier, HotkeyRegistration, UnsupportedHotkeyRegistrar,
 };
-pub use lifecycle::{ResolvedTheme, ThemePreference, TrayRuntime, TrayStatus, UiLifecycle};
+pub use lifecycle::{
+    ResolvedTheme, ThemePreference, TrayControl, TrayRuntime, TrayStatus, UiLifecycle,
+};
 pub use ocr::{
     DisabledOcr, OcrAction, OcrEngine, OcrIndexStore, OcrPhase, OcrProgress, OcrService, OcrStatus,
     OcrStatusProvider, SyntheticOcrEngine,

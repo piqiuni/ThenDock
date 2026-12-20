@@ -13,9 +13,17 @@ pub mod encrypted_store;
 pub mod grants;
 mod keyring;
 pub mod runtime;
+mod runtime_support;
+pub mod scheduler;
 
 pub use config::{AppConfig, KeySource};
 pub use doctor::DoctorReport;
 pub use encrypted_store::EncryptedSqliteContextStore;
 pub use grants::{EncryptedRunMarkerStore, PersistentGrantStore};
-pub use runtime::AppRuntime;
+pub use runtime::{AppRuntime, UiRunOptions};
+pub use scheduler::{
+    ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeScheduler,
+    RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks, RuntimeSchedulerStatus,
+    RuntimeTaskStatus, SchedulerActivity, SchedulerCapture, SchedulerCaptureSummary,
+    SchedulerRetention,
+};

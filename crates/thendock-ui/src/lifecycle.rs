@@ -7,7 +7,15 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use thendock_core::CoreResult;
 use tokio::sync::watch;
+
+/// Bridge used by the production UI to pause and resume the same recording
+/// lifecycle owned by the application runtime.
+pub trait TrayControl: Send + Sync {
+    fn paused(&self) -> CoreResult<bool>;
+    fn set_paused(&self, paused: bool) -> CoreResult<()>;
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -43,11 +51,11 @@ pub struct TrayStatus {
     pub active_devices: usize,
 }
 
-#[derive(Debug)]
 pub struct TrayRuntime {
     running: AtomicBool,
     paused: AtomicBool,
     active_devices: AtomicUsize,
+    control: Option<Arc<dyn TrayControl>>,
 }
 
 impl TrayRuntime {
@@ -56,19 +64,44 @@ impl TrayRuntime {
             running: AtomicBool::new(true),
             paused: AtomicBool::new(false),
             active_devices: AtomicUsize::new(1),
+            control: None,
+        }
+    }
+
+    pub fn with_control(control: Arc<dyn TrayControl>) -> Self {
+        let paused = control.paused().unwrap_or(false);
+        Self {
+            running: AtomicBool::new(true),
+            paused: AtomicBool::new(paused),
+            active_devices: AtomicUsize::new(1),
+            control: Some(control),
         }
     }
 
     pub fn set_paused(&self, paused: bool) {
-        if self.running.load(Ordering::SeqCst) {
-            self.paused.store(paused, Ordering::SeqCst);
+        let _ = self.try_set_paused(paused);
+    }
+
+    pub fn try_set_paused(&self, paused: bool) -> CoreResult<()> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        if let Some(control) = &self.control {
+            control.set_paused(paused)?;
+        }
+        self.paused.store(paused, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn status(&self) -> TrayStatus {
+        let paused = self
+            .control
+            .as_ref()
+            .and_then(|control| control.paused().ok())
+            .unwrap_or_else(|| self.paused.load(Ordering::SeqCst));
         TrayStatus {
             running: self.running.load(Ordering::SeqCst),
-            paused: self.paused.load(Ordering::SeqCst),
+            paused,
             active_devices: self.active_devices.load(Ordering::SeqCst),
         }
     }
@@ -77,6 +110,15 @@ impl TrayRuntime {
 impl Default for TrayRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl std::fmt::Debug for TrayRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TrayRuntime")
+            .field("status", &self.status())
+            .finish()
     }
 }
 
@@ -95,6 +137,10 @@ impl UiLifecycle {
             shutdown,
             closed: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_control(control: Arc<dyn TrayControl>) -> Self {
+        Self::new(Arc::new(TrayRuntime::with_control(control)))
     }
 
     pub fn tray(&self) -> Arc<TrayRuntime> {

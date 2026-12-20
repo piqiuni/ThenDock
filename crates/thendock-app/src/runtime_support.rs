@@ -1,0 +1,832 @@
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use chrono::Duration as ChronoDuration;
+use thendock_activity::{
+    ActivityCollector, ActivityConfig, ActivityError, ActivityProvider, ActivityResult,
+    CollectorConfig, ContextStoreSink, ProviderEventSender, ProviderSample, RunMarkerStore,
+    WindowInfo, WorkspaceState,
+};
+use thendock_capture::{
+    thumbnail_blob_id, CaptureContext, CaptureEngine, CaptureOutcome, CaptureStatus,
+};
+use thendock_core::{
+    BlobStore, Clock, ContextStore, DeleteReport, DisplayInfo, RecordingState, RetentionPolicy,
+    Timestamp, WindowSnapshot,
+};
+use thendock_privacy::{ExclusionPolicy, LifecycleService, RecordingController};
+
+use crate::capture;
+use crate::config::AppConfig;
+use crate::encrypted_store::EncryptedSqliteContextStore;
+use crate::grants::EncryptedRunMarkerStore;
+use crate::scheduler::{
+    ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeScheduler,
+    RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks, SchedulerActivity,
+    SchedulerCapture, SchedulerRetention,
+};
+
+#[derive(Default)]
+struct Inventory {
+    ready: bool,
+    error: Option<String>,
+    windows: Vec<WindowInfo>,
+    foreground: Option<WindowInfo>,
+    displays: Vec<DisplayInfo>,
+    locked: Option<bool>,
+    last_input_at: Option<Timestamp>,
+    virtual_desktop: Option<String>,
+}
+
+pub(crate) struct SharedActivityState {
+    inner: Mutex<Inventory>,
+}
+
+impl SharedActivityState {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inventory::default()),
+        }
+    }
+
+    fn reset(&self) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Inventory::default();
+    }
+
+    fn update_sample(&self, sample: ProviderSample) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sample.foreground.is_some() {
+            inner.foreground = sample.foreground;
+        }
+        if sample.last_input_at.is_some() {
+            inner.last_input_at = sample.last_input_at;
+        }
+        if sample.locked.is_some() {
+            inner.locked = sample.locked;
+        }
+        inner.error = None;
+    }
+
+    fn update_workspace(&self, workspace: WorkspaceState) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.windows = workspace.windows;
+        if let Some(foreground) = workspace.foreground {
+            inner.foreground = Some(foreground);
+        }
+        inner.displays = workspace.displays;
+        inner.virtual_desktop = workspace.virtual_desktop;
+        inner.ready = true;
+        inner.error = None;
+    }
+
+    fn mark_error(&self, message: impl Into<String>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.ready = false;
+        inner.error = Some(message.into());
+    }
+
+    fn invalidate(&self, message: impl Into<String>) {
+        self.mark_error(message);
+    }
+
+    fn health(&self) -> Result<(), String> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(error) = &inner.error {
+            return Err(error.clone());
+        }
+        if !inner.ready {
+            return Err("window privacy inventory is not ready".to_owned());
+        }
+        Ok(())
+    }
+
+    fn capture_context(
+        &self,
+        recording_state: RecordingState,
+        idle_threshold: ChronoDuration,
+        now: Timestamp,
+    ) -> Result<CaptureContext, String> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(error) = &inner.error {
+            return Err(error.clone());
+        }
+        if !inner.ready {
+            return Err("window privacy inventory is not ready".to_owned());
+        }
+        let locked = inner
+            .locked
+            .ok_or_else(|| "session lock state is unavailable".to_owned())?;
+        let effective_state = if recording_state != RecordingState::Active {
+            recording_state
+        } else if locked {
+            RecordingState::Locked
+        } else if inner.last_input_at.is_some_and(|last| {
+            last.checked_add_signed(idle_threshold)
+                .is_some_and(|idle_at| now >= idle_at)
+        }) {
+            RecordingState::Idle
+        } else {
+            RecordingState::Active
+        };
+        let foreground = inner.foreground.clone();
+        let mut windows = inner.windows.clone();
+        if let Some(foreground) = &foreground {
+            windows.retain(|window| !same_window(window, foreground));
+            windows.push(foreground.clone());
+        }
+        let snapshots = windows
+            .iter()
+            .map(|window| {
+                let focused = foreground
+                    .as_ref()
+                    .is_some_and(|current| same_window(window, current));
+                to_window_snapshot(window, focused)
+            })
+            .collect();
+        let active_display_id = active_display_for(foreground.as_ref(), &inner.displays);
+        Ok(CaptureContext {
+            recording_state: effective_state,
+            active_display_id,
+            windows: snapshots,
+            related_observation_ids: Vec::new(),
+            budget_exhausted: false,
+        })
+    }
+}
+
+pub(crate) struct InventoryActivityProvider<P> {
+    inner: P,
+    clock: Arc<dyn Clock>,
+    inventory: Arc<SharedActivityState>,
+}
+
+impl<P> InventoryActivityProvider<P> {
+    pub(crate) fn new(
+        inner: P,
+        clock: Arc<dyn Clock>,
+        inventory: Arc<SharedActivityState>,
+    ) -> Self {
+        Self {
+            inner,
+            clock,
+            inventory,
+        }
+    }
+}
+
+impl<P: ActivityProvider> ActivityProvider for InventoryActivityProvider<P> {
+    fn start(&mut self, events: ProviderEventSender) -> ActivityResult<()> {
+        self.inventory.reset();
+        self.inner.start(events)?;
+        let now = self.clock.now();
+        match self.inner.poll(now) {
+            Ok(sample) => self.inventory.update_sample(sample),
+            Err(error) => {
+                self.inventory
+                    .mark_error(format!("initial provider sample failed: {error}"));
+                let _ = self.inner.stop();
+                return Err(error);
+            }
+        }
+        match self.inner.capture_workspace(now) {
+            Ok(Some(workspace)) => self.inventory.update_workspace(workspace),
+            Ok(None) => {
+                let message = "initial workspace inventory was empty";
+                self.inventory.mark_error(message);
+                let _ = self.inner.stop();
+                return Err(ActivityError::provider(message));
+            }
+            Err(error) => {
+                self.inventory
+                    .mark_error(format!("initial workspace inventory failed: {error}"));
+                let _ = self.inner.stop();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self, now: Timestamp) -> ActivityResult<ProviderSample> {
+        match self.inner.poll(now) {
+            Ok(sample) => {
+                self.inventory.update_sample(sample.clone());
+                Ok(sample)
+            }
+            Err(error) => {
+                self.inventory
+                    .mark_error(format!("provider poll failed: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    fn capture_workspace(&mut self, now: Timestamp) -> ActivityResult<Option<WorkspaceState>> {
+        match self.inner.capture_workspace(now) {
+            Ok(Some(workspace)) => {
+                self.inventory.update_workspace(workspace.clone());
+                Ok(Some(workspace))
+            }
+            Ok(None) => {
+                let message = "workspace inventory was empty";
+                self.inventory.mark_error(message);
+                Err(ActivityError::provider(message))
+            }
+            Err(error) => {
+                self.inventory
+                    .mark_error(format!("workspace inventory failed: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    fn stop(&mut self) -> ActivityResult<()> {
+        let result = self.inner.stop();
+        self.inventory.invalidate("activity provider stopped");
+        result
+    }
+}
+
+struct CollectedActivity {
+    collector: Option<ActivityCollector>,
+    inventory: Arc<SharedActivityState>,
+}
+
+impl CollectedActivity {
+    fn new(collector: ActivityCollector, inventory: Arc<SharedActivityState>) -> Self {
+        Self {
+            collector: Some(collector),
+            inventory,
+        }
+    }
+}
+
+impl SchedulerActivity for CollectedActivity {
+    fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+        self.collector
+            .as_ref()
+            .ok_or_else(|| "activity collector is stopped".to_owned())?
+            .set_paused(paused)
+            .map_err(|error| error.to_string())
+    }
+
+    fn health(&mut self) -> Result<(), String> {
+        self.inventory.health()
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        let Some(collector) = self.collector.take() else {
+            return Ok(());
+        };
+        collector.stop().map_err(|error| error.to_string())
+    }
+}
+
+struct RuntimeCaptureTask {
+    engine: Option<CaptureEngine>,
+}
+
+impl RuntimeCaptureTask {
+    fn new(engine: CaptureEngine) -> Self {
+        Self {
+            engine: Some(engine),
+        }
+    }
+}
+
+impl SchedulerCapture for RuntimeCaptureTask {
+    fn start(&mut self) -> Result<(), String> {
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| "capture engine is stopped".to_owned())?;
+        engine.start();
+        Ok(())
+    }
+
+    fn tick(&mut self, context: &CaptureContext) -> Result<CaptureOutcome, String> {
+        self.engine
+            .as_mut()
+            .ok_or_else(|| "capture engine is stopped".to_owned())?
+            .tick(context)
+            .map_err(|error| error.to_string())
+    }
+
+    fn purge_expired(&mut self, now: Timestamp, retention: RetentionPolicy) -> Result<(), String> {
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| "capture engine is stopped".to_owned())?;
+        engine
+            .purge_expired(now, retention)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn status(&self) -> Option<CaptureStatus> {
+        self.engine.as_ref().map(CaptureEngine::status)
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.stop().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct RuntimeCaptureContextProvider {
+    inventory: Arc<SharedActivityState>,
+    clock: Arc<dyn Clock>,
+    idle_threshold: ChronoDuration,
+}
+
+impl RuntimeCaptureContextProvider {
+    fn new(
+        inventory: Arc<SharedActivityState>,
+        clock: Arc<dyn Clock>,
+        idle_threshold: ChronoDuration,
+    ) -> Self {
+        Self {
+            inventory,
+            clock,
+            idle_threshold,
+        }
+    }
+}
+
+impl CaptureContextProvider for RuntimeCaptureContextProvider {
+    fn context(&self, recording_state: RecordingState) -> Result<CaptureContext, String> {
+        self.inventory
+            .capture_context(recording_state, self.idle_threshold, self.clock.now())
+    }
+}
+
+pub(crate) struct StoreLifecycleRetention {
+    store: Arc<EncryptedSqliteContextStore>,
+    blobs: Arc<dyn BlobStore>,
+    lifecycle: Arc<LifecycleService>,
+}
+
+impl StoreLifecycleRetention {
+    pub(crate) fn new(
+        store: Arc<EncryptedSqliteContextStore>,
+        blobs: Arc<dyn BlobStore>,
+        lifecycle: Arc<LifecycleService>,
+    ) -> Self {
+        Self {
+            store,
+            blobs,
+            lifecycle,
+        }
+    }
+}
+
+fn same_window(left: &WindowInfo, right: &WindowInfo) -> bool {
+    if let (Some(left_hwnd), Some(right_hwnd)) =
+        (left.matching_hints.hwnd, right.matching_hints.hwnd)
+    {
+        return left_hwnd == right_hwnd;
+    }
+    if let (Some(left), Some(right)) = (left.stable_id.as_deref(), right.stable_id.as_deref()) {
+        if !left.trim().is_empty() && left.trim() == right.trim() {
+            return true;
+        }
+    }
+    left.app.eq_ignore_ascii_case(&right.app)
+        && left.title == right.title
+        && left.matching_hints.pid == right.matching_hints.pid
+}
+
+fn to_window_snapshot(window: &WindowInfo, focused: bool) -> WindowSnapshot {
+    WindowSnapshot {
+        app: if window.app.trim().is_empty() {
+            "unknown".to_owned()
+        } else {
+            window.app.clone()
+        },
+        title: window.title.clone(),
+        stable_id: safe_stable_id(window),
+        pid: window.matching_hints.pid,
+        focused,
+        minimized: window.minimized,
+        visible: window.visible,
+        bounds: window.bounds,
+        virtual_desktop: window.virtual_desktop.clone(),
+        restore: window.restore.clone(),
+    }
+}
+
+fn safe_stable_id(window: &WindowInfo) -> Option<String> {
+    let raw = window.stable_id.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(hwnd) = window.matching_hints.hwnd {
+        if lower == hwnd.to_string()
+            || lower == format!("{hwnd:x}")
+            || lower == format!("0x{hwnd:x}")
+        {
+            return None;
+        }
+    }
+    if lower.bytes().all(|byte| byte.is_ascii_digit())
+        || lower.starts_with("0x") && lower[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
+        || lower.starts_with("hwnd")
+        || lower.starts_with("window_handle")
+        || lower.starts_with("window-handle")
+        || lower.starts_with("handle:")
+        || lower.starts_with("handle=")
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn active_display_for(foreground: Option<&WindowInfo>, displays: &[DisplayInfo]) -> Option<String> {
+    if let Some(bounds) = foreground.and_then(|window| window.bounds) {
+        let center_x = i64::from(bounds.x) + i64::from(bounds.width) / 2;
+        let center_y = i64::from(bounds.y) + i64::from(bounds.height) / 2;
+        if let Some(display) = displays.iter().find(|display| {
+            display.bounds.is_some_and(|display_bounds| {
+                let left = i64::from(display_bounds.x);
+                let top = i64::from(display_bounds.y);
+                center_x >= left
+                    && center_x < left + i64::from(display_bounds.width)
+                    && center_y >= top
+                    && center_y < top + i64::from(display_bounds.height)
+            })
+        }) {
+            return Some(display.id.clone());
+        }
+    }
+    displays
+        .iter()
+        .find(|display| display.primary)
+        .or_else(|| displays.first())
+        .map(|display| display.id.clone())
+}
+
+pub(crate) struct ProductionRuntimeDependencies {
+    pub clock: Arc<dyn Clock>,
+    pub store: Arc<EncryptedSqliteContextStore>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub recording: Arc<RecordingController>,
+    pub policy: Arc<RwLock<ExclusionPolicy>>,
+    pub lifecycle: Arc<LifecycleService>,
+    pub markers: Arc<EncryptedRunMarkerStore>,
+}
+
+pub(crate) fn build_production_scheduler(
+    config: &AppConfig,
+    dependencies: ProductionRuntimeDependencies,
+) -> Result<RuntimeScheduler, RuntimeSchedulerError> {
+    let ProductionRuntimeDependencies {
+        clock,
+        store,
+        blobs,
+        recording,
+        policy,
+        lifecycle,
+        markers,
+    } = dependencies;
+    let inventory = Arc::new(SharedActivityState::new());
+    let idle_threshold = ActivityConfig::default().idle_threshold();
+    let collector_config = CollectorConfig {
+        activity: ActivityConfig {
+            snapshot_interval_secs: config.capture_tick_interval_secs,
+            ..ActivityConfig::default()
+        },
+        ..CollectorConfig::default()
+    };
+    let store_for_activity: Arc<dyn ContextStore> = store.clone();
+    let markers_for_activity: Arc<dyn RunMarkerStore> = markers;
+    let activity_clock = clock.clone();
+    let activity_inventory = inventory.clone();
+    let activity_device_id = config.device_id.clone();
+    let activity_factory: ActivityFactory = Arc::new(move || {
+        #[cfg(windows)]
+        {
+            let sink = ContextStoreSink::new(store_for_activity.clone()).into_arc();
+            let provider = InventoryActivityProvider::new(
+                thendock_activity::windows::WindowsActivityProvider::new(),
+                activity_clock.clone(),
+                activity_inventory.clone(),
+            );
+            let collector = ActivityCollector::start(
+                collector_config.clone(),
+                activity_device_id.clone(),
+                activity_clock.clone(),
+                sink,
+                markers_for_activity.clone(),
+                provider,
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(Box::new(CollectedActivity::new(
+                collector,
+                activity_inventory.clone(),
+            )) as Box<dyn SchedulerActivity>)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                store_for_activity,
+                markers_for_activity,
+                activity_clock,
+                activity_inventory,
+                activity_device_id,
+                collector_config,
+            );
+            Err("Windows activity provider is unavailable on this platform".to_owned())
+        }
+    });
+    let capture_device_id = config.device_id.clone();
+    let capture_clock = clock.clone();
+    let capture_store = store.clone();
+    let capture_blobs = blobs.clone();
+    let capture_recording = recording.clone();
+    let capture_policy = policy;
+    let capture_factory: CaptureFactory = Arc::new(move || {
+        let engine = capture::build_capture_engine(
+            capture_device_id.clone(),
+            capture_clock.clone(),
+            capture_store.clone(),
+            capture_blobs.clone(),
+            capture_recording.clone(),
+            capture_policy.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Box::new(RuntimeCaptureTask::new(engine)) as Box<dyn SchedulerCapture>)
+    });
+    let context = Arc::new(RuntimeCaptureContextProvider::new(
+        inventory,
+        clock.clone(),
+        idle_threshold,
+    ));
+    let retention = Arc::new(StoreLifecycleRetention::new(store, blobs, lifecycle));
+    RuntimeScheduler::new(
+        RuntimeSchedulerConfig {
+            capture_tick_interval: Duration::from_secs(config.capture_tick_interval_secs),
+            retention_purge_interval: Duration::from_secs(config.retention_purge_interval_secs),
+            ..RuntimeSchedulerConfig::default()
+        },
+        clock,
+        recording,
+        RuntimeSchedulerHooks::new(activity_factory, capture_factory, retention, context),
+    )
+}
+
+impl SchedulerRetention for StoreLifecycleRetention {
+    fn retention_policy(&self) -> Result<RetentionPolicy, String> {
+        self.lifecycle
+            .retention_policy()
+            .map_err(|error| error.to_string())
+    }
+
+    fn purge(&self, now: Timestamp) -> Result<DeleteReport, String> {
+        let policy = self.retention_policy()?;
+        let cutoff = now
+            .checked_sub_signed(ChronoDuration::days(i64::from(policy.days)))
+            .ok_or_else(|| "retention cutoff overflow".to_owned())?;
+        let expired_blob_ids: BTreeSet<String> = self
+            .store
+            .all_visual_evidence()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|evidence| evidence.captured_at <= cutoff)
+            .map(|evidence| evidence.blob_id)
+            .collect();
+        let purge_result = self
+            .lifecycle
+            .purge_expired(now)
+            .map_err(|error| error.to_string());
+        let cleanup_result = self.cleanup_orphaned_blobs(&expired_blob_ids);
+        match (purge_result, cleanup_result) {
+            (Ok(report), Ok(())) => Ok(report),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+}
+
+impl StoreLifecycleRetention {
+    fn cleanup_orphaned_blobs(&self, expired_blob_ids: &BTreeSet<String>) -> Result<(), String> {
+        let remaining: BTreeSet<String> = self
+            .store
+            .all_visual_evidence()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|evidence| evidence.blob_id)
+            .collect();
+        for blob_id in expired_blob_ids {
+            if remaining.contains(blob_id) {
+                continue;
+            }
+            for id in [blob_id.clone(), thumbnail_blob_id(blob_id)] {
+                if self.blobs.exists(&id).map_err(|error| error.to_string())? {
+                    self.blobs.delete(&id).map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use chrono::{TimeZone, Utc};
+    use thendock_core::{SystemClock, WindowBounds};
+
+    fn t0() -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0)
+            .single()
+            .expect("timestamp")
+    }
+
+    fn sensitive_window() -> WindowInfo {
+        WindowInfo::new(
+            "KeePassXC",
+            Some("exe:c:/synthetic/keepassxc.exe".to_owned()),
+        )
+        .with_title("Synthetic vault")
+        .with_hints(Some(42), Some(7))
+        .with_focused(true)
+        .with_bounds(WindowBounds {
+            x: 100,
+            y: 100,
+            width: 600,
+            height: 400,
+        })
+    }
+
+    fn display() -> DisplayInfo {
+        DisplayInfo {
+            id: "display-synthetic".to_owned(),
+            bounds: Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            scale_factor: Some(1.0),
+            primary: true,
+        }
+    }
+
+    #[test]
+    fn capture_context_fails_closed_and_preserves_privacy_windows_and_states() {
+        let inventory = SharedActivityState::new();
+        let now = t0();
+        assert!(inventory.health().is_err());
+        assert!(inventory
+            .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
+            .is_err());
+        let sensitive = sensitive_window();
+        let sibling = sensitive
+            .clone()
+            .with_title("Synthetic other vault")
+            .with_hints(Some(43), Some(7));
+        inventory.update_sample(ProviderSample {
+            foreground: Some(sensitive.clone()),
+            last_input_at: Some(now),
+            locked: Some(false),
+        });
+        inventory.update_workspace(WorkspaceState {
+            foreground: Some(sensitive.clone()),
+            windows: vec![sensitive.clone(), sibling],
+            displays: vec![display()],
+            virtual_desktop: Some("desktop-synthetic".to_owned()),
+        });
+        let context = inventory
+            .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
+            .expect("ready context");
+        assert_eq!(context.recording_state, RecordingState::Active);
+        assert_eq!(
+            context.active_display_id.as_deref(),
+            Some("display-synthetic")
+        );
+        assert_eq!(context.windows.len(), 2);
+        let focused = context
+            .windows
+            .iter()
+            .find(|window| window.focused)
+            .expect("focused window");
+        assert_eq!(focused.app, "KeePassXC");
+        assert_eq!(focused.title.as_deref(), Some("Synthetic vault"));
+        assert_eq!(
+            focused.stable_id.as_deref(),
+            Some("exe:c:/synthetic/keepassxc.exe")
+        );
+
+        inventory.update_sample(ProviderSample {
+            foreground: None,
+            last_input_at: None,
+            locked: Some(true),
+        });
+        let locked = inventory
+            .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
+            .expect("locked context");
+        assert_eq!(locked.recording_state, RecordingState::Locked);
+
+        inventory.update_sample(ProviderSample {
+            foreground: None,
+            last_input_at: Some(now - ChronoDuration::minutes(6)),
+            locked: Some(false),
+        });
+        let idle = inventory
+            .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
+            .expect("idle context");
+        assert_eq!(idle.recording_state, RecordingState::Idle);
+
+        inventory.mark_error("synthetic provider failure");
+        assert!(inventory.health().is_err());
+        assert!(inventory
+            .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
+            .is_err());
+    }
+
+    struct PrimedProvider {
+        sample: ProviderSample,
+        workspace: WorkspaceState,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl ActivityProvider for PrimedProvider {
+        fn start(&mut self, _events: ProviderEventSender) -> ActivityResult<()> {
+            Ok(())
+        }
+
+        fn poll(&mut self, _now: Timestamp) -> ActivityResult<ProviderSample> {
+            Ok(self.sample.clone())
+        }
+
+        fn capture_workspace(&mut self, _now: Timestamp) -> ActivityResult<Option<WorkspaceState>> {
+            Ok(Some(self.workspace.clone()))
+        }
+
+        fn stop(&mut self) -> ActivityResult<()> {
+            self.stopped.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn inventory_provider_primes_privacy_inventory_and_invalidates_on_stop() {
+        let now = t0();
+        let sensitive = sensitive_window();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let inventory = Arc::new(SharedActivityState::new());
+        let mut provider = InventoryActivityProvider::new(
+            PrimedProvider {
+                sample: ProviderSample {
+                    foreground: Some(sensitive.clone()),
+                    last_input_at: Some(now),
+                    locked: Some(false),
+                },
+                workspace: WorkspaceState {
+                    foreground: Some(sensitive),
+                    windows: vec![sensitive_window()],
+                    displays: vec![display()],
+                    virtual_desktop: None,
+                },
+                stopped: stopped.clone(),
+            },
+            Arc::new(SystemClock),
+            inventory.clone(),
+        );
+        provider
+            .start(ProviderEventSender::new(|_| true))
+            .expect("start provider");
+        assert!(inventory.health().is_ok());
+        let context = inventory
+            .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
+            .expect("primed context");
+        assert_eq!(context.windows.len(), 1);
+        assert_eq!(context.windows[0].app, "KeePassXC");
+        provider.stop().expect("stop provider");
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(inventory.health().is_err());
+    }
+}

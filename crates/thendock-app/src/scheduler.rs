@@ -1,0 +1,1810 @@
+use std::sync::{
+    mpsc::{self, RecvTimeoutError, Sender},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use chrono::Duration as ChronoDuration;
+use serde::{Deserialize, Serialize};
+use thendock_capture::{CaptureContext, CaptureOutcome, CaptureStatus};
+use thendock_core::{Clock, DeleteReport, RecordingState, RetentionPolicy, Timestamp};
+use thendock_privacy::RecordingController;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RuntimeSchedulerError {
+    #[error("invalid scheduler configuration: {0}")]
+    InvalidConfig(String),
+    #[error("scheduler thread failed: {0}")]
+    Thread(String),
+    #[error("scheduler worker is unavailable")]
+    WorkerUnavailable,
+    #[error("recording controller failed: {0}")]
+    Recording(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeSchedulerConfig {
+    pub capture_tick_interval: Duration,
+    pub retention_purge_interval: Duration,
+    pub activity_retry_interval: Duration,
+    pub supervisor_poll_interval: Duration,
+}
+
+impl Default for RuntimeSchedulerConfig {
+    fn default() -> Self {
+        Self {
+            capture_tick_interval: Duration::from_secs(5),
+            retention_purge_interval: Duration::from_secs(3600),
+            activity_retry_interval: Duration::from_secs(5),
+            supervisor_poll_interval: Duration::from_millis(250),
+        }
+    }
+}
+
+impl RuntimeSchedulerConfig {
+    pub fn validate(&self) -> Result<(), RuntimeSchedulerError> {
+        for (name, value) in [
+            ("capture_tick_interval", self.capture_tick_interval),
+            ("retention_purge_interval", self.retention_purge_interval),
+            ("activity_retry_interval", self.activity_retry_interval),
+            ("supervisor_poll_interval", self.supervisor_poll_interval),
+        ] {
+            if value.is_zero() {
+                return Err(RuntimeSchedulerError::InvalidConfig(format!(
+                    "{name} must be greater than zero"
+                )));
+            }
+            if ChronoDuration::from_std(value).is_err() {
+                return Err(RuntimeSchedulerError::InvalidConfig(format!(
+                    "{name} is out of range"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeTaskStatus {
+    pub live: bool,
+    pub runs: u64,
+    pub failures: u64,
+    pub last_run_at: Option<Timestamp>,
+    pub next_run_at: Option<Timestamp>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchedulerCaptureSummary {
+    pub running: bool,
+    pub known_displays: usize,
+    pub enabled_displays: usize,
+    pub open_sessions: usize,
+    pub buffered_frame_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeSchedulerStatus {
+    pub running: bool,
+    pub paused: bool,
+    pub recording_state: RecordingState,
+    pub activity: RuntimeTaskStatus,
+    pub capture: RuntimeTaskStatus,
+    pub retention: RuntimeTaskStatus,
+    pub capture_status: Option<SchedulerCaptureSummary>,
+    pub last_purge: Option<DeleteReport>,
+    pub last_error: Option<String>,
+    pub started_at: Option<Timestamp>,
+    pub stopped_at: Option<Timestamp>,
+    pub shutdown_reason: Option<String>,
+}
+
+impl Default for RuntimeSchedulerStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            paused: false,
+            recording_state: RecordingState::Active,
+            activity: RuntimeTaskStatus::default(),
+            capture: RuntimeTaskStatus::default(),
+            retention: RuntimeTaskStatus::default(),
+            capture_status: None,
+            last_purge: None,
+            last_error: None,
+            started_at: None,
+            stopped_at: None,
+            shutdown_reason: None,
+        }
+    }
+}
+
+impl RuntimeSchedulerStatus {
+    pub fn summary(&self) -> String {
+        let state = match (self.running, self.paused) {
+            (false, _) => "stopped",
+            (true, true) => "paused",
+            (true, false) => "running",
+        };
+        format!(
+            "state={state} recording={} activity_live={} capture_live={} capture_ticks={} retention_runs={} failures={}",
+            recording_state_name(self.recording_state),
+            self.activity.live,
+            self.capture.live,
+            self.capture.runs,
+            self.retention.runs,
+            self.activity.failures + self.capture.failures + self.retention.failures
+        )
+    }
+
+    pub fn render_text(&self) -> String {
+        let mut lines = vec![
+            format!("runtime: {}", self.summary()),
+            format!(
+                "activity: live={} starts={} failures={} last_error={}",
+                self.activity.live,
+                self.activity.runs,
+                self.activity.failures,
+                self.activity.last_error.as_deref().unwrap_or("none")
+            ),
+            format!(
+                "capture: live={} ticks={} failures={} sessions={} last_error={}",
+                self.capture.live,
+                self.capture.runs,
+                self.capture.failures,
+                self.capture_status
+                    .as_ref()
+                    .map(|status| status.open_sessions)
+                    .unwrap_or(0),
+                self.capture.last_error.as_deref().unwrap_or("none")
+            ),
+            format!(
+                "retention: runs={} failures={} last_error={}",
+                self.retention.runs,
+                self.retention.failures,
+                self.retention.last_error.as_deref().unwrap_or("none")
+            ),
+        ];
+        if let Some(error) = &self.last_error {
+            lines.push(format!("last_error: {error}"));
+        }
+        lines.join("\n")
+    }
+}
+
+fn recording_state_name(state: RecordingState) -> &'static str {
+    match state {
+        RecordingState::Active => "active",
+        RecordingState::Paused => "paused",
+        RecordingState::Locked => "locked",
+        RecordingState::Idle => "idle",
+    }
+}
+
+pub trait SchedulerActivity: Send {
+    fn set_paused(&mut self, paused: bool) -> Result<(), String>;
+    fn health(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), String>;
+}
+
+pub trait SchedulerCapture: Send {
+    fn start(&mut self) -> Result<(), String>;
+    fn tick(&mut self, context: &CaptureContext) -> Result<CaptureOutcome, String>;
+    fn purge_expired(
+        &mut self,
+        _now: Timestamp,
+        _retention: RetentionPolicy,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn status(&self) -> Option<CaptureStatus> {
+        None
+    }
+    fn stop(&mut self) -> Result<(), String>;
+}
+
+pub trait SchedulerRetention: Send + Sync {
+    fn retention_policy(&self) -> Result<RetentionPolicy, String> {
+        Ok(RetentionPolicy::default())
+    }
+    fn purge(&self, now: Timestamp) -> Result<DeleteReport, String>;
+}
+
+pub trait CaptureContextProvider: Send + Sync {
+    fn context(&self, recording_state: RecordingState) -> Result<CaptureContext, String>;
+}
+
+pub type ActivityFactory =
+    Arc<dyn Fn() -> Result<Box<dyn SchedulerActivity>, String> + Send + Sync>;
+pub type CaptureFactory = Arc<dyn Fn() -> Result<Box<dyn SchedulerCapture>, String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RuntimeSchedulerHooks {
+    pub activity_factory: ActivityFactory,
+    pub capture_factory: CaptureFactory,
+    pub retention: Arc<dyn SchedulerRetention>,
+    pub context: Arc<dyn CaptureContextProvider>,
+}
+
+impl RuntimeSchedulerHooks {
+    pub fn new(
+        activity_factory: ActivityFactory,
+        capture_factory: CaptureFactory,
+        retention: Arc<dyn SchedulerRetention>,
+        context: Arc<dyn CaptureContextProvider>,
+    ) -> Self {
+        Self {
+            activity_factory,
+            capture_factory,
+            retention,
+            context,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    command: Option<Sender<Command>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+enum Command {
+    Pause(Sender<Result<RuntimeSchedulerStatus, RuntimeSchedulerError>>),
+    Resume(Sender<Result<RuntimeSchedulerStatus, RuntimeSchedulerError>>),
+    Stop,
+    RecordingChanged,
+}
+
+pub struct RuntimeScheduler {
+    config: RuntimeSchedulerConfig,
+    clock: Arc<dyn Clock>,
+    recording: Arc<RecordingController>,
+    hooks: RuntimeSchedulerHooks,
+    status: Arc<Mutex<RuntimeSchedulerStatus>>,
+    lifecycle: Mutex<Lifecycle>,
+}
+
+impl RuntimeScheduler {
+    pub fn new(
+        config: RuntimeSchedulerConfig,
+        clock: Arc<dyn Clock>,
+        recording: Arc<RecordingController>,
+        hooks: RuntimeSchedulerHooks,
+    ) -> Result<Self, RuntimeSchedulerError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            clock,
+            recording,
+            hooks,
+            status: Arc::new(Mutex::new(RuntimeSchedulerStatus::default())),
+            lifecycle: Mutex::new(Lifecycle::default()),
+        })
+    }
+
+    pub fn config(&self) -> &RuntimeSchedulerConfig {
+        &self.config
+    }
+
+    pub fn status(&self) -> RuntimeSchedulerStatus {
+        let mut status = lock_status(&self.status);
+        if let Ok(recording) = self.recording.status() {
+            status.recording_state = recording.state;
+            status.paused = recording.state == RecordingState::Paused;
+        }
+        status.clone()
+    }
+
+    pub fn start(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| RuntimeSchedulerError::Thread("scheduler lock poisoned".into()))?;
+        if lifecycle.worker.is_some() {
+            drop(lifecycle);
+            return Ok(self.status());
+        }
+        let (command_tx, command_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker_context = WorkerContext {
+            config: self.config.clone(),
+            clock: self.clock.clone(),
+            recording: self.recording.clone(),
+            hooks: self.hooks.clone(),
+            status: self.status.clone(),
+        };
+        let subscription_tx = command_tx.clone();
+        let worker = thread::Builder::new()
+            .name("thendock-runtime-scheduler".to_owned())
+            .spawn(move || run_worker(worker_context, command_rx, subscription_tx, ready_tx))
+            .map_err(|error| RuntimeSchedulerError::Thread(error.to_string()))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {
+                lifecycle.command = Some(command_tx);
+                lifecycle.worker = Some(worker);
+                drop(lifecycle);
+                Ok(self.status())
+            }
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                Err(error)
+            }
+            Err(error) => {
+                let _ = worker.join();
+                Err(RuntimeSchedulerError::Thread(error.to_string()))
+            }
+        }
+    }
+
+    pub fn stop(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| RuntimeSchedulerError::Thread("scheduler lock poisoned".into()))?;
+        let Some(worker) = lifecycle.worker.take() else {
+            drop(lifecycle);
+            return Ok(self.status());
+        };
+        if let Some(command) = lifecycle.command.take() {
+            let _ = command.send(Command::Stop);
+        }
+        if worker.join().is_err() {
+            let mut status = lock_status(&self.status);
+            status.running = false;
+            status.stopped_at = Some(self.clock.now());
+            status.last_error = Some("scheduler worker panicked".to_owned());
+            drop(status);
+            return Err(RuntimeSchedulerError::Thread(
+                "scheduler worker panicked".to_owned(),
+            ));
+        }
+        drop(lifecycle);
+        Ok(self.status())
+    }
+
+    pub fn pause(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        self.send_recording_command(true)
+    }
+
+    pub fn resume(&self) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        self.send_recording_command(false)
+    }
+
+    fn send_recording_command(
+        &self,
+        paused: bool,
+    ) -> Result<RuntimeSchedulerStatus, RuntimeSchedulerError> {
+        let lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| RuntimeSchedulerError::Thread("scheduler lock poisoned".into()))?;
+        let Some(command) = lifecycle.command.as_ref() else {
+            if paused {
+                self.recording
+                    .pause_manual()
+                    .map_err(|error| RuntimeSchedulerError::Recording(error.to_string()))?;
+            } else {
+                self.recording
+                    .resume_manual()
+                    .map_err(|error| RuntimeSchedulerError::Recording(error.to_string()))?;
+            }
+            drop(lifecycle);
+            return Ok(self.status());
+        };
+        let (completion_tx, completion_rx) = mpsc::channel();
+        command
+            .send(if paused {
+                Command::Pause(completion_tx)
+            } else {
+                Command::Resume(completion_tx)
+            })
+            .map_err(|_| RuntimeSchedulerError::WorkerUnavailable)?;
+        let result = completion_rx
+            .recv()
+            .map_err(|_| RuntimeSchedulerError::WorkerUnavailable)?;
+        drop(lifecycle);
+        result
+    }
+}
+
+impl Drop for RuntimeScheduler {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[derive(Clone)]
+struct WorkerContext {
+    config: RuntimeSchedulerConfig,
+    clock: Arc<dyn Clock>,
+    recording: Arc<RecordingController>,
+    hooks: RuntimeSchedulerHooks,
+    status: Arc<Mutex<RuntimeSchedulerStatus>>,
+}
+
+struct LiveTasks {
+    activity: Option<Box<dyn SchedulerActivity>>,
+    activity_paused: Option<bool>,
+    next_activity_attempt: Option<Timestamp>,
+    next_pause_sync: Option<Timestamp>,
+    capture: Option<Box<dyn SchedulerCapture>>,
+    next_capture_attempt: Option<Timestamp>,
+    next_capture: Option<Timestamp>,
+    next_retention: Option<Timestamp>,
+    capture_state: RecordingState,
+}
+
+impl LiveTasks {
+    fn new(now: Timestamp, capture_state: RecordingState) -> Self {
+        Self {
+            activity: None,
+            activity_paused: None,
+            next_activity_attempt: Some(now),
+            next_pause_sync: None,
+            capture: None,
+            next_capture_attempt: Some(now),
+            next_capture: (capture_state == RecordingState::Active).then_some(now),
+            next_retention: Some(now),
+            capture_state,
+        }
+    }
+}
+
+fn lock_status(
+    status: &Arc<Mutex<RuntimeSchedulerStatus>>,
+) -> std::sync::MutexGuard<'_, RuntimeSchedulerStatus> {
+    status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn run_worker(
+    context: WorkerContext,
+    commands: mpsc::Receiver<Command>,
+    subscription_commands: Sender<Command>,
+    ready: Sender<Result<(), RuntimeSchedulerError>>,
+) {
+    let started_at = context.clock.now();
+    let initial_state = context.recording.state().unwrap_or(RecordingState::Active);
+    let subscription_id = context
+        .recording
+        .subscribe(move |_| {
+            let _ = subscription_commands.send(Command::RecordingChanged);
+        })
+        .ok();
+    {
+        let mut status = lock_status(&context.status);
+        *status = RuntimeSchedulerStatus {
+            running: true,
+            paused: initial_state == RecordingState::Paused,
+            recording_state: initial_state,
+            started_at: Some(started_at),
+            ..RuntimeSchedulerStatus::default()
+        };
+    }
+    let mut live = LiveTasks::new(started_at, initial_state);
+    let mut last_state = initial_state;
+    let mut wait_for_control = false;
+    let mut ready = Some(ready);
+
+    let shutdown_reason = loop {
+        let control = if wait_for_control {
+            match commands.recv_timeout(context.config.supervisor_poll_interval) {
+                Ok(command) => Some(Ok(command)),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Err(())),
+            }
+        } else {
+            match commands.try_recv() {
+                Ok(command) => Some(Ok(command)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            }
+        };
+        let mut completion = None;
+        match control {
+            Some(Err(())) => break "control_channel_closed".to_owned(),
+            Some(Ok(Command::Stop)) => break "stop_requested".to_owned(),
+            Some(Ok(Command::Pause(ack))) => match context.recording.pause_manual() {
+                Ok(recording) => {
+                    last_state = recording.state;
+                    completion = Some(ack);
+                }
+                Err(error) => {
+                    let _ = ack.send(Err(RuntimeSchedulerError::Recording(error.to_string())));
+                }
+            },
+            Some(Ok(Command::Resume(ack))) => match context.recording.resume_manual() {
+                Ok(recording) => {
+                    last_state = recording.state;
+                    completion = Some(ack);
+                }
+                Err(error) => {
+                    let _ = ack.send(Err(RuntimeSchedulerError::Recording(error.to_string())));
+                }
+            },
+            Some(Ok(Command::RecordingChanged)) | None => {}
+        }
+
+        let now = context.clock.now();
+        let controller_ok = refresh_recording_state(&context, &mut last_state);
+        check_activity_health(&context, &mut live, now);
+        ensure_activity(&context, &mut live, last_state, now);
+        ensure_capture(&context, &mut live, last_state, now);
+        sync_activity_pause(&context, &mut live, last_state, now);
+        run_retention_if_due(&context, &mut live, now);
+        if controller_ok {
+            run_capture_if_due(&context, &mut live, last_state, now);
+        } else {
+            record_global_error(
+                &context,
+                "recording state unavailable; capture skipped".to_owned(),
+            );
+        }
+        publish_worker_status(&context, &live, last_state, true, None);
+        if let Some(ack) = completion {
+            let _ = ack.send(Ok(context_status(&context)));
+        }
+        if let Some(ready) = ready.take() {
+            if ready.send(Ok(())).is_err() {
+                break "startup_cancelled".to_owned();
+            }
+        }
+        wait_for_control = true;
+    };
+
+    cleanup_worker(&context, Some(&mut live), subscription_id, &shutdown_reason);
+}
+
+enum TaskKind {
+    Activity,
+    Capture,
+    Retention,
+}
+
+fn refresh_recording_state(context: &WorkerContext, last_state: &mut RecordingState) -> bool {
+    match context.recording.status() {
+        Ok(recording) => {
+            *last_state = recording.state;
+            true
+        }
+        Err(error) => {
+            record_global_error(context, format!("recording controller failed: {error}"));
+            false
+        }
+    }
+}
+
+fn check_activity_health(context: &WorkerContext, live: &mut LiveTasks, now: Timestamp) {
+    let failure = live
+        .activity
+        .as_mut()
+        .and_then(|activity| activity.health().err());
+    let Some(error) = failure else {
+        return;
+    };
+    record_task_error(
+        context,
+        TaskKind::Activity,
+        format!("activity provider failed: {error}"),
+    );
+    if let Some(mut activity) = live.activity.take() {
+        if let Err(stop_error) = activity.stop() {
+            record_task_error(
+                context,
+                TaskKind::Activity,
+                format!("activity stop after failure: {stop_error}"),
+            );
+        }
+    }
+    live.activity_paused = None;
+    live.next_pause_sync = None;
+    live.next_activity_attempt = Some(add_interval(now, context.config.activity_retry_interval));
+}
+
+fn ensure_activity(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    recording_state: RecordingState,
+    now: Timestamp,
+) {
+    if live.activity.is_some()
+        || !live
+            .next_activity_attempt
+            .is_some_and(|attempt| now >= attempt)
+    {
+        return;
+    }
+    {
+        let mut status = lock_status(&context.status);
+        status.activity.runs += 1;
+        status.activity.last_run_at = Some(now);
+    }
+    match (context.hooks.activity_factory)() {
+        Ok(mut activity) => {
+            let paused = recording_state == RecordingState::Paused;
+            if let Err(error) = activity.set_paused(paused) {
+                record_task_error(
+                    context,
+                    TaskKind::Activity,
+                    format!("activity pause sync failed: {error}"),
+                );
+                let _ = activity.stop();
+                live.next_activity_attempt =
+                    Some(add_interval(now, context.config.activity_retry_interval));
+                return;
+            }
+            live.activity = Some(activity);
+            live.activity_paused = Some(paused);
+            live.next_activity_attempt = None;
+            live.next_pause_sync = None;
+            let mut status = lock_status(&context.status);
+            status.activity.live = true;
+            status.activity.last_error = None;
+        }
+        Err(error) => {
+            record_task_error(
+                context,
+                TaskKind::Activity,
+                format!("activity start failed: {error}"),
+            );
+            live.next_activity_attempt =
+                Some(add_interval(now, context.config.activity_retry_interval));
+        }
+    }
+}
+
+fn ensure_capture(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    recording_state: RecordingState,
+    now: Timestamp,
+) {
+    if live.capture.is_some()
+        || !live
+            .next_capture_attempt
+            .is_some_and(|attempt| now >= attempt)
+    {
+        return;
+    }
+    match (context.hooks.capture_factory)() {
+        Ok(mut capture) => {
+            if let Err(error) = capture.start() {
+                record_task_error(
+                    context,
+                    TaskKind::Capture,
+                    format!("capture start failed: {error}"),
+                );
+                let _ = capture.stop();
+                live.next_capture_attempt =
+                    Some(add_interval(now, context.config.activity_retry_interval));
+                return;
+            }
+            update_capture_status(context, capture.as_ref());
+            live.capture = Some(capture);
+            live.next_capture_attempt = None;
+            live.next_capture = (recording_state == RecordingState::Active).then_some(now);
+            let mut status = lock_status(&context.status);
+            status.capture.live = true;
+            status.capture.last_error = None;
+        }
+        Err(error) => {
+            record_task_error(
+                context,
+                TaskKind::Capture,
+                format!("capture assembly failed: {error}"),
+            );
+            live.next_capture_attempt =
+                Some(add_interval(now, context.config.activity_retry_interval));
+        }
+    }
+}
+
+fn sync_activity_pause(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    recording_state: RecordingState,
+    now: Timestamp,
+) {
+    let desired = recording_state == RecordingState::Paused;
+    if live.activity.is_none() || live.activity_paused == Some(desired) {
+        return;
+    }
+    if live.next_pause_sync.is_some_and(|attempt| now < attempt) {
+        return;
+    }
+    let result = live
+        .activity
+        .as_mut()
+        .expect("checked above")
+        .set_paused(desired);
+    match result {
+        Ok(()) => {
+            live.activity_paused = Some(desired);
+            live.next_pause_sync = None;
+            let mut status = lock_status(&context.status);
+            status.activity.last_error = None;
+        }
+        Err(error) => {
+            record_task_error(
+                context,
+                TaskKind::Activity,
+                format!("activity pause sync failed: {error}"),
+            );
+            live.next_pause_sync = Some(add_interval(now, context.config.activity_retry_interval));
+        }
+    }
+}
+
+fn run_retention_if_due(context: &WorkerContext, live: &mut LiveTasks, now: Timestamp) {
+    if !live.next_retention.is_some_and(|due| now >= due) {
+        return;
+    }
+    {
+        let mut status = lock_status(&context.status);
+        status.retention.runs += 1;
+        status.retention.last_run_at = Some(now);
+    }
+    match context.hooks.retention.retention_policy() {
+        Ok(policy) => {
+            if let Some(capture) = live.capture.as_mut() {
+                if let Err(error) = capture.purge_expired(now, policy) {
+                    record_task_error(
+                        context,
+                        TaskKind::Capture,
+                        format!("capture retention cleanup failed: {error}"),
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            record_task_error(
+                context,
+                TaskKind::Retention,
+                format!("retention policy unavailable: {error}"),
+            );
+        }
+    }
+    match context.hooks.retention.purge(now) {
+        Ok(report) => {
+            let mut status = lock_status(&context.status);
+            status.last_purge = Some(report);
+            status.retention.last_error = None;
+        }
+        Err(error) => {
+            record_task_error(
+                context,
+                TaskKind::Retention,
+                format!("retention purge failed: {error}"),
+            );
+        }
+    }
+    live.next_retention = Some(add_interval(
+        context.clock.now(),
+        context.config.retention_purge_interval,
+    ));
+}
+
+fn run_capture_if_due(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    recording_state: RecordingState,
+    now: Timestamp,
+) {
+    if live.capture_state != recording_state {
+        let was_active = live.capture_state == RecordingState::Active;
+        live.capture_state = recording_state;
+        if recording_state == RecordingState::Active {
+            live.next_capture = Some(now);
+        } else {
+            if was_active {
+                tick_capture(context, live, recording_state, now);
+            }
+            live.next_capture = None;
+        }
+    }
+    if recording_state != RecordingState::Active {
+        live.next_capture = None;
+        return;
+    }
+    if live.capture.is_some() && live.next_capture.is_none() {
+        live.next_capture = Some(now);
+    }
+    if !live.next_capture.is_some_and(|due| now >= due) {
+        return;
+    }
+    tick_capture(context, live, recording_state, now);
+    live.next_capture = Some(add_interval(
+        context.clock.now(),
+        context.config.capture_tick_interval,
+    ));
+}
+
+fn tick_capture(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    recording_state: RecordingState,
+    now: Timestamp,
+) {
+    let Some(capture) = live.capture.as_mut() else {
+        return;
+    };
+    {
+        let mut status = lock_status(&context.status);
+        status.capture.runs += 1;
+        status.capture.last_run_at = Some(now);
+    }
+    let result = match context.hooks.context.context(recording_state) {
+        Ok(capture_context) => capture.tick(&capture_context),
+        Err(error) => {
+            let fallback_state = if recording_state == RecordingState::Active {
+                RecordingState::Locked
+            } else {
+                recording_state
+            };
+            let _ = capture.tick(&CaptureContext {
+                recording_state: fallback_state,
+                ..CaptureContext::default()
+            });
+            Err(error)
+        }
+    };
+    match result {
+        Ok(_) => {
+            let mut status = lock_status(&context.status);
+            status.capture.last_error = None;
+        }
+        Err(error) => {
+            record_task_error(
+                context,
+                TaskKind::Capture,
+                format!("capture tick failed: {error}"),
+            );
+        }
+    }
+    update_capture_status(context, capture.as_ref());
+}
+
+fn record_task_error(context: &WorkerContext, task: TaskKind, message: String) {
+    let message = sanitize_error(message);
+    let mut status = lock_status(&context.status);
+    let task_status = match task {
+        TaskKind::Activity => &mut status.activity,
+        TaskKind::Capture => &mut status.capture,
+        TaskKind::Retention => &mut status.retention,
+    };
+    task_status.failures += 1;
+    task_status.last_error = Some(message.clone());
+    status.last_error = Some(message);
+}
+
+fn record_global_error(context: &WorkerContext, message: String) {
+    lock_status(&context.status).last_error = Some(sanitize_error(message));
+}
+
+fn sanitize_error(message: String) -> String {
+    let single_line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= 240 {
+        return single_line;
+    }
+    single_line.chars().take(237).collect::<String>() + "..."
+}
+
+fn update_capture_status(context: &WorkerContext, capture: &dyn SchedulerCapture) {
+    let summary = capture.status().map(|status| SchedulerCaptureSummary {
+        running: status.running,
+        known_displays: status.known_displays,
+        enabled_displays: status.enabled_displays,
+        open_sessions: status.open_sessions,
+        buffered_frame_bytes: status.buffered_frame_bytes,
+    });
+    lock_status(&context.status).capture_status = summary;
+}
+
+fn publish_worker_status(
+    context: &WorkerContext,
+    live: &LiveTasks,
+    recording_state: RecordingState,
+    running: bool,
+    shutdown: Option<(&str, Timestamp)>,
+) {
+    let mut status = lock_status(&context.status);
+    status.running = running;
+    status.paused = recording_state == RecordingState::Paused;
+    status.recording_state = recording_state;
+    status.activity.live = live.activity.is_some();
+    status.capture.live = live.capture.is_some();
+    status.retention.live = running;
+    status.activity.next_run_at = if live.activity.is_some() {
+        live.next_pause_sync
+    } else {
+        live.next_activity_attempt
+    };
+    status.capture.next_run_at = if live.capture.is_some() {
+        live.next_capture
+    } else {
+        live.next_capture_attempt
+    };
+    status.retention.next_run_at = live.next_retention;
+    if let Some((reason, stopped_at)) = shutdown {
+        status.stopped_at = Some(stopped_at);
+        status.shutdown_reason = Some(reason.to_owned());
+    }
+}
+
+fn cleanup_worker(
+    context: &WorkerContext,
+    mut live: Option<&mut LiveTasks>,
+    subscription_id: Option<u64>,
+    shutdown_reason: &str,
+) {
+    if let Some(tasks) = live.as_deref_mut() {
+        if let Some(mut capture) = tasks.capture.take() {
+            let status = capture.status().map(|status| SchedulerCaptureSummary {
+                running: status.running,
+                known_displays: status.known_displays,
+                enabled_displays: status.enabled_displays,
+                open_sessions: status.open_sessions,
+                buffered_frame_bytes: status.buffered_frame_bytes,
+            });
+            if let Err(error) = capture.stop() {
+                record_task_error(
+                    context,
+                    TaskKind::Capture,
+                    format!("capture shutdown failed: {error}"),
+                );
+            }
+            let final_status = capture.status().map(|status| SchedulerCaptureSummary {
+                running: status.running,
+                known_displays: status.known_displays,
+                enabled_displays: status.enabled_displays,
+                open_sessions: status.open_sessions,
+                buffered_frame_bytes: status.buffered_frame_bytes,
+            });
+            lock_status(&context.status).capture_status = final_status.or(status);
+        }
+        if let Some(mut activity) = tasks.activity.take() {
+            if let Err(error) = activity.stop() {
+                record_task_error(
+                    context,
+                    TaskKind::Activity,
+                    format!("activity shutdown failed: {error}"),
+                );
+            }
+        }
+        tasks.activity_paused = None;
+        tasks.next_activity_attempt = None;
+        tasks.next_capture_attempt = None;
+        tasks.next_capture = None;
+        tasks.next_retention = None;
+    }
+    if let Some(id) = subscription_id {
+        let _ = context.recording.unsubscribe(id);
+    }
+    let recording_state = context.recording.state().unwrap_or(RecordingState::Active);
+    let stopped_at = context.clock.now();
+    if let Some(tasks) = live.as_deref() {
+        publish_worker_status(
+            context,
+            tasks,
+            recording_state,
+            false,
+            Some((shutdown_reason, stopped_at)),
+        );
+    } else {
+        let mut status = lock_status(&context.status);
+        status.running = false;
+        status.paused = recording_state == RecordingState::Paused;
+        status.recording_state = recording_state;
+        status.activity.live = false;
+        status.capture.live = false;
+        status.retention.live = false;
+        status.stopped_at = Some(stopped_at);
+        status.shutdown_reason = Some(shutdown_reason.to_owned());
+    }
+}
+
+fn add_interval(now: Timestamp, interval: Duration) -> Timestamp {
+    let delta = ChronoDuration::from_std(interval).unwrap_or_else(|_| ChronoDuration::seconds(1));
+    now.checked_add_signed(delta).unwrap_or(now)
+}
+
+fn context_status(context: &WorkerContext) -> RuntimeSchedulerStatus {
+    lock_status(&context.status).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use chrono::{TimeZone, Utc};
+    use thendock_activity::{
+        ActivityCollector, ActivityConfig, ActivityProvider, ActivityResult, CollectorConfig,
+        MemoryActivitySink, MemoryRunMarkerStore, ProviderEvent, ProviderEventSender,
+        ProviderSample, WorkspaceState,
+    };
+    use thendock_core::{
+        Capabilities, ContextStore, Observation, SearchQuery, SourceKind, SourceRef,
+        SyntheticScene, VisualEvidence,
+    };
+    use thendock_privacy::{LifecycleService, NoopPendingTasks};
+
+    use crate::config::AppConfig;
+    use crate::runtime_support::StoreLifecycleRetention;
+    use crate::AppRuntime;
+
+    fn t0() -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0)
+            .single()
+            .expect("valid timestamp")
+    }
+
+    struct ManualClock {
+        now: Mutex<Timestamp>,
+    }
+
+    impl ManualClock {
+        fn new(now: Timestamp) -> Arc<Self> {
+            Arc::new(Self {
+                now: Mutex::new(now),
+            })
+        }
+
+        fn advance(&self, duration: ChronoDuration) {
+            *self.now.lock().expect("clock lock") += duration;
+        }
+    }
+
+    impl Clock for ManualClock {
+        fn now(&self) -> Timestamp {
+            *self.now.lock().expect("clock lock")
+        }
+    }
+
+    fn fast_config(capture: Duration, retention: Duration) -> RuntimeSchedulerConfig {
+        RuntimeSchedulerConfig {
+            capture_tick_interval: capture,
+            retention_purge_interval: retention,
+            activity_retry_interval: Duration::from_secs(60),
+            supervisor_poll_interval: Duration::from_millis(5),
+        }
+    }
+
+    fn wait_until(label: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {label}");
+    }
+
+    struct FixedContext;
+
+    impl CaptureContextProvider for FixedContext {
+        fn context(&self, recording_state: RecordingState) -> Result<CaptureContext, String> {
+            Ok(CaptureContext {
+                recording_state,
+                ..CaptureContext::default()
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct ActivityState {
+        creates: AtomicUsize,
+        stops: AtomicUsize,
+        live: AtomicBool,
+        paused: AtomicBool,
+        pause_updates: Mutex<Vec<bool>>,
+    }
+
+    struct FakeActivity {
+        state: Arc<ActivityState>,
+    }
+
+    impl SchedulerActivity for FakeActivity {
+        fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+            self.state.paused.store(paused, Ordering::SeqCst);
+            self.state
+                .pause_updates
+                .lock()
+                .expect("pause log")
+                .push(paused);
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.state.stops.fetch_add(1, Ordering::SeqCst);
+            self.state.live.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureState {
+        creates: AtomicUsize,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        ticks: AtomicUsize,
+        active_ticks: AtomicUsize,
+        paused_ticks: AtomicUsize,
+        live: AtomicBool,
+        fail_ticks: AtomicBool,
+        in_tick: AtomicBool,
+        overlap: AtomicBool,
+        states: Mutex<Vec<RecordingState>>,
+    }
+
+    struct FakeCapture {
+        state: Arc<CaptureState>,
+    }
+
+    impl SchedulerCapture for FakeCapture {
+        fn start(&mut self) -> Result<(), String> {
+            self.state.starts.fetch_add(1, Ordering::SeqCst);
+            self.state.live.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn tick(&mut self, context: &CaptureContext) -> Result<CaptureOutcome, String> {
+            if self.state.in_tick.swap(true, Ordering::SeqCst) {
+                self.state.overlap.store(true, Ordering::SeqCst);
+            }
+            self.state.ticks.fetch_add(1, Ordering::SeqCst);
+            self.state
+                .states
+                .lock()
+                .expect("state log")
+                .push(context.recording_state);
+            match context.recording_state {
+                RecordingState::Active => {
+                    self.state.active_ticks.fetch_add(1, Ordering::SeqCst);
+                }
+                RecordingState::Paused => {
+                    self.state.paused_ticks.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            thread::sleep(Duration::from_millis(1));
+            let failed = self.state.fail_ticks.load(Ordering::SeqCst);
+            self.state.in_tick.store(false, Ordering::SeqCst);
+            if failed {
+                return Err("synthetic capture failure\nwith detail".to_owned());
+            }
+            Ok(CaptureOutcome {
+                sampled_at: Utc.timestamp_opt(0, 0).single().expect("epoch"),
+                events: Vec::new(),
+                gap_ids_touched: Vec::new(),
+            })
+        }
+
+        fn status(&self) -> Option<CaptureStatus> {
+            Some(CaptureStatus {
+                running: self.state.live.load(Ordering::SeqCst),
+                known_displays: 1,
+                enabled_displays: 1,
+                open_sessions: 0,
+                buffered_frame_bytes: 0,
+            })
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.state.stops.fetch_add(1, Ordering::SeqCst);
+            self.state.live.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct RetentionState {
+        runs: AtomicUsize,
+        failures: AtomicUsize,
+        fail_next: AtomicBool,
+        in_purge: AtomicBool,
+        overlap: AtomicBool,
+        last_reports: Mutex<Vec<DeleteReport>>,
+    }
+
+    struct FakeRetention {
+        state: Arc<RetentionState>,
+    }
+
+    impl SchedulerRetention for FakeRetention {
+        fn purge(&self, _now: Timestamp) -> Result<DeleteReport, String> {
+            if self.state.in_purge.swap(true, Ordering::SeqCst) {
+                self.state.overlap.store(true, Ordering::SeqCst);
+            }
+            self.state.runs.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(1));
+            self.state.in_purge.store(false, Ordering::SeqCst);
+            if self.state.fail_next.swap(false, Ordering::SeqCst) {
+                self.state.failures.fetch_add(1, Ordering::SeqCst);
+                return Err("synthetic retention failure".to_owned());
+            }
+            let report = DeleteReport {
+                derived_items: 1,
+                ..DeleteReport::default()
+            };
+            self.state
+                .last_reports
+                .lock()
+                .expect("report log")
+                .push(report.clone());
+            Ok(report)
+        }
+    }
+
+    fn fake_hooks(
+        activity: Arc<ActivityState>,
+        capture: Arc<CaptureState>,
+        retention: Arc<RetentionState>,
+    ) -> RuntimeSchedulerHooks {
+        let activity_factory: ActivityFactory = Arc::new(move || {
+            activity.creates.fetch_add(1, Ordering::SeqCst);
+            activity.live.store(true, Ordering::SeqCst);
+            Ok(Box::new(FakeActivity {
+                state: activity.clone(),
+            }) as Box<dyn SchedulerActivity>)
+        });
+        let capture_factory: CaptureFactory = Arc::new(move || {
+            capture.creates.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeCapture {
+                state: capture.clone(),
+            }) as Box<dyn SchedulerCapture>)
+        });
+        RuntimeSchedulerHooks::new(
+            activity_factory,
+            capture_factory,
+            Arc::new(FakeRetention { state: retention }),
+            Arc::new(FixedContext),
+        )
+    }
+
+    fn test_scheduler(
+        config: RuntimeSchedulerConfig,
+        clock: Arc<dyn Clock>,
+        recording: Arc<RecordingController>,
+        hooks: RuntimeSchedulerHooks,
+    ) -> RuntimeScheduler {
+        RuntimeScheduler::new(config, clock, recording, hooks).expect("scheduler")
+    }
+
+    #[test]
+    fn rapid_repeated_start_and_stop_are_idempotent_and_release_tasks() {
+        let clock = ManualClock::new(t0());
+        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let activity = Arc::new(ActivityState::default());
+        let capture = Arc::new(CaptureState::default());
+        let retention = Arc::new(RetentionState::default());
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(60), Duration::from_secs(3600)),
+            clock.clone(),
+            recording,
+            fake_hooks(activity.clone(), capture.clone(), retention),
+        );
+
+        let first = scheduler.start().expect("first start");
+        let second = scheduler.start().expect("second start");
+        assert!(first.running && second.running);
+        wait_until("activity and capture live", || {
+            activity.live.load(Ordering::SeqCst) && capture.live.load(Ordering::SeqCst)
+        });
+        assert_eq!(activity.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 1);
+        scheduler.stop().expect("first stop");
+        scheduler.stop().expect("second stop");
+        assert_eq!(activity.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.stops.load(Ordering::SeqCst), 1);
+        assert!(!activity.live.load(Ordering::SeqCst));
+        assert!(!capture.live.load(Ordering::SeqCst));
+        assert!(!scheduler.status().running);
+
+        for _ in 0..5 {
+            scheduler.start().expect("restart");
+            wait_until("replacement tasks live", || {
+                activity.live.load(Ordering::SeqCst) && capture.live.load(Ordering::SeqCst)
+            });
+            scheduler.stop().expect("restart stop");
+        }
+        assert_eq!(activity.creates.load(Ordering::SeqCst), 6);
+        assert_eq!(capture.creates.load(Ordering::SeqCst), 6);
+        assert_eq!(activity.stops.load(Ordering::SeqCst), 6);
+        assert_eq!(capture.stops.load(Ordering::SeqCst), 6);
+        let ticks = capture.ticks.load(Ordering::SeqCst);
+        clock.advance(ChronoDuration::seconds(120));
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(capture.ticks.load(Ordering::SeqCst), ticks);
+        assert!(scheduler.status().stopped_at.is_some());
+    }
+
+    #[test]
+    fn pause_resume_uses_shared_state_without_overlapping_or_catching_up_ticks() {
+        let clock = ManualClock::new(t0());
+        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let activity = Arc::new(ActivityState::default());
+        let capture = Arc::new(CaptureState::default());
+        let retention = Arc::new(RetentionState::default());
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(10), Duration::from_secs(3600)),
+            clock.clone(),
+            recording.clone(),
+            fake_hooks(activity.clone(), capture.clone(), retention),
+        );
+
+        scheduler.start().expect("start");
+        wait_until("initial active capture tick", || {
+            capture.active_ticks.load(Ordering::SeqCst) >= 1 && activity.live.load(Ordering::SeqCst)
+        });
+        clock.advance(ChronoDuration::seconds(10));
+        wait_until("second scheduled capture tick", || {
+            capture.active_ticks.load(Ordering::SeqCst) >= 2
+        });
+        let active_before_pause = capture.active_ticks.load(Ordering::SeqCst);
+
+        let paused = scheduler.pause().expect("pause");
+        assert!(paused.paused);
+        assert_eq!(paused.recording_state, RecordingState::Paused);
+        assert!(activity.paused.load(Ordering::SeqCst));
+        assert!(capture.paused_ticks.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            capture.active_ticks.load(Ordering::SeqCst),
+            active_before_pause
+        );
+
+        clock.advance(ChronoDuration::seconds(60));
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            capture.active_ticks.load(Ordering::SeqCst),
+            active_before_pause
+        );
+        assert!(activity.paused.load(Ordering::SeqCst));
+
+        let resumed = scheduler.resume().expect("resume");
+        assert!(!resumed.paused);
+        assert_eq!(resumed.recording_state, RecordingState::Active);
+        assert!(!activity.paused.load(Ordering::SeqCst));
+        wait_until("one immediate tick after resume", || {
+            capture.active_ticks.load(Ordering::SeqCst) > active_before_pause
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            capture.active_ticks.load(Ordering::SeqCst),
+            active_before_pause + 1,
+            "paused time must not cause catch-up ticks"
+        );
+        clock.advance(ChronoDuration::seconds(10));
+        wait_until("next normal tick", || {
+            capture.active_ticks.load(Ordering::SeqCst) >= active_before_pause + 2
+        });
+        scheduler.stop().expect("stop");
+        assert!(!capture.overlap.load(Ordering::SeqCst));
+        let pause_updates = activity.pause_updates.lock().expect("pause log").clone();
+        assert!(pause_updates.ends_with(&[true, false]));
+    }
+
+    #[test]
+    fn retention_keeps_running_while_capture_is_paused() {
+        let clock = ManualClock::new(t0());
+        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let activity = Arc::new(ActivityState::default());
+        let capture = Arc::new(CaptureState::default());
+        let retention = Arc::new(RetentionState::default());
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(10), Duration::from_secs(20)),
+            clock.clone(),
+            recording,
+            fake_hooks(activity, capture.clone(), retention.clone()),
+        );
+        scheduler.start().expect("start");
+        wait_until("initial purge and tick", || {
+            retention.runs.load(Ordering::SeqCst) >= 1
+                && capture.active_ticks.load(Ordering::SeqCst) >= 1
+        });
+        scheduler.pause().expect("pause");
+        let active_ticks = capture.active_ticks.load(Ordering::SeqCst);
+        clock.advance(ChronoDuration::seconds(20));
+        wait_until("purge during pause", || {
+            retention.runs.load(Ordering::SeqCst) >= 2
+        });
+        assert_eq!(capture.active_ticks.load(Ordering::SeqCst), active_ticks);
+        let status = scheduler.status();
+        assert!(status.paused);
+        assert_eq!(status.retention.failures, 0);
+        assert!(!retention.overlap.load(Ordering::SeqCst));
+        scheduler.stop().expect("stop");
+    }
+
+    #[test]
+    fn external_recording_controller_changes_wake_and_pause_activity() {
+        let clock = ManualClock::new(t0());
+        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let activity = Arc::new(ActivityState::default());
+        let capture = Arc::new(CaptureState::default());
+        let retention = Arc::new(RetentionState::default());
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(10), Duration::from_secs(3600)),
+            clock,
+            recording.clone(),
+            fake_hooks(activity.clone(), capture, retention),
+        );
+        scheduler.start().expect("start");
+        wait_until("activity live", || activity.live.load(Ordering::SeqCst));
+        recording.pause_manual().expect("external pause");
+        wait_until("collector paused by controller change", || {
+            activity.paused.load(Ordering::SeqCst)
+                && scheduler.status().paused
+                && scheduler.status().recording_state == RecordingState::Paused
+        });
+        recording.resume_manual().expect("external resume");
+        wait_until("collector resumed by controller change", || {
+            !activity.paused.load(Ordering::SeqCst)
+                && !scheduler.status().paused
+                && scheduler.status().recording_state == RecordingState::Active
+        });
+        scheduler.stop().expect("stop");
+    }
+
+    #[test]
+    fn task_errors_are_isolated_and_successful_jobs_continue_and_recover() {
+        let clock = ManualClock::new(t0());
+        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let activity = Arc::new(ActivityState::default());
+        let capture = Arc::new(CaptureState::default());
+        capture.fail_ticks.store(true, Ordering::SeqCst);
+        let retention = Arc::new(RetentionState::default());
+        retention.fail_next.store(true, Ordering::SeqCst);
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(10), Duration::from_secs(10)),
+            clock.clone(),
+            recording,
+            fake_hooks(activity.clone(), capture.clone(), retention.clone()),
+        );
+
+        scheduler.start().expect("start");
+        wait_until("initial attempts", || {
+            capture.ticks.load(Ordering::SeqCst) >= 1 && retention.runs.load(Ordering::SeqCst) >= 1
+        });
+        wait_until("activity remains live", || {
+            activity.live.load(Ordering::SeqCst)
+        });
+        clock.advance(ChronoDuration::seconds(10));
+        wait_until("retention recovers while capture still fails", || {
+            retention.runs.load(Ordering::SeqCst) >= 2 && scheduler.status().capture.failures >= 2
+        });
+        let mid = scheduler.status();
+        assert!(mid.running);
+        assert!(mid.activity.live);
+        assert!(mid.capture.failures >= 2);
+        assert_eq!(mid.retention.failures, 1);
+        assert!(mid.capture.last_error.as_deref().is_some_and(|error| {
+            error.contains("synthetic capture failure") && !error.contains('\n')
+        }));
+        assert!(mid.retention.last_error.is_none());
+
+        capture.fail_ticks.store(false, Ordering::SeqCst);
+        clock.advance(ChronoDuration::seconds(10));
+        wait_until("capture recovers", || {
+            capture.ticks.load(Ordering::SeqCst) >= 3
+                && scheduler.status().capture.last_error.is_none()
+        });
+        let recovered = scheduler.status();
+        assert_eq!(recovered.retention.failures, 1);
+        assert!(recovered.retention.runs >= 3);
+        assert!(recovered.retention.live);
+        assert_eq!(
+            recovered.retention.last_error, None,
+            "retention stays healthy after its one-time error"
+        );
+        scheduler.stop().expect("stop");
+    }
+
+    #[derive(Default)]
+    struct ProviderState {
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        listening: AtomicBool,
+        sender: Mutex<Option<ProviderEventSender>>,
+    }
+
+    struct SyntheticProvider {
+        state: Arc<ProviderState>,
+    }
+
+    impl ActivityProvider for SyntheticProvider {
+        fn start(&mut self, events: ProviderEventSender) -> ActivityResult<()> {
+            self.state.starts.fetch_add(1, Ordering::SeqCst);
+            self.state.listening.store(true, Ordering::SeqCst);
+            *self.state.sender.lock().expect("sender") = Some(events);
+            Ok(())
+        }
+
+        fn poll(&mut self, now: Timestamp) -> ActivityResult<ProviderSample> {
+            Ok(ProviderSample {
+                foreground: None,
+                last_input_at: Some(now),
+                locked: Some(false),
+            })
+        }
+
+        fn capture_workspace(&mut self, _now: Timestamp) -> ActivityResult<Option<WorkspaceState>> {
+            Ok(None)
+        }
+
+        fn stop(&mut self) -> ActivityResult<()> {
+            self.state.stops.fetch_add(1, Ordering::SeqCst);
+            self.state.listening.store(false, Ordering::SeqCst);
+            *self.state.sender.lock().expect("sender") = None;
+            Ok(())
+        }
+    }
+
+    struct CollectorActivity {
+        collector: Option<ActivityCollector>,
+    }
+
+    impl SchedulerActivity for CollectorActivity {
+        fn set_paused(&mut self, paused: bool) -> Result<(), String> {
+            self.collector
+                .as_ref()
+                .expect("collector")
+                .set_paused(paused)
+                .map_err(|error| error.to_string())
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            let Some(collector) = self.collector.take() else {
+                return Ok(());
+            };
+            collector.stop().map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn module_shutdown_unregisters_activity_listener_and_stops_capture() {
+        let clock = ManualClock::new(t0());
+        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let provider_state = Arc::new(ProviderState::default());
+        let capture = Arc::new(CaptureState::default());
+        let retention = Arc::new(RetentionState::default());
+        let activity_factory_state = provider_state.clone();
+        let activity_clock = clock.clone();
+        let sink = Arc::new(MemoryActivitySink::new());
+        let markers = Arc::new(MemoryRunMarkerStore::new());
+        let activity_factory: ActivityFactory = Arc::new(move || {
+            let collector = ActivityCollector::start(
+                CollectorConfig {
+                    activity: ActivityConfig::default(),
+                    poll_interval_ms: 10,
+                },
+                "synthetic-device",
+                activity_clock.clone(),
+                sink.clone(),
+                markers.clone(),
+                SyntheticProvider {
+                    state: activity_factory_state.clone(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(Box::new(CollectorActivity {
+                collector: Some(collector),
+            }) as Box<dyn SchedulerActivity>)
+        });
+        let capture_for_factory = capture.clone();
+        let capture_factory: CaptureFactory = Arc::new(move || {
+            capture_for_factory.creates.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeCapture {
+                state: capture_for_factory.clone(),
+            }) as Box<dyn SchedulerCapture>)
+        });
+        let hooks = RuntimeSchedulerHooks::new(
+            activity_factory,
+            capture_factory,
+            Arc::new(FakeRetention { state: retention }),
+            Arc::new(FixedContext),
+        );
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(10), Duration::from_secs(3600)),
+            clock.clone(),
+            recording,
+            hooks,
+        );
+        scheduler.start().expect("start");
+        wait_until("activity provider listener and capture live", || {
+            provider_state.listening.load(Ordering::SeqCst) && capture.live.load(Ordering::SeqCst)
+        });
+        let events = provider_state
+            .sender
+            .lock()
+            .expect("sender")
+            .as_ref()
+            .cloned()
+            .expect("provider event sender");
+
+        let stopped = scheduler.stop().expect("stop");
+        assert_eq!(provider_state.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(provider_state.stops.load(Ordering::SeqCst), 1);
+        assert!(!provider_state.listening.load(Ordering::SeqCst));
+        assert!(!events.send(ProviderEvent::ForegroundInvalidated));
+        assert_eq!(capture.stops.load(Ordering::SeqCst), 1);
+        assert!(!capture.live.load(Ordering::SeqCst));
+        assert!(!stopped.running);
+        assert!(!stopped.capture.live);
+        assert_eq!(stopped.shutdown_reason.as_deref(), Some("stop_requested"));
+
+        let ticks = capture.ticks.load(Ordering::SeqCst);
+        clock.advance(ChronoDuration::seconds(60));
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(capture.ticks.load(Ordering::SeqCst), ticks);
+        scheduler.stop().expect("second stop");
+        assert_eq!(provider_state.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.stops.load(Ordering::SeqCst), 1);
+    }
+
+    fn retention_scene(now: Timestamp) -> (SyntheticScene, Timestamp, Timestamp) {
+        let old = now - ChronoDuration::days(31);
+        let fresh = now - ChronoDuration::days(29);
+        let observation = |id: &str, at: Timestamp, secret: &str| Observation {
+            id: id.to_owned(),
+            device_id: "synthetic-device".to_owned(),
+            source: SourceRef::new(SourceKind::Browser, "synthetic-browser"),
+            object_id: format!("object-{id}"),
+            observed_at: at,
+            recorded_at: at,
+            capabilities: Capabilities::all_supported(),
+            title: Some(format!("{secret} title")),
+            app: Some("SyntheticBrowser".to_owned()),
+            project: None,
+            uri: Some(format!("https://synthetic.invalid/{id}")),
+            searchable_text: Some(format!("{secret} body")),
+            version: None,
+            git: None,
+            restore: None,
+            payload: serde_json::Value::Null,
+        };
+        let evidence = |id: &str, at: Timestamp, blob_id: &str| VisualEvidence {
+            id: id.to_owned(),
+            device_id: "synthetic-device".to_owned(),
+            display_id: "display-synthetic".to_owned(),
+            captured_at: at,
+            recorded_at: at,
+            blob_id: blob_id.to_owned(),
+            content_hash: format!("sha256:{id}"),
+            width: 8,
+            height: 8,
+            mime_type: "image/png".to_owned(),
+            duplicate_of: None,
+            ocr_text: Some(format!("derived-{id}")),
+            related_observation_ids: Vec::new(),
+        };
+        (
+            SyntheticScene {
+                schema_version: 1,
+                observations: vec![
+                    observation("obs-old", old, "OLD-RETENTION-SECRET"),
+                    observation("obs-fresh", fresh, "FRESH-RETENTION-SECRET"),
+                ],
+                snapshots: Vec::new(),
+                visual_evidence: vec![
+                    evidence("ve-old", old, "blob-old"),
+                    evidence("ve-fresh", fresh, "blob-fresh"),
+                ],
+                gaps: Vec::new(),
+            },
+            old,
+            fresh,
+        )
+    }
+
+    #[test]
+    fn scheduled_retention_purges_records_indexes_and_associated_blobs() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-retention-passphrase", true);
+        let runtime = AppRuntime::open(config.clone()).expect("open runtime");
+        let now = t0();
+        let (scene, _old, _fresh) = retention_scene(now);
+        runtime.store().import_scene(&scene).expect("import scene");
+        for blob_id in [
+            "blob-old",
+            "blob-old-thumb",
+            "blob-fresh",
+            "blob-fresh-thumb",
+        ] {
+            runtime
+                .blobs()
+                .put(blob_id, b"synthetic-bytes")
+                .expect("put blob");
+        }
+        let store_trait: Arc<dyn ContextStore> = runtime.store();
+        let clock = ManualClock::new(now);
+        let lifecycle = Arc::new(
+            LifecycleService::new(store_trait, Arc::new(NoopPendingTasks), clock.clone())
+                .with_retention(RetentionPolicy { days: 30 })
+                .expect("retention policy"),
+        );
+        let retention = Arc::new(StoreLifecycleRetention::new(
+            runtime.store(),
+            runtime.blobs(),
+            lifecycle,
+        ));
+        let recording = Arc::new(RecordingController::with_clock(clock.clone()));
+        let activity = Arc::new(ActivityState::default());
+        let capture = Arc::new(CaptureState::default());
+        let activity_factory_state = activity.clone();
+        let capture_factory_state = capture.clone();
+        let hooks = RuntimeSchedulerHooks::new(
+            Arc::new(move || {
+                activity_factory_state
+                    .creates
+                    .fetch_add(1, Ordering::SeqCst);
+                activity_factory_state.live.store(true, Ordering::SeqCst);
+                Ok(Box::new(FakeActivity {
+                    state: activity_factory_state.clone(),
+                }) as Box<dyn SchedulerActivity>)
+            }),
+            Arc::new(move || {
+                capture_factory_state.creates.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(FakeCapture {
+                    state: capture_factory_state.clone(),
+                }) as Box<dyn SchedulerCapture>)
+            }),
+            retention,
+            Arc::new(FixedContext),
+        );
+        let scheduler = test_scheduler(
+            fast_config(Duration::from_secs(10), Duration::from_secs(3600)),
+            clock.clone(),
+            recording,
+            hooks,
+        );
+        scheduler.start().expect("start retention scheduler");
+        wait_until("initial scheduled purge", || {
+            scheduler.status().retention.runs >= 1 && scheduler.status().last_purge.is_some()
+        });
+        let report = scheduler.status().last_purge.expect("purge report");
+        assert_eq!(report.observations, 1);
+        assert_eq!(report.visual_evidence, 1);
+        assert!(report.derived_items >= 2);
+        assert_eq!(runtime.store().stats().expect("stats").observations, 1);
+        assert_eq!(runtime.store().stats().expect("stats").visual_evidence, 1);
+        let old_search = runtime
+            .store()
+            .search(&SearchQuery {
+                text: Some("OLD-RETENTION-SECRET".to_owned()),
+                ..SearchQuery::default()
+            })
+            .expect("search old");
+        assert!(old_search.observations.is_empty());
+        assert!(old_search.visual_evidence.is_empty());
+        let fresh_search = runtime
+            .store()
+            .search(&SearchQuery {
+                text: Some("FRESH-RETENTION-SECRET".to_owned()),
+                ..SearchQuery::default()
+            })
+            .expect("search fresh");
+        assert_eq!(fresh_search.observations.len(), 1);
+        assert!(!runtime.blobs().exists("blob-old").expect("exists"));
+        assert!(!runtime.blobs().exists("blob-old-thumb").expect("exists"));
+        assert!(runtime.blobs().exists("blob-fresh").expect("exists"));
+        assert!(runtime.blobs().exists("blob-fresh-thumb").expect("exists"));
+        let connection = rusqlite::Connection::open(runtime.store().path()).expect("sqlite");
+        let rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM encrypted_context_records",
+                [],
+                |row| row.get(0),
+            )
+            .expect("row count");
+        assert_eq!(rows, 2);
+        scheduler.stop().expect("stop");
+    }
+}

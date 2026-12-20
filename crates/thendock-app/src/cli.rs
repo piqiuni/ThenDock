@@ -21,7 +21,8 @@ Usage:
   thendock [--data-dir DIR] import SCENE.json [--json]
   thendock [--data-dir DIR] stats [--json]
   thendock [--data-dir DIR] maintenance [--json]
-  thendock [--data-dir DIR] ui [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE]
+  thendock [--data-dir DIR] run [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
+  thendock [--data-dir DIR] ui [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
   thendock [--data-dir DIR] mcp --agent-id ID [--allow-tool-agent-id]
   thendock [--data-dir DIR] grant --bootstrap-admin --agent-id ID --permission manage,search_metadata [--json]
   thendock [--data-dir DIR] <search|context|gaps|evidence|preview-restore|confirm-restore|delete-history|ask|grant|revoke|audit|list-grants> ...
@@ -35,6 +36,8 @@ Environment:
   THENDOCK_UI_BIND                 loopback bind address (default: 127.0.0.1:0)
   THENDOCK_UI_AGENT_ID             UI grant principal (default: local-user)
   THENDOCK_DEVICE_ID               device id stored with new observations
+  THENDOCK_CAPTURE_TICK_INTERVAL_SECS  capture scheduler tick interval (default: 5)
+  THENDOCK_RETENTION_PURGE_INTERVAL_SECS  background purge interval (default: 3600)
 
 Legacy --scene, --grant-file, --audit-file and in-memory stores are not accepted.
 ";
@@ -88,7 +91,7 @@ fn run_app(raw: Vec<String>, executable: &str) -> Result<()> {
         "import" => run_import(data_dir, &args[1..]),
         "stats" => run_stats(data_dir, &args[1..]),
         "maintenance" => run_maintenance(data_dir, &args[1..]),
-        "ui" => run_ui_command(data_dir, args[1..].to_vec()),
+        "run" | "ui" => run_ui_command(data_dir, args[1..].to_vec()),
         "mcp" | "serve" => run_mcp_command(data_dir, &args[1..]),
         _ => run_application_cli(data_dir, &args),
     }
@@ -228,6 +231,9 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
     let mut config = build_config(data_dir)?;
     let mut ready_file = None;
     let mut theme = ThemePreference::System;
+    let mut duration = None;
+    let mut runtime_enabled = true;
+    let mut json_status = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -235,8 +241,23 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
             _ => (arg, None),
         };
-        if !matches!(name, "--bind" | "--agent-id" | "--theme" | "--ready-file") {
-            bail!("unknown option `{arg}` for ui");
+        if matches!(name, "--no-runtime" | "--json") {
+            if inline.is_some() {
+                bail!("{name} does not accept a value");
+            }
+            if name == "--no-runtime" {
+                runtime_enabled = false;
+            } else {
+                json_status = true;
+            }
+            index += 1;
+            continue;
+        }
+        if !matches!(
+            name,
+            "--bind" | "--agent-id" | "--theme" | "--ready-file" | "--duration"
+        ) {
+            bail!("unknown option `{arg}` for run/ui");
         }
         let value = match inline {
             Some(value) => value,
@@ -263,6 +284,15 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
                 theme = parse_theme(&value)?;
             }
             "--ready-file" => ready_file = Some(PathBuf::from(value)),
+            "--duration" => {
+                let seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| anyhow!("invalid --duration `{value}`: expected seconds"))?;
+                if seconds == 0 {
+                    bail!("--duration must be greater than zero");
+                }
+                duration = Some(std::time::Duration::from_secs(seconds));
+            }
             _ => unreachable!(),
         }
         index += 1;
@@ -274,7 +304,19 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
         .enable_all()
         .build()
         .context("failed to initialize UI runtime")?;
-    tokio_runtime.block_on(runtime.serve_ui(bind, agent_id, theme, ready_file))
+    tokio_runtime
+        .block_on(runtime.serve_ui_with_options(
+            bind,
+            agent_id,
+            theme,
+            ready_file,
+            crate::runtime::UiRunOptions {
+                duration,
+                runtime_enabled,
+                json_status,
+            },
+        ))
+        .map(|_| ())
 }
 
 fn parse_theme(value: &str) -> Result<ThemePreference> {

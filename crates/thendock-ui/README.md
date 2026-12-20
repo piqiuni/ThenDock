@@ -8,13 +8,13 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 - 分来源显示实际观测时间、时间差、当前/过期/失效状态和缺口。
 - 并排查看证据画面、结构化对象与采样校验；快捷搜索、CLI、管理视图复用同一授权过滤。
 - OCR 默认关闭，启用后仅在空闲时处理并显示进度；关闭、删除证据或清除派生结果会停止 worker 并同步清理。
-- 支持浅色、深色、跟随系统；关闭窗口退出 UI server，托盘运行状态保留。
+- 支持浅色、深色、跟随系统；生产 UI 的托盘暂停/恢复通过 `TrayControl` 驱动同一个 `RecordingController`。关闭窗口退出 UI server 并停止生产运行时；本 crate 的 demo 生命周期仍保留内存中的托盘状态供合成测试。
 
 ## 验证
 
-`cargo test -p thendock-ui` 使用合成数据与本地回环 HTTP 服务，覆盖检索、时间轴、权限一致性、OCR 生命周期、主题、服务端 API 与窗口/托盘退出行为。
+`cargo test -p thendock-ui` 使用合成数据与本地回环 HTTP 服务，覆盖检索、时间轴、权限一致性、OCR 生命周期、主题、共享托盘控制、服务端 API 与窗口/托盘退出行为。
 
 ## 未实测限制
 
-- 本 crate 不再提供独立的演示可执行文件；生产应使用 `thendock.exe ui`。真实采集、OCR worker 与原生 Windows 托盘仍未接通。
+- 本 crate 不再提供独立的演示可执行文件；生产应使用 `thendock.exe run` 或 `thendock.exe ui`。真实采集由应用运行时装配，OCR worker 与原生 Windows 托盘图标仍未接通。
 - 未在真实 Windows 11 桌面与多显示器环境验收全局快捷键、托盘图标和真实截图。
