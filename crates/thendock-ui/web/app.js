@@ -720,7 +720,17 @@ async function closeWindow() {
   closeButton.disabled = true;
   try {
     const result = await api("/api/window/close", { method: "POST", body: {} });
-    toast(result.tray?.running ? "界面进程正在退出，托盘保持运行" : "界面进程正在退出");
+    if (result.background_running) {
+      document.querySelector(".topbar").hidden = true;
+      document.querySelector(".filter-bar").hidden = true;
+      document.querySelector(".workspace").hidden = true;
+      document.querySelector(".statusbar").hidden = true;
+      $("consent-panel").hidden = true;
+      $("window-closed").hidden = false;
+      toast("界面已关闭，托盘继续运行");
+      return;
+    }
+    toast("界面进程正在退出");
   } catch (_) {
     toast("界面进程已退出，托盘保持运行");
   }
@@ -766,6 +776,7 @@ function bindEvents() {
   $("consent-grant").addEventListener("click", () => controlConsent("grant"));
   $("consent-decline").addEventListener("click", () => controlConsent("decline"));
   $("close-window").addEventListener("click", closeWindow);
+  $("reopen-window").addEventListener("click", () => window.location.reload());
   document.addEventListener("keydown", (event) => {
     if (event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();

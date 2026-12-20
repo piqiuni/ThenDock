@@ -821,11 +821,20 @@ async fn close_window(State(state): State<AppState>) -> ApiResult<Json<serde_jso
     }
     let tray_status = state.service.lifecycle.tray().status();
     let lifecycle = state.service.lifecycle();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        lifecycle.request_close();
-    });
-    Ok(Json(json!({"closing": true, "tray": tray_status})))
+    let server_stopping = lifecycle.window_close_stops_server();
+    if server_stopping {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            lifecycle.request_close();
+        });
+    }
+    Ok(Json(json!({
+        "closing": true,
+        "window_closed": true,
+        "server_stopping": server_stopping,
+        "background_running": !server_stopping,
+        "tray": tray_status
+    })))
 }
 
 pub struct UiServer {

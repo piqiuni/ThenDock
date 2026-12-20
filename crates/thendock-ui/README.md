@@ -8,7 +8,7 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 - 分来源显示实际观测时间、时间差、当前/过期/失效状态和缺口。
 - 并排查看证据画面、结构化对象与采样校验；快捷搜索、CLI、管理视图复用同一授权过滤。
 - OCR 默认关闭，启用后仅在空闲时处理并显示进度；关闭、删除证据或清除派生结果会停止 worker 并同步清理。
-- 支持浅色、深色、跟随系统；生产装配把主题作为加密的应用偏好按数据目录保存，浏览器 `localStorage` 只作同源绘制缓存，因此选择可跨端口重启保留。生产 UI 的托盘暂停/恢复通过 `TrayControl` 驱动同一个 `RecordingController`。关闭窗口退出 UI server 并停止生产运行时；本 crate 的 demo 生命周期仍保留内存中的托盘状态供合成测试。
+- 支持浅色、深色、跟随系统；生产装配把主题作为加密的应用偏好按数据目录保存，浏览器 `localStorage` 只作同源绘制缓存，因此选择可跨端口重启保留。生产 UI 的托盘暂停/恢复和 15 分钟定时暂停通过 `TrayControl` 驱动同一个 `RecordingController`。普通 `run/ui` 关闭窗口会退出 UI server 与运行时；原生 `tray` 模式下关闭按钮只显示“界面已关闭”，并由 `WindowClosePolicy::KeepServerRunning` 保持 server、controller 和 scheduler，直到托盘宿主退出。本 crate 的 demo 生命周期仍保留内存中的托盘状态供合成测试。
 
 ## 验证
 

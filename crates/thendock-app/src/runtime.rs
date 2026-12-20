@@ -9,8 +9,8 @@ use anyhow::{bail, Context as _, Result};
 use serde_json::json;
 use thendock_capture::CaptureStatus;
 use thendock_core::{
-    BlobStore, Clock, ContextStore, CoreError, CoreResult, PermissionScope, Principal,
-    PrincipalKind, RecordingState, RetentionPolicy, StoreStats, SystemClock,
+    BlobStore, Clock, ContextStore, CoreError, PermissionScope, Principal, PrincipalKind,
+    RetentionPolicy, StoreStats, SystemClock,
 };
 use thendock_mcp::{
     ApplicationService, AuditLog as McpAuditLog, GrantStore, JsonlAuditLog, McpServer,
@@ -22,9 +22,8 @@ use thendock_privacy::{
     RecordingController,
 };
 use thendock_ui::{
-    DisabledOcr, RecordingConsentState as UiRecordingConsentState, ThemePreference, TrayControl,
-    UiHealthProvider, UiLifecycle, UiServer, UiServerConfig, UiServerOptions, UiService,
-    UiSettingsStore,
+    DisabledOcr, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
+    UiServerConfig, UiServerOptions, UiService, UiSettingsStore, WindowClosePolicy,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -41,6 +40,10 @@ use crate::runtime_support::{
     build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
 };
 use crate::scheduler::{RuntimeScheduler, RuntimeSchedulerError, RuntimeSchedulerStatus};
+use crate::tray::{
+    NativeTrayController, NativeTrayDriver, RecordingTrayControl, TrayDriver, TrayInstanceGuard,
+    DEFAULT_TIMED_PAUSE,
+};
 use crate::ui_preferences::EncryptedUiSettings;
 
 pub struct AppRuntime {
@@ -570,38 +573,14 @@ impl AppRuntime {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        if !bind.ip().is_loopback() {
-            bail!("local UI must bind to a loopback address, got {bind}");
-        }
-        let grant = self.ensure_grant(&ui_agent_id)?;
-        let principal = Principal {
-            id: ui_agent_id,
-            kind: PrincipalKind::User,
-            display_name: None,
-        };
-        let theme = self.resolve_ui_theme(requested_theme)?;
-        let tray_control: Arc<dyn TrayControl> = Arc::new(RecordingTrayControl::new(
-            self.recording.clone(),
-            self.consent_store.clone(),
-        ));
-        let ui_lifecycle = Arc::new(UiLifecycle::with_control(tray_control));
-        let service = UiService::new(
-            self.store.clone(),
-            self.blob_store(),
-            Arc::new(DisabledOcr),
-            ui_lifecycle,
-        )
-        .with_options(UiServerOptions {
-            max_limit: 200,
-            access: grant,
-        })
-        .with_theme(theme)
-        .with_settings_store(self.ui_preferences.clone())
-        .with_application(self.application.clone(), principal)
-        .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>);
-        let server = UiServer::bind(service, UiServerConfig { bind, theme })
-            .await
-            .context("failed to bind ThenDock UI server")?;
+        let (server, _) = self
+            .prepare_ui_server(
+                bind,
+                ui_agent_id,
+                requested_theme,
+                WindowClosePolicy::StopServer,
+            )
+            .await?;
         let mut guard = options
             .runtime_enabled
             .then(|| SchedulerGuard::new(self.runtime_scheduler.as_ref()));
@@ -653,6 +632,172 @@ impl AppRuntime {
         Ok(final_status)
     }
 
+    pub async fn serve_native_tray_with_optional_theme(
+        self: Arc<Self>,
+        bind: SocketAddr,
+        ui_agent_id: String,
+        requested_theme: Option<ThemePreference>,
+        ready_file: Option<PathBuf>,
+        options: UiRunOptions,
+    ) -> Result<()> {
+        self.serve_native_tray_with_driver(
+            bind,
+            ui_agent_id,
+            requested_theme,
+            ready_file,
+            options,
+            &NativeTrayDriver,
+        )
+        .await
+    }
+
+    async fn serve_native_tray_with_driver<D: TrayDriver + ?Sized>(
+        self: Arc<Self>,
+        bind: SocketAddr,
+        ui_agent_id: String,
+        requested_theme: Option<ThemePreference>,
+        ready_file: Option<PathBuf>,
+        options: UiRunOptions,
+        driver: &D,
+    ) -> Result<()> {
+        if !options.runtime_enabled {
+            bail!("native tray requires the production runtime");
+        }
+        let _instance_guard = TrayInstanceGuard::acquire(&self.config.data_dir)
+            .context("a native tray is already running for this data directory")?;
+        let (server, tray_control) = self
+            .prepare_ui_server(
+                bind,
+                ui_agent_id,
+                requested_theme,
+                WindowClosePolicy::KeepServerRunning,
+            )
+            .await?;
+        let address = server
+            .local_addr()
+            .context("failed to read native tray UI address")?;
+        let url = format!("http://{address}");
+        println!("ThenDock UI: {url}");
+        if let Some(path) = &ready_file {
+            write_ready_file(path, &url)
+                .with_context(|| format!("failed to write UI readiness file {}", path.display()))?;
+        }
+
+        let mut guard = SchedulerGuard::new(self.runtime_scheduler.as_ref());
+        let start_status = self
+            .runtime_scheduler
+            .start()
+            .map_err(|error| anyhow::anyhow!("failed to start runtime: {error}"))?;
+        if let Err(error) = print_runtime_event("started", &start_status, options.json_status) {
+            let _ = self.runtime_scheduler.stop();
+            guard.disarm();
+            let _ = self.application.shutdown();
+            return Err(error);
+        }
+
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let host = driver.make_host(url, shutdown_tx.clone());
+        let controller = Arc::new(NativeTrayController::new(
+            tray_control,
+            host,
+            DEFAULT_TIMED_PAUSE,
+        ));
+        let tray_session = match driver.spawn(controller, shutdown_tx) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = self.runtime_scheduler.stop();
+                guard.disarm();
+                let _ = self.application.shutdown();
+                bail!("failed to start native Windows tray: {error}");
+            }
+        };
+
+        let duration = options.duration;
+        let server_result = server
+            .run_with_shutdown(async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = wait_for_duration(duration) => {}
+                    _ = async move {
+                        let _ = shutdown_rx.wait_for(|shutdown| *shutdown).await;
+                    } => {}
+                }
+            })
+            .await;
+        tray_session.request_exit();
+        let tray_result = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || tray_session.join()),
+        )
+        .await;
+        let stop_result = self
+            .runtime_scheduler
+            .stop()
+            .map_err(|error| anyhow::anyhow!("failed to stop runtime: {error}"));
+        if stop_result.is_ok() {
+            guard.disarm();
+        }
+        let _ = self.application.shutdown();
+        server_result.context("native tray UI server failed")?;
+        match tray_result {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => bail!("native Windows tray stopped with an error: {error}"),
+            Ok(Err(_)) => bail!("native Windows tray join task failed"),
+            Err(_) => bail!("native Windows tray did not exit within five seconds"),
+        }
+        let final_status = stop_result?;
+        if options.json_status {
+            let _ = print_runtime_event("stopped", &final_status, true);
+        }
+        Ok(())
+    }
+
+    async fn prepare_ui_server(
+        self: &Arc<Self>,
+        bind: SocketAddr,
+        ui_agent_id: String,
+        requested_theme: Option<ThemePreference>,
+        window_close_policy: WindowClosePolicy,
+    ) -> Result<(UiServer, Arc<RecordingTrayControl>)> {
+        if !bind.ip().is_loopback() {
+            bail!("local UI must bind to a loopback address, got {bind}");
+        }
+        let grant = self.ensure_grant(&ui_agent_id)?;
+        let principal = Principal {
+            id: ui_agent_id,
+            kind: PrincipalKind::User,
+            display_name: None,
+        };
+        let theme = self.resolve_ui_theme(requested_theme)?;
+        let tray_control = Arc::new(RecordingTrayControl::new(
+            self.recording.clone(),
+            self.consent_store.clone(),
+        ));
+        let lifecycle_control: Arc<dyn TrayControl> = tray_control.clone();
+        let ui_lifecycle = Arc::new(UiLifecycle::with_control_and_window_close_policy(
+            lifecycle_control,
+            window_close_policy,
+        ));
+        let service = UiService::new(
+            self.store.clone(),
+            self.blob_store(),
+            Arc::new(DisabledOcr),
+            ui_lifecycle,
+        )
+        .with_options(UiServerOptions {
+            max_limit: 200,
+            access: grant,
+        })
+        .with_theme(theme)
+        .with_settings_store(self.ui_preferences.clone())
+        .with_application(self.application.clone(), principal)
+        .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>);
+        let server = UiServer::bind(service, UiServerConfig { bind, theme })
+            .await
+            .context("failed to bind ThenDock UI server")?;
+        Ok((server, tray_control))
+    }
+
     pub fn serve_mcp(
         &self,
         config: McpServerConfig,
@@ -702,69 +847,6 @@ impl Default for UiRunOptions {
 impl Drop for AppRuntime {
     fn drop(&mut self) {
         let _ = self.runtime_scheduler.stop();
-    }
-}
-
-struct RecordingTrayControl {
-    recording: Arc<RecordingController>,
-    consent_store: Arc<EncryptedRecordingConsentStore>,
-}
-
-impl RecordingTrayControl {
-    fn new(
-        recording: Arc<RecordingController>,
-        consent_store: Arc<EncryptedRecordingConsentStore>,
-    ) -> Self {
-        Self {
-            recording,
-            consent_store,
-        }
-    }
-}
-
-impl TrayControl for RecordingTrayControl {
-    fn paused(&self) -> CoreResult<bool> {
-        Ok(self.recording.state()? == RecordingState::Paused)
-    }
-
-    fn set_paused(&self, paused: bool) -> CoreResult<()> {
-        if paused {
-            self.recording.pause_manual()?;
-        } else if self.recording.state()? == RecordingState::Paused {
-            if !self.consent_store.status().allows_capture() {
-                let _ = self.recording.revoke_capture_consent();
-                return Err(CoreError::PermissionDenied(
-                    "recording_consent_required".into(),
-                ));
-            }
-            self.recording.resume_manual()?;
-        }
-        Ok(())
-    }
-
-    fn consent(&self) -> CoreResult<UiRecordingConsentState> {
-        Ok(ui_consent(self.consent_store.status()))
-    }
-
-    fn grant_consent(&self) -> CoreResult<UiRecordingConsentState> {
-        self.consent_store.save(RecordingConsentState::Granted)?;
-        self.recording.grant_capture_consent()?;
-        self.consent()
-    }
-
-    fn decline_consent(&self) -> CoreResult<UiRecordingConsentState> {
-        self.recording.revoke_capture_consent()?;
-        self.consent_store.save(RecordingConsentState::Denied)?;
-        self.consent()
-    }
-}
-
-fn ui_consent(state: RecordingConsentState) -> UiRecordingConsentState {
-    match state {
-        RecordingConsentState::Undecided => UiRecordingConsentState::Undecided,
-        RecordingConsentState::Granted => UiRecordingConsentState::Granted,
-        RecordingConsentState::Denied => UiRecordingConsentState::Denied,
-        RecordingConsentState::Unknown => UiRecordingConsentState::Unknown,
     }
 }
 
@@ -870,7 +952,8 @@ fn unknown_capabilities() -> Vec<String> {
             .to_owned(),
         "agent session reopening is not connected and reports unsupported".to_owned(),
         "OCR indexing is disabled in the production UI and no OCR worker is connected".to_owned(),
-        "the system tray runtime is local and not yet wired to a native Windows tray icon".to_owned(),
+        "the native Windows tray host is connected, but real icon, menu and Explorer behavior remain unverified"
+            .to_owned(),
         "no cloud AI provider is configured and AI is never called implicitly".to_owned(),
         "real third-party applications, clean-machine install and 8-hour acceptance are unverified"
             .to_owned(),
@@ -881,16 +964,20 @@ fn unknown_capabilities() -> Vec<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use chrono::{TimeZone, Utc};
     use thendock_capture::{CaptureContext, CaptureOutcome, CaptureStatus};
-    use thendock_core::{AgentGrant, DeleteReport, PermissionSet, Timestamp};
+    use thendock_core::{
+        AgentGrant, CoreResult, DeleteReport, PermissionSet, RecordingState, Timestamp,
+    };
     use thendock_mcp::GrantStore;
 
     use crate::scheduler::{
         ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeSchedulerConfig,
         RuntimeSchedulerHooks, SchedulerActivity, SchedulerCapture, SchedulerRetention,
     };
+    use crate::tray::{NativeTrayCommand, TrayDriver, TrayHostActions, TraySession};
 
     #[derive(Default)]
     struct Counts {
@@ -1040,6 +1127,136 @@ mod tests {
             .grant_recording_consent()
             .expect("explicit synthetic recording consent");
         (runtime, counts)
+    }
+
+    #[derive(Default)]
+    struct ScriptedTrayHost {
+        opens: AtomicUsize,
+        exits: AtomicUsize,
+        ui_url: Mutex<Option<String>>,
+        shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    }
+
+    impl TrayHostActions for ScriptedTrayHost {
+        fn open_ui(&self) -> CoreResult<()> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn request_exit(&self) -> CoreResult<()> {
+            self.exits.fetch_add(1, Ordering::SeqCst);
+            if let Some(shutdown) = self.shutdown.lock().expect("shutdown lock").as_ref() {
+                shutdown.send_replace(true);
+            }
+            Ok(())
+        }
+    }
+
+    struct ScriptedTrayDriver {
+        host: Arc<ScriptedTrayHost>,
+        commands: Vec<NativeTrayCommand>,
+    }
+
+    impl TrayDriver for ScriptedTrayDriver {
+        fn make_host(
+            &self,
+            ui_url: String,
+            shutdown: tokio::sync::watch::Sender<bool>,
+        ) -> Arc<dyn TrayHostActions> {
+            *self.host.ui_url.lock().expect("url lock") = Some(ui_url);
+            *self.host.shutdown.lock().expect("shutdown lock") = Some(shutdown);
+            self.host.clone()
+        }
+
+        fn spawn(
+            &self,
+            controller: Arc<NativeTrayController>,
+            _shutdown: tokio::sync::watch::Sender<bool>,
+        ) -> std::result::Result<Box<dyn TraySession>, String> {
+            let commands = self.commands.clone();
+            let last_index = commands.len().saturating_sub(1);
+            let join = std::thread::spawn(move || {
+                for (index, command) in commands.into_iter().enumerate() {
+                    let delay = if index == last_index {
+                        Duration::from_millis(150)
+                    } else {
+                        Duration::from_millis(20)
+                    };
+                    std::thread::sleep(delay);
+                    controller
+                        .execute(command)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            });
+            Ok(Box::new(ScriptedTraySession { join }))
+        }
+    }
+
+    struct ScriptedTraySession {
+        join: std::thread::JoinHandle<Result<(), String>>,
+    }
+
+    impl TraySession for ScriptedTraySession {
+        fn request_exit(&self) {}
+
+        fn join(self: Box<Self>) -> Result<(), String> {
+            self.join
+                .join()
+                .map_err(|_| "scripted tray thread panicked".to_owned())?
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_tray_host_starts_one_scheduler_reuses_open_and_releases_listener() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (runtime, counts) = test_runtime(&temp);
+        let host = Arc::new(ScriptedTrayHost::default());
+        let driver = ScriptedTrayDriver {
+            host: host.clone(),
+            commands: vec![
+                NativeTrayCommand::Open,
+                NativeTrayCommand::Open,
+                NativeTrayCommand::Exit,
+            ],
+        };
+        Arc::new(runtime)
+            .serve_native_tray_with_driver(
+                "127.0.0.1:0".parse().expect("loopback"),
+                "local-user".to_owned(),
+                None,
+                None,
+                UiRunOptions {
+                    duration: None,
+                    runtime_enabled: true,
+                    json_status: false,
+                },
+                &driver,
+            )
+            .await
+            .expect("scripted native tray host");
+
+        assert_eq!(host.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(host.exits.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.activity_creates.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.capture_creates.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.activity_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.capture_stops.load(Ordering::SeqCst), 1);
+        let url = host
+            .ui_url
+            .lock()
+            .expect("url lock")
+            .clone()
+            .expect("captured UI URL");
+        let address = url
+            .strip_prefix("http://")
+            .expect("loopback URL")
+            .parse::<SocketAddr>()
+            .expect("socket address");
+        assert!(
+            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err(),
+            "native tray exit must release the UI listener"
+        );
     }
 
     #[test]
