@@ -92,6 +92,18 @@ function parseDate(value) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function localDateValue(value) {
+  const date = parseDate(value);
+  if (!date) return "";
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function sessionDefaultDate() {
+  return localDateValue(state.session?.reference_at) || state.session?.default_date || "";
+}
+
 function formatTime(value, withDate = false) {
   const date = parseDate(value);
   if (!date) return "未知";
@@ -147,7 +159,7 @@ function applySession(session) {
   state.session = session;
   state.tray = session.tray;
   state.ocr = session.ocr;
-  $("date-filter").value = session.default_date;
+  $("date-filter").value = sessionDefaultDate();
   fillSelect("source-filter", session.sources, "全部来源", (value) => SOURCE_LABEL[value] || value);
   fillSelect("app-filter", session.apps, "全部应用");
   fillSelect("project-filter", session.projects, "全部项目");
@@ -194,7 +206,7 @@ function resetFilters() {
   $("project-filter").value = "";
   $("from-filter").value = "";
   $("to-filter").value = "";
-  $("date-filter").value = state.session?.default_date || "";
+  $("date-filter").value = sessionDefaultDate();
   $("search-input").value = "";
   state.mode = "timeline";
   loadTimeline();

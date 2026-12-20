@@ -186,6 +186,36 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
         .flat_map(|lane| &lane.items)
         .all(|item| item.id != "obs-future"));
 
+    let local_day_query = [
+        ("date", "2026-12-18".to_owned()),
+        ("granularity", "hour".to_owned()),
+        ("timezone_offset_minutes", "480".to_owned()),
+    ];
+    let local_day: TimelineResult = client
+        .get(format!("{base}/api/timeline"))
+        .query(&local_day_query)
+        .send()
+        .await
+        .expect("local day response")
+        .error_for_status()
+        .expect("local day status")
+        .json()
+        .await
+        .expect("local day json");
+    let local_day_start = Utc
+        .with_ymd_and_hms(2026, 12, 17, 16, 0, 0)
+        .single()
+        .expect("valid local day start");
+    assert_eq!(local_day.timezone_offset_minutes, 480);
+    assert_eq!(local_day.from, local_day_start);
+    assert_eq!(local_day.to, at(16, 0, 0));
+    assert_eq!(local_day.query_at, local_day.to);
+    assert!(local_day
+        .lanes
+        .iter()
+        .flat_map(|lane| &lane.items)
+        .any(|item| item.id == "obs-browser-review"));
+
     let search_query = [
         ("q", "ERR_42: [连接] 超时!".to_owned()),
         ("limit", "10".to_owned()),
