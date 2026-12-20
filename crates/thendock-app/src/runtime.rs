@@ -7,10 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
 use serde_json::json;
+use thendock_agent_adapters::{AgentSource, CapabilityMatrixEntry, RefreshReport};
 use thendock_capture::CaptureStatus;
 use thendock_core::{
-    BlobStore, Clock, ContextStore, CoreError, CoreResult, PermissionScope, Principal,
-    PrincipalKind, RecordingState, RetentionPolicy, StoreStats, SystemClock,
+    BlobStore, Clock, ContextStore, CoreError, CoreResult, ImportReport, PermissionScope,
+    Principal, PrincipalKind, RecordingState, RetentionPolicy, StoreStats, SyntheticScene,
+    SystemClock,
 };
 use thendock_mcp::{
     ApplicationService, AuditLog as McpAuditLog, GrantStore, JsonlAuditLog, McpRuntimeGate,
@@ -27,6 +29,7 @@ use thendock_resource::{
 use thendock_ui::{
     DisabledOcr, RecordingConsentState as UiRecordingConsentState, ThemePreference, TrayControl,
     UiHealthProvider, UiLifecycle, UiServer, UiServerConfig, UiServerOptions, UiService,
+    UiSettingsStore,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -44,6 +47,7 @@ use crate::runtime_support::{
     build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
 };
 use crate::scheduler::{RuntimeScheduler, RuntimeSchedulerError, RuntimeSchedulerStatus};
+use crate::ui_preferences::EncryptedUiSettings;
 
 pub struct AppRuntime {
     config: AppConfig,
@@ -64,6 +68,7 @@ pub struct AppRuntime {
     lifecycle: Arc<LifecycleService>,
     adapters: AdapterAssembly,
     runtime_scheduler: Arc<RuntimeScheduler>,
+    ui_preferences: Arc<EncryptedUiSettings>,
 }
 
 impl AppRuntime {
@@ -81,6 +86,10 @@ impl AppRuntime {
             )
         })?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let ui_preferences = Arc::new(EncryptedUiSettings::new(
+            config.preferences_dir(),
+            loaded_key.provider.clone(),
+        ));
         let blobs = Arc::new(EncryptedBlobStore::new(
             config.blobs_dir(),
             loaded_key.provider.clone(),
@@ -190,6 +199,7 @@ impl AppRuntime {
             lifecycle,
             adapters,
             runtime_scheduler: Arc::new(runtime_scheduler),
+            ui_preferences,
         })
     }
 
@@ -284,6 +294,77 @@ impl AppRuntime {
 
     pub fn restore_adapter_ids(&self) -> &[String] {
         &self.adapters.restore_adapter_ids
+    }
+
+    pub fn refresh_agent_sources(&self) -> CoreResult<RefreshReport> {
+        let mut registry = self
+            .adapters
+            .agent_registry()
+            .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+        Ok(registry.refresh())
+    }
+
+    pub fn agent_capability_matrix(&self) -> CoreResult<Vec<CapabilityMatrixEntry>> {
+        let registry = self
+            .adapters
+            .agent_registry()
+            .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+        Ok(registry.capability_matrix())
+    }
+
+    pub fn sync_agent_observations(
+        &self,
+        device_id: &str,
+    ) -> CoreResult<(RefreshReport, ImportReport)> {
+        let (refresh, observations) = {
+            let mut registry = self
+                .adapters
+                .agent_registry()
+                .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+            let refresh = registry.refresh();
+            let observations = registry.observations(device_id, self.clock.now());
+            (refresh, observations)
+        };
+        let report = self.store.import_scene(&SyntheticScene {
+            schema_version: 1,
+            observations,
+            snapshots: Vec::new(),
+            visual_evidence: Vec::new(),
+            gaps: Vec::new(),
+        })?;
+        Ok((refresh, report))
+    }
+
+    pub fn disable_agent_source(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry()
+            .map_err(|error| CoreError::Unavailable(error.to_string()))?
+            .disable_source(source)?;
+        self.adapters.agent_restore.invalidate_source(source);
+        Ok(())
+    }
+
+    pub fn enable_agent_source(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry()
+            .map_err(|error| CoreError::Unavailable(error.to_string()))?
+            .enable_source(source)
+    }
+
+    pub fn revoke_agent_source(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry()
+            .map_err(|error| CoreError::Unavailable(error.to_string()))?
+            .revoke_source(source)?;
+        self.adapters.agent_restore.invalidate_source(source);
+        Ok(())
+    }
+
+    pub fn clear_agent_source_revocation(&self, source: AgentSource) -> CoreResult<()> {
+        self.adapters
+            .agent_registry()
+            .map_err(|error| CoreError::Unavailable(error.to_string()))?
+            .clear_revocation(source)
     }
 
     pub fn capture_assembled(&self) -> bool {
@@ -574,9 +655,28 @@ impl AppRuntime {
         ready_file: Option<PathBuf>,
         options: UiRunOptions,
     ) -> Result<RuntimeSchedulerStatus> {
-        self.serve_ui_with_shutdown(bind, ui_agent_id, theme, ready_file, options, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        self.serve_ui_with_optional_theme(bind, ui_agent_id, Some(theme), ready_file, options)
+            .await
+    }
+
+    pub async fn serve_ui_with_optional_theme(
+        self: Arc<Self>,
+        bind: SocketAddr,
+        ui_agent_id: String,
+        requested_theme: Option<ThemePreference>,
+        ready_file: Option<PathBuf>,
+        options: UiRunOptions,
+    ) -> Result<RuntimeSchedulerStatus> {
+        self.serve_ui_with_shutdown(
+            bind,
+            ui_agent_id,
+            requested_theme,
+            ready_file,
+            options,
+            async {
+                let _ = tokio::signal::ctrl_c().await;
+            },
+        )
         .await
     }
 
@@ -584,7 +684,7 @@ impl AppRuntime {
         self: Arc<Self>,
         bind: SocketAddr,
         ui_agent_id: String,
-        theme: ThemePreference,
+        requested_theme: Option<ThemePreference>,
         ready_file: Option<PathBuf>,
         options: UiRunOptions,
         external_shutdown: F,
@@ -601,6 +701,7 @@ impl AppRuntime {
             kind: PrincipalKind::User,
             display_name: None,
         };
+        let theme = self.resolve_ui_theme(requested_theme)?;
         let tray_control: Arc<dyn TrayControl> = Arc::new(RecordingTrayControl::new(
             self.recording.clone(),
             self.consent_store.clone(),
@@ -617,6 +718,7 @@ impl AppRuntime {
             access: grant,
         })
         .with_theme(theme)
+        .with_settings_store(self.ui_preferences.clone())
         .with_application(self.application.clone(), principal)
         .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>);
         let server = UiServer::bind(service, UiServerConfig { bind, theme })
@@ -693,6 +795,19 @@ impl AppRuntime {
 
     fn blob_store(&self) -> Arc<dyn BlobStore> {
         self.blobs.clone()
+    }
+
+    fn resolve_ui_theme(&self, requested: Option<ThemePreference>) -> Result<ThemePreference> {
+        if let Some(theme) = requested {
+            self.ui_preferences
+                .save_theme(theme)
+                .context("failed to persist UI theme preference")?;
+            return Ok(theme);
+        }
+        self.ui_preferences
+            .load_theme()
+            .context("failed to load UI theme preference")
+            .map(|theme| theme.unwrap_or_default())
     }
 }
 
@@ -904,7 +1019,7 @@ fn unknown_capabilities() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use chrono::{TimeZone, Utc};
     use thendock_capture::{CaptureContext, CaptureOutcome, CaptureStatus};
@@ -998,6 +1113,14 @@ mod tests {
         runtime: &mut AppRuntime,
         capture_tick_interval: Duration,
     ) -> Arc<Counts> {
+        install_test_scheduler_with_poll(runtime, capture_tick_interval, Duration::from_millis(5))
+    }
+
+    fn install_test_scheduler_with_poll(
+        runtime: &mut AppRuntime,
+        capture_tick_interval: Duration,
+        supervisor_poll_interval: Duration,
+    ) -> Arc<Counts> {
         let counts = Arc::new(Counts::default());
         let activity_state = counts.clone();
         let activity_factory: ActivityFactory = Arc::new(move || {
@@ -1020,7 +1143,7 @@ mod tests {
                 capture_tick_interval,
                 retention_purge_interval: Duration::from_secs(3600),
                 activity_retry_interval: Duration::from_secs(60),
-                supervisor_poll_interval: Duration::from_millis(5),
+                supervisor_poll_interval,
             },
             runtime.clock.clone(),
             runtime.recording.clone(),
@@ -1459,6 +1582,184 @@ mod tests {
         assert!(!healthy.availability(ResourceModule::Indexing).allowed);
     }
 
+    #[test]
+    fn concurrent_consent_reads_and_many_transitions_never_fail_or_corrupt() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-consent-contention-passphrase", true);
+        let mut primary = AppRuntime::open(config.clone()).expect("open primary runtime");
+        let counts = install_test_scheduler_with_poll(
+            &mut primary,
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+        );
+        let external = AppRuntime::open(config.clone()).expect("open external runtime");
+        let scheduler = primary.scheduler();
+        external
+            .grant_recording_consent()
+            .expect("seed consented state before contention");
+        let mut saved_states = vec![external.consent_store.snapshot()];
+        scheduler
+            .start()
+            .expect("start consent reconcile scheduler");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let store = primary.consent_store.clone();
+            let stop = stop.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut reads = 0_usize;
+                let mut snapshots = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let snapshot = store.snapshot();
+                    reads += 1;
+                    snapshots.push(snapshot);
+                    std::thread::yield_now();
+                }
+                (reads, snapshots)
+            }));
+        }
+
+        let mut write_error = None;
+        for transition in 0..64_u32 {
+            let expected = if transition % 2 == 0 {
+                RecordingConsentState::Denied
+            } else {
+                RecordingConsentState::Granted
+            };
+            let result = if expected == RecordingConsentState::Denied {
+                external.decline_recording_consent()
+            } else {
+                external.grant_recording_consent()
+            }
+            .map(|_| ());
+            if let Err(error) = result {
+                write_error = Some(format!("transition {transition}: {error:#}"));
+                break;
+            }
+            let saved = external.consent_store.snapshot();
+            if saved.state != expected
+                || saved.transition_id == saved_states.last().unwrap().transition_id
+            {
+                write_error = Some(format!(
+                    "transition {transition} was not durably visible: {saved:?}"
+                ));
+                break;
+            }
+            saved_states.push(saved);
+        }
+        if write_error.is_none() {
+            if let Err(error) = external.decline_recording_consent() {
+                write_error = Some(format!("final decline: {error:#}"));
+            } else {
+                let saved = external.consent_store.snapshot();
+                if saved.state != RecordingConsentState::Denied
+                    || saved.transition_id == saved_states.last().unwrap().transition_id
+                {
+                    write_error = Some(format!("final decline was not visible: {saved:?}"));
+                } else {
+                    saved_states.push(saved);
+                }
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        let mut total_reads = 0_usize;
+        let mut reader_histories = Vec::new();
+        for reader in readers {
+            let (reads, snapshots) = reader.join().expect("consent reader thread");
+            total_reads += reads;
+            reader_histories.push(snapshots);
+        }
+
+        assert!(
+            write_error.is_none(),
+            "consent write failed: {write_error:?}"
+        );
+        let state_indices: std::collections::HashMap<&str, usize> = saved_states
+            .iter()
+            .enumerate()
+            .map(|(index, snapshot)| (snapshot.transition_id.as_str(), index))
+            .collect();
+        for snapshots in reader_histories {
+            let mut last_seen = 0_usize;
+            for snapshot in snapshots {
+                assert_ne!(
+                    snapshot.state,
+                    RecordingConsentState::Unknown,
+                    "reader observed an unreadable or corrupt consent record"
+                );
+                let index = *state_indices
+                    .get(snapshot.transition_id.as_str())
+                    .unwrap_or_else(|| {
+                        panic!("reader observed a transition that was never saved: {snapshot:?}")
+                    });
+                assert_eq!(snapshot.state, saved_states[index].state);
+                assert!(
+                    index >= last_seen,
+                    "reader state regressed from transition {last_seen} to {index}"
+                );
+                last_seen = index;
+            }
+        }
+        assert!(
+            total_reads >= 100,
+            "stress test did not produce enough concurrent reads"
+        );
+
+        wait_for_condition("stress final consent stops tasks", || {
+            let status = scheduler.status();
+            !status.activity.live && !status.capture.live
+        });
+        let final_ticks = counts.capture_ticks.load(Ordering::SeqCst);
+        let final_runs = scheduler.status().capture.runs;
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(counts.capture_ticks.load(Ordering::SeqCst), final_ticks);
+        assert_eq!(scheduler.status().capture.runs, final_runs);
+
+        let external_final = external.consent_store.snapshot();
+        let primary_final = primary.consent_store.snapshot();
+        assert_eq!(external_final.state, RecordingConsentState::Denied);
+        assert_eq!(primary_final, external_final);
+        let restarted = AppRuntime::open(config).expect("reopen after contention");
+        assert_eq!(restarted.recording_consent(), RecordingConsentState::Denied);
+        assert_eq!(
+            restarted.recording().state().unwrap(),
+            RecordingState::Paused
+        );
+        scheduler.stop().expect("stop stress scheduler");
+    }
+
+    #[test]
+    fn explicit_theme_is_persisted_and_missing_theme_reloads_it() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-theme-runtime-passphrase", true);
+        let runtime = AppRuntime::open(config.clone()).expect("open runtime");
+        assert_eq!(
+            runtime
+                .resolve_ui_theme(Some(ThemePreference::Dark))
+                .expect("persist explicit theme"),
+            ThemePreference::Dark
+        );
+        assert_eq!(
+            runtime.resolve_ui_theme(None).expect("load stored theme"),
+            ThemePreference::Dark
+        );
+        runtime
+            .resolve_ui_theme(Some(ThemePreference::System))
+            .expect("replace stored theme");
+        drop(runtime);
+
+        let reopened = AppRuntime::open(config).expect("reopen runtime");
+        assert_eq!(
+            reopened
+                .resolve_ui_theme(None)
+                .expect("reload stored theme"),
+            ThemePreference::System
+        );
+    }
+
     async fn wait_for_ready(runtime: &AppRuntime, ready_path: &Path) -> String {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -1573,7 +1874,7 @@ mod tests {
                 .serve_ui_with_shutdown(
                     "127.0.0.1:0".parse().expect("loopback"),
                     "local-user".to_owned(),
-                    ThemePreference::System,
+                    Some(ThemePreference::System),
                     Some(ready_clone),
                     UiRunOptions::default(),
                     async move {

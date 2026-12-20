@@ -22,6 +22,7 @@ struct PreparedOpen {
 
 pub struct AgentSessionRestoreAdapter {
     gate: SessionOpenGate,
+    require_direct_confirmation: bool,
     prepared: Mutex<HashMap<String, PreparedOpen>>,
     confirmed: Mutex<HashMap<String, ConfirmedSessionOpen>>,
 }
@@ -32,20 +33,32 @@ impl AgentSessionRestoreAdapter {
     }
 
     pub fn with_gate(gate: SessionOpenGate) -> Self {
+        Self::from_gate(gate, true)
+    }
+
+    /// The core restore engine has already validated a time-bounded,
+    /// item-scoped confirmation before it calls `execute`. In this mode
+    /// the adapter still uses the one-shot preview gate and rechecks source
+    /// access immediately before launch.
+    pub fn for_restore_engine(opener: Arc<dyn AgentSessionOpener>) -> Self {
+        Self::from_gate(SessionOpenGate::new(opener), false)
+    }
+
+    pub fn for_restore_engine_with_gate(gate: SessionOpenGate) -> Self {
+        Self::from_gate(gate, false)
+    }
+
+    fn from_gate(gate: SessionOpenGate, require_direct_confirmation: bool) -> Self {
         Self {
             gate,
+            require_direct_confirmation,
             prepared: Mutex::new(HashMap::new()),
             confirmed: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn confirm_execution(&self, item_id: &str, confirmed_at: Timestamp) -> bool {
-        let preview = self
-            .prepared
-            .lock()
-            .expect("prepared lock poisoned")
-            .get(item_id)
-            .map(|prepared| prepared.preview.clone());
+        let preview = self.prepared_for(item_id).map(|prepared| prepared.preview);
         let Some(preview) = preview.filter(|preview| preview.can_open) else {
             return false;
         };
@@ -58,11 +71,35 @@ impl AgentSessionRestoreAdapter {
     }
 
     pub fn pending_preview(&self, item_id: &str) -> Option<AgentOpenPreview> {
-        self.prepared
-            .lock()
-            .expect("prepared lock poisoned")
-            .get(item_id)
-            .map(|prepared| prepared.preview.clone())
+        self.prepared_for(item_id).map(|prepared| prepared.preview)
+    }
+
+    /// Cancels pending reopen work for a disabled or revoked source.
+    pub fn invalidate_source(&self, source: AgentSource) -> usize {
+        let mut prepared = self.prepared.lock().expect("prepared lock poisoned");
+        let preview_ids = prepared
+            .iter()
+            .filter(|(_, pending)| pending.preview.source == source)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        prepared.retain(|_, pending| pending.preview.source != source);
+        drop(prepared);
+        let mut confirmed = self.confirmed.lock().expect("confirmation lock poisoned");
+        for id in preview_ids {
+            confirmed.remove(&id);
+        }
+        drop(confirmed);
+        self.gate.invalidate_source(source)
+    }
+
+    fn prepared_for(&self, item_id: &str) -> Option<PreparedOpen> {
+        let prepared = self.prepared.lock().expect("prepared lock poisoned");
+        prepared.get(item_id).cloned().or_else(|| {
+            prepared
+                .values()
+                .find(|pending| pending.observation_id == item_id)
+                .cloned()
+        })
     }
 }
 
@@ -189,23 +226,29 @@ impl RestoreAdapter for AgentSessionRestoreAdapter {
         };
         let preview = self.gate.preview(&session, &status);
         let disposition = if preview.can_open {
-            RestoreDisposition::NeedsConfirmation
-        } else if status.session_entry == SessionEntryState::ViewOnly {
-            RestoreDisposition::ViewOnly
+            RestoreDisposition::Reopenable
         } else {
-            RestoreDisposition::Unavailable
+            RestoreDisposition::ViewOnly
         };
+        let mut prepared = self.prepared.lock().expect("prepared lock poisoned");
+        let stale_previews = prepared
+            .values()
+            .filter(|pending| pending.observation_id == observation.id)
+            .map(|pending| pending.preview.id.clone())
+            .collect::<Vec<_>>();
+        prepared.retain(|_, pending| pending.observation_id != observation.id);
         if preview.can_open {
-            self.prepared
-                .lock()
-                .expect("prepared lock poisoned")
-                .insert(
-                    preview.id.clone(),
-                    PreparedOpen {
-                        preview: preview.clone(),
-                        observation_id: observation.id.clone(),
-                    },
-                );
+            prepared.insert(
+                preview.id.clone(),
+                PreparedOpen {
+                    preview: preview.clone(),
+                    observation_id: observation.id.clone(),
+                },
+            );
+        }
+        drop(prepared);
+        for stale in stale_previews {
+            self.gate.forget_preview(&stale);
         }
         let entry_text = serde_json::to_value(status.session_entry)
             .ok()
@@ -236,12 +279,7 @@ impl RestoreAdapter for AgentSessionRestoreAdapter {
                 "item does not belong to the agent session adapter",
             ));
         }
-        let prepared = self
-            .prepared
-            .lock()
-            .expect("prepared lock poisoned")
-            .get(&item.id)
-            .cloned();
+        let prepared = self.prepared_for(&item.observation_id);
         let Some(prepared) = prepared else {
             return Ok(restore_result(
                 item,
@@ -256,11 +294,17 @@ impl RestoreAdapter for AgentSessionRestoreAdapter {
                 "item does not match the previewed observation",
             ));
         }
-        let confirmation = self
-            .confirmed
-            .lock()
-            .expect("confirmation lock poisoned")
-            .remove(&prepared.preview.id);
+        let confirmation = if self.require_direct_confirmation {
+            self.confirmed
+                .lock()
+                .expect("confirmation lock poisoned")
+                .remove(&prepared.preview.id)
+        } else {
+            Some(ConfirmedSessionOpen::confirm(
+                &prepared.preview,
+                chrono::Utc::now(),
+            ))
+        };
         let Some(confirmation) = confirmation else {
             return Ok(restore_result(
                 item,
@@ -271,7 +315,7 @@ impl RestoreAdapter for AgentSessionRestoreAdapter {
         self.prepared
             .lock()
             .expect("prepared lock poisoned")
-            .remove(&item.id);
+            .remove(&prepared.preview.id);
         let request = SessionOpenRequest {
             source: prepared.preview.source,
             session_id: prepared.preview.session_id,

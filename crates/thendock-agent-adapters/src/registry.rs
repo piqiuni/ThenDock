@@ -17,6 +17,16 @@ pub trait AgentSourceAdapter: Send + Sync {
     fn load(&self) -> AdapterLoad;
 }
 
+pub trait AgentSourceStatusProvider: Send + Sync {
+    fn current_status(&self, source: AgentSource) -> Option<AgentSourceStatus>;
+}
+
+impl AgentSourceStatusProvider for std::sync::Mutex<AgentSourceRegistry> {
+    fn current_status(&self, source: AgentSource) -> Option<AgentSourceStatus> {
+        self.lock().ok()?.source_status(source)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeleteConfirmation {
     pub source: AgentSource,

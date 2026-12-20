@@ -14,9 +14,12 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Timeline and search E2E](timeline-search.md): cross-day UTC fixtures, real
   synthetic PNG evidence, intentional missing-image isolation, search/filter
   combinations and independent CLI readback through `timeline-search`.
-- [Settings](settings.md): theme selection and reload.
+- [Settings](settings.md): application-persisted themes, same-origin reload,
+  real close-button shutdown, new-port restart and empty/abnormal recovery.
 - [Privacy](privacy.md): explicit consent, pause controls and negative capture checks.
 - [Restore](restore.md): preview boundaries; no external launches.
+- [AI agent sessions](agent-sessions.md): four-source synthetic metadata sync,
+  per-source access, version evidence and preview-first reopen boundaries.
 - [Storage lifecycle](storage.md): synthetic migration, retention and blob cleanup.
 - [Authorization and audit](authorization.md): production CLI/MCP/UI grants,
   confirmations, revocation, prompt safety and metadata-only audit evidence.

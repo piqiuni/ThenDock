@@ -16,6 +16,7 @@ pub mod modules;
 pub mod runtime;
 mod runtime_support;
 pub mod scheduler;
+mod ui_preferences;
 
 pub use config::{AppConfig, KeySource};
 pub use doctor::DoctorReport;

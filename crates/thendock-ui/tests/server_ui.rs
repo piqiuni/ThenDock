@@ -1,16 +1,35 @@
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
-use thendock_core::CoreResult;
+use thendock_core::{AgentGrant, CoreResult};
 use thendock_ui::{
     canonical_evidence_path, DisabledOcr, EvidenceDetail, MemoryBlobStore, MemoryContextStore,
     ResolvedTheme, SessionSnapshot, ThemePreference, TimelineResult, TrayControl, UiLifecycle,
-    UiServer, UiServerConfig, UiService, APP_JS, INDEX_HTML, STYLES_CSS,
+    UiServer, UiServerConfig, UiServerOptions, UiService, UiSettingsStore, APP_JS, INDEX_HTML,
+    STYLES_CSS,
 };
+
+#[derive(Default)]
+struct MemorySettingsStore {
+    theme: Mutex<Option<ThemePreference>>,
+    saves: AtomicUsize,
+}
+
+impl UiSettingsStore for MemorySettingsStore {
+    fn load_theme(&self) -> CoreResult<Option<ThemePreference>> {
+        Ok(*self.theme.lock().expect("theme lock"))
+    }
+
+    fn save_theme(&self, theme: ThemePreference) -> CoreResult<()> {
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        *self.theme.lock().expect("theme lock") = Some(theme);
+        Ok(())
+    }
+}
 
 fn at(hour: u32, minute: u32, second: u32) -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 18, hour, minute, second)
@@ -38,6 +57,7 @@ fn static_assets_expose_theme_filters_ocr_and_lifecycle_controls() {
     assert!(APP_JS.contains("/api/quick-search"));
     assert!(APP_JS.contains("/api/timeline"));
     assert!(APP_JS.contains("/api/ocr"));
+    assert!(APP_JS.contains("/api/theme"));
     assert!(APP_JS.contains("/api/window/close"));
 }
 
@@ -136,6 +156,149 @@ async fn closing_window_exits_ui_server_while_tray_runtime_continues() {
         tray.status().paused,
         "tray must keep operating after UI exits"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn theme_api_requires_manage_and_persists_through_the_settings_store() {
+    let denied_store = Arc::new(MemorySettingsStore::default());
+    let denied_service = UiService::demo()
+        .with_options(UiServerOptions {
+            max_limit: 200,
+            access: AgentGrant::read_only_metadata("metadata-reader"),
+        })
+        .with_settings_store(denied_store.clone());
+    let denied_lifecycle = denied_service.lifecycle();
+    let denied_server = UiServer::bind(
+        denied_service,
+        UiServerConfig {
+            theme: ThemePreference::Light,
+            ..UiServerConfig::default()
+        },
+    )
+    .await
+    .expect("bind denied theme server");
+    let denied_base = format!(
+        "http://{}",
+        denied_server.local_addr().expect("denied local address")
+    );
+    let denied_join = tokio::spawn(denied_server.run());
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .expect("denied theme client");
+    let denied = client
+        .post(format!("{denied_base}/api/theme"))
+        .json(&serde_json::json!({"theme": "dark"}))
+        .send()
+        .await
+        .expect("denied theme response");
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_body: serde_json::Value = denied.json().await.expect("denied theme JSON");
+    assert_eq!(denied_body["error"]["code"], "permission_denied");
+    assert_eq!(denied_store.saves.load(Ordering::SeqCst), 0);
+    assert_eq!(denied_store.load_theme().expect("load denied store"), None);
+    let denied_session: SessionSnapshot = client
+        .get(format!("{denied_base}/api/session"))
+        .send()
+        .await
+        .expect("denied session response")
+        .error_for_status()
+        .expect("denied session status")
+        .json()
+        .await
+        .expect("denied session JSON");
+    assert_eq!(denied_session.theme, ThemePreference::Light);
+    denied_lifecycle.request_close();
+    tokio::time::timeout(Duration::from_secs(4), denied_join)
+        .await
+        .expect("denied server exit timed out")
+        .expect("denied server task")
+        .expect("denied server result");
+
+    let store = Arc::new(MemorySettingsStore::default());
+    let service = UiService::demo().with_settings_store(store.clone());
+    let lifecycle = service.lifecycle();
+    let server = UiServer::bind(service, UiServerConfig::default())
+        .await
+        .expect("bind theme server");
+    let base = format!("http://{}", server.local_addr().expect("local address"));
+    let join = tokio::spawn(server.run());
+    let updated: serde_json::Value = client
+        .post(format!("{base}/api/theme"))
+        .json(&serde_json::json!({"theme": "dark"}))
+        .send()
+        .await
+        .expect("theme response")
+        .error_for_status()
+        .expect("theme status")
+        .json()
+        .await
+        .expect("theme JSON");
+    assert_eq!(updated["theme"], "dark");
+    assert_eq!(
+        store.load_theme().expect("load theme"),
+        Some(ThemePreference::Dark)
+    );
+    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+    let session: SessionSnapshot = client
+        .get(format!("{base}/api/session"))
+        .send()
+        .await
+        .expect("updated session response")
+        .error_for_status()
+        .expect("updated session status")
+        .json()
+        .await
+        .expect("updated session JSON");
+    assert_eq!(session.theme, ThemePreference::Dark);
+    lifecycle.request_close();
+    tokio::time::timeout(Duration::from_secs(4), join)
+        .await
+        .expect("theme server exit timed out")
+        .expect("theme server task")
+        .expect("theme server result");
+
+    let stored_theme = store
+        .load_theme()
+        .expect("reload theme")
+        .expect("stored theme");
+    let restarted = UiService::demo()
+        .with_theme(stored_theme)
+        .with_settings_store(store.clone());
+    let restarted_lifecycle = restarted.lifecycle();
+    let restarted_server = UiServer::bind(
+        restarted,
+        UiServerConfig {
+            theme: stored_theme,
+            ..UiServerConfig::default()
+        },
+    )
+    .await
+    .expect("bind restarted theme server");
+    let restarted_base = format!(
+        "http://{}",
+        restarted_server
+            .local_addr()
+            .expect("restarted local address")
+    );
+    let restarted_join = tokio::spawn(restarted_server.run());
+    let restarted_session: SessionSnapshot = client
+        .get(format!("{restarted_base}/api/session"))
+        .send()
+        .await
+        .expect("restarted session response")
+        .error_for_status()
+        .expect("restarted session status")
+        .json()
+        .await
+        .expect("restarted session JSON");
+    assert_eq!(restarted_session.theme, ThemePreference::Dark);
+    restarted_lifecycle.request_close();
+    tokio::time::timeout(Duration::from_secs(4), restarted_join)
+        .await
+        .expect("restarted server exit timed out")
+        .expect("restarted server task")
+        .expect("restarted server result");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
