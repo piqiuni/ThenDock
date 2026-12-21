@@ -55,6 +55,8 @@ $env:THENDOCK_DATA_DIR = "$env:LOCALAPPDATA\ThenDock"
 
 首次打开 UI 时，在记录授权条中点击“同意并开始记录”才会启动采集；点击“继续不记录”会保持暂停并保留历史查看能力。也可显式执行 `thendock.exe consent --grant --json` 或 `--decline --json`。暂停按钮或“恢复”不是记录授权入口。
 
+Office 恢复默认使用 `THENDOCK_OFFICE_SUITE=auto`：同时安装时选择 Microsoft Office；没有 Microsoft 时可发现 WPS。可在启动前显式设为 `microsoft` 或 `wps` 强制套件；其他值、套件缺失或身份不明时该恢复项保持不可用，不会跨套件回退。更改选择后需重启 ThenDock。WPS 启动目标为 `wps.exe`、`et.exe`、`wpp.exe`，位置读回仍须以预览中的套件/版本和最终 `verified` 结果为准。
+
 需要原生通知区宿主时，在完成上述授权准备后显式运行：
 
 ```powershell

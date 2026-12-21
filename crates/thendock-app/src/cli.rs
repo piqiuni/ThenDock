@@ -50,6 +50,7 @@ Environment:
   THENDOCK_CHATGPT_EXPORT_PATH     explicit authorized ChatGPT export JSON
   THENDOCK_CODEX_EXECUTABLE        explicit native Codex executable for resume
   THENDOCK_CLAUDE_EXECUTABLE       explicit native Claude Code executable for resume
+  THENDOCK_OFFICE_SUITE            Office restore suite: auto|microsoft|wps (default: auto)
   THENDOCK_CAPTURE_TICK_INTERVAL_SECS  capture scheduler tick interval (default: 5)
   THENDOCK_RETENTION_PURGE_INTERVAL_SECS  background purge interval (default: 3600)
 

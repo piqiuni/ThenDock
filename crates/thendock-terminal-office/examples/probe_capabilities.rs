@@ -15,7 +15,10 @@ fn main() {
     ] {
         match probe.probe(app_id) {
             Ok(info) if info.installed => println!(
-                "{app_id}\tinstalled=true\tversion={}\tversion_source={}",
+                "{app_id}\tinstalled=true\tsuite={}\tversion={}\tversion_source={}",
+                info.office_suite
+                    .map(|suite| suite.as_str())
+                    .unwrap_or("n/a"),
                 info.version.as_deref().unwrap_or("unknown"),
                 info.version_source.as_deref().unwrap_or("unknown"),
             ),

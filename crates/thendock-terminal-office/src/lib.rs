@@ -32,7 +32,10 @@ pub use office::{ExcelAdapter, OfficeApp, PowerPointAdapter, WordAdapter};
 pub use positions::{
     parse_office_position, OfficePosition, PositionParseError, WordReadingPosition,
 };
-pub use probe::{AppInfo, AppProbe, FileMetadata, FileProbe, ProbeError};
+pub use probe::{
+    AppInfo, AppProbe, FileMetadata, FileProbe, OfficeSuite, OfficeSuiteSelection, ProbeError,
+    OFFICE_SUITE_ENV,
+};
 pub use restorer::{
     NoOfficePositionRestorer, OfficePositionRequest, OfficePositionRestorer, PositionRestoreError,
     PositionRestoreOutcome, SystemOfficePositionRestorer,

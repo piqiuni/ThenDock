@@ -22,13 +22,26 @@ targets in fresh temporary state.
   passed only after the engine's one-shot confirmation. The engine-normalized
   plan ID must still resolve the previewed action. Cancellation, a missing
   document or a changed target never launches content chosen from history.
+- `office-suite-selection`: `THENDOCK_OFFICE_SUITE` accepts only
+  `auto|microsoft|wps` (unset/empty defaults to `auto`). `auto` prefers
+  Microsoft and falls back to WPS only when Microsoft is absent; explicit
+  `microsoft`/`wps` never cross-fallback. Invalid values fail closed. Discovery
+  uses App Paths, WPS COM `LocalServer32`, public install roots and PATH.
+- `office-suite-identity`: the first valid preview binds one suite, executable
+  and executable version. Unknown suites, suite/executable mismatches and a
+  suite, executable or version change after preview are rejected before launch.
+  WPS reads `wps.exe`/`et.exe`/`wpp.exe`,
+  never mixes a Microsoft Click-to-Run version into WPS metadata, and launches
+  only the exact selected executable and document.
 - `version-change`: changed or unknown historical metadata is shown as
   `VersionDiff.changed`; execution opens only the current file and never
   overwrites or rolls it back.
 - `office-locator`: Windows production construction attempts position readback
   through a fixed non-interactive PowerShell COM helper attached to the already
-  opened document. It never creates/opens another Office instance or edits
-  content. Unsupported/unverified positions degrade without a success claim.
+  opened document. It selects Microsoft or WPS suite-specific ProgIDs and
+  verifies `Application.Path` against the selected executable directory. It
+  never creates/opens another Office/WPS instance, saves or edits content.
+  Unsupported/unverified positions degrade without a success claim.
 
 ## Synthetic commands
 
@@ -50,14 +63,19 @@ Key regression names:
 - `restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_ids`
 - `engine_cancel_and_changed_target_never_launch_after_preview`
 - `restore_is_previewed_owned_and_confirmed`
+- `automatic_discovery_prefers_microsoft_and_explicit_suites_never_fall_back`
+- `office_suite_identity_mismatch_and_post_preview_switch_never_launch`
+- `wps_word_excel_and_powerpoint_launch_exact_executables_and_confirm_once`
+- `wps_position_readback_is_required_before_claiming_location_success`
 
 ## Real application evidence
 
 The separately authorized Windows procedure and report template are in
 [`docs/RESTORE_WINDOWS_ACCEPTANCE.md`](../../../../docs/RESTORE_WINDOWS_ACCEPTANCE.md).
-Do not run it on a personal configuration. Chrome, Edge, VS Code, Word, Excel
-and PowerPoint real launches and position readback remain `BLOCKED` until that
-profile supplies explicit authorization and observed evidence.
+Do not run it on a personal configuration. Chrome, Edge, VS Code, Microsoft
+Word/Excel/PowerPoint, and WPS Writer/Spreadsheets/Presentation real launches
+and position readback remain separate evidence. They are `BLOCKED` here until
+an explicitly authorized dedicated profile supplies observed results.
 
 ## Recorded results
 
@@ -66,13 +84,22 @@ profile supplies explicit authorization and observed evidence.
 - `PASS` (synthetic): Office engine tests confirm Word/Excel/PowerPoint once,
   preserve position requests, reject replays and skip a target removed after
   preview.
+- `PASS` (synthetic): suite selection covers Microsoft preference, explicit
+  WPS selection with Microsoft also installed, auto fallback, missing WPS,
+  invalid values, COM LocalServer32 parsing and versioned install candidates.
+- `PASS` (synthetic): WPS tests launch exact `wps.exe`/`et.exe`/`wpp.exe` only,
+  bind suite identity across preview/execute, reject wrong/unknown/switched
+  suites, confirm once and preserve/read back or conservatively downgrade
+  position requests.
 - `PASS` (synthetic): the system Office host is tested with a stub; the fixed
   helper script is parsed and checked not to contain Office creation/open or
   command evaluation.
 - `PASS`: permission revocation/cancellation through the shared MCP service is
   covered by the existing production-oriented `restore_permissions` tests.
 - `BLOCKED`: real application versions, dedicated configuration identities and
-  actual Word/Excel/PowerPoint location readback; no application was started.
+  actual Microsoft/WPS location readback; no application was started by this
+  synthetic suite. Real WPS GUI results are recorded separately by the
+  authorized desktop run.
 
 ## Gotchas
 
@@ -80,4 +107,5 @@ The default A01 search fixtures have no positive RestoreTarget. A denied preview
 is not a successful restore. Never treat an Office preview with
 `locate=Partial` as proof of location; only an independently read-back,
 `verified=true` result in the authorized desktop checklist counts as real
-evidence.
+evidence. `THENDOCK_OFFICE_SUITE` is read at discovery time and the Office
+adapter binds its first valid suite; restart the process to change suite.

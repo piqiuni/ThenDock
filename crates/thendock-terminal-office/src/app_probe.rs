@@ -1,7 +1,8 @@
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::probe::{AppInfo, AppProbe, FileProbe, ProbeError};
+use crate::probe::{AppInfo, AppProbe, FileProbe, OfficeSuite, OfficeSuiteSelection, ProbeError};
 use crate::system_probe::SystemFileProbe;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -12,11 +13,30 @@ impl AppProbe for SystemAppProbe {
         let Some(canonical) = canonical_app_id(app_id) else {
             return Ok(AppInfo::missing());
         };
+        if is_office_app(canonical) {
+            let selection = OfficeSuiteSelection::from_environment()
+                .map_err(|error| ProbeError::new(error.to_string()))?;
+            let selected = select_office_installation(
+                selection,
+                || find_microsoft_executable(canonical),
+                || find_wps_executable(canonical),
+            );
+            let Some((suite, executable)) = selected else {
+                return Ok(AppInfo::missing());
+            };
+            let (version, version_source) = probe_version(&executable, Some(suite));
+            return Ok(AppInfo::installed_in_suite(
+                executable,
+                version,
+                version_source,
+                suite,
+            ));
+        }
         let executable_name = executable_name(canonical);
-        let Some(executable) = find_executable(canonical, executable_name) else {
+        let Some(executable) = find_generic_executable(canonical, executable_name) else {
             return Ok(AppInfo::missing());
         };
-        let (version, version_source) = probe_version(canonical, &executable);
+        let (version, version_source) = probe_version(&executable, None);
         Ok(AppInfo::installed(executable, version, version_source))
     }
 }
@@ -42,9 +62,6 @@ pub(crate) fn executable_name(canonical: &str) -> &'static str {
         match canonical {
             "powershell" => "pwsh.exe",
             "windows-terminal" => "wt.exe",
-            "word" => "WINWORD.EXE",
-            "excel" => "EXCEL.EXE",
-            "powerpoint" => "POWERPNT.EXE",
             _ => "",
         }
     }
@@ -53,22 +70,41 @@ pub(crate) fn executable_name(canonical: &str) -> &'static str {
         match canonical {
             "powershell" => "pwsh",
             "windows-terminal" => "wt",
-            "word" => "winword",
-            "excel" => "excel",
-            "powerpoint" => "powerpnt",
             _ => "",
         }
     }
 }
 
-fn find_executable(canonical: &str, executable_name: &str) -> Option<PathBuf> {
-    #[cfg(windows)]
-    if let Some(path) = registry_app_path(executable_name) {
-        if path.is_file() {
-            return Some(path);
-        }
+fn is_office_app(canonical: &str) -> bool {
+    matches!(canonical, "word" | "excel" | "powerpoint")
+}
+
+fn select_office_installation<M, W>(
+    selection: OfficeSuiteSelection,
+    microsoft: M,
+    wps: W,
+) -> Option<(OfficeSuite, PathBuf)>
+where
+    M: FnOnce() -> Option<PathBuf>,
+    W: FnOnce() -> Option<PathBuf>,
+{
+    match selection {
+        OfficeSuiteSelection::Microsoft => microsoft().map(|path| (OfficeSuite::Microsoft, path)),
+        OfficeSuiteSelection::Wps => wps().map(|path| (OfficeSuite::Wps, path)),
+        OfficeSuiteSelection::Auto => microsoft()
+            .map(|path| (OfficeSuite::Microsoft, path))
+            .or_else(|| wps().map(|path| (OfficeSuite::Wps, path))),
     }
-    if let Some(path) = known_candidates(canonical, executable_name)
+}
+
+fn find_generic_executable(canonical: &str, executable_name: &str) -> Option<PathBuf> {
+    if let Some(path) = registry_app_paths(executable_name)
+        .into_iter()
+        .find(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    if let Some(path) = known_generic_candidates(canonical, executable_name)
         .into_iter()
         .find(|path| path.is_file())
     {
@@ -81,9 +117,8 @@ fn find_executable(canonical: &str, executable_name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn known_candidates(canonical: &str, executable_name: &str) -> Vec<PathBuf> {
+fn known_generic_candidates(canonical: &str, executable_name: &str) -> Vec<PathBuf> {
     let program_files = env::var_os("ProgramFiles").map(PathBuf::from);
-    let program_files_x86 = env::var_os("ProgramFiles(x86)").map(PathBuf::from);
     let local_app_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let mut candidates = Vec::new();
     match canonical {
@@ -110,30 +145,232 @@ fn known_candidates(canonical: &str, executable_name: &str) -> Vec<PathBuf> {
                 );
             }
         }
-        "word" | "excel" | "powerpoint" => {
-            for base in [program_files.as_ref(), program_files_x86.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                for suffix in [
-                    ["Microsoft Office", "root", "Office16"].as_slice(),
-                    ["Microsoft Office", "Office16"].as_slice(),
-                    ["Microsoft Office", "root", "Office15"].as_slice(),
-                ] {
-                    let mut path = base.clone();
-                    for part in suffix {
-                        path.push(part);
-                    }
-                    candidates.push(path.join(executable_name));
-                }
-            }
-        }
         _ => {}
     }
     candidates
 }
 
-fn probe_version(canonical: &str, executable: &Path) -> (Option<String>, Option<String>) {
+fn microsoft_executable_name(canonical: &str) -> &'static str {
+    #[cfg(windows)]
+    {
+        match canonical {
+            "word" => "WINWORD.EXE",
+            "excel" => "EXCEL.EXE",
+            "powerpoint" => "POWERPNT.EXE",
+            _ => "",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match canonical {
+            "word" => "winword",
+            "excel" => "excel",
+            "powerpoint" => "powerpnt",
+            _ => "",
+        }
+    }
+}
+
+fn wps_executable_name(canonical: &str) -> &'static str {
+    #[cfg(windows)]
+    {
+        match canonical {
+            "word" => "wps.exe",
+            "excel" => "et.exe",
+            "powerpoint" => "wpp.exe",
+            _ => "",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match canonical {
+            "word" => "wps",
+            "excel" => "et",
+            "powerpoint" => "wpp",
+            _ => "",
+        }
+    }
+}
+
+fn wps_prog_id(canonical: &str) -> &'static str {
+    match canonical {
+        "word" => "KWPS.Application",
+        "excel" => "KET.Application",
+        "powerpoint" => "KWPP.Application",
+        _ => "",
+    }
+}
+
+fn find_microsoft_executable(canonical: &str) -> Option<PathBuf> {
+    let executable_name = microsoft_executable_name(canonical);
+    if let Some(path) = registry_app_paths(executable_name)
+        .into_iter()
+        .find(|path| matches_microsoft_executable(canonical, path) && path.is_file())
+    {
+        return Some(path);
+    }
+    known_microsoft_candidates(executable_name)
+        .into_iter()
+        .find(|path| path.is_file())
+        .or_else(|| {
+            env::var_os("PATH")
+                .into_iter()
+                .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+                .map(|directory| directory.join(executable_name))
+                .find(|path| path.is_file())
+        })
+}
+
+fn known_microsoft_candidates(executable_name: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let program_files = env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    for base in [program_files.as_ref(), program_files_x86.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for suffix in [
+            ["Microsoft Office", "root", "Office16"].as_slice(),
+            ["Microsoft Office", "Office16"].as_slice(),
+            ["Microsoft Office", "root", "Office15"].as_slice(),
+        ] {
+            let mut path = base.clone();
+            for part in suffix {
+                path.push(part);
+            }
+            candidates.push(path.join(executable_name));
+        }
+    }
+    candidates
+}
+
+fn matches_microsoft_executable(canonical: &str, path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(microsoft_executable_name(canonical)))
+}
+
+fn find_wps_executable(canonical: &str) -> Option<PathBuf> {
+    let executable_name = wps_executable_name(canonical);
+    for registry_name in [executable_name, "ksolaunch.exe"] {
+        if let Some(candidate) = registry_app_paths(registry_name)
+            .into_iter()
+            .find_map(|path| resolve_wps_server_path(&path, executable_name))
+        {
+            return Some(candidate);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(candidate) = registry_wps_local_server(canonical)
+            .and_then(|path| resolve_wps_server_path(&path, executable_name))
+        {
+            return Some(candidate);
+        }
+    }
+    if let Some(path) = wps_candidate_paths(&wps_install_roots(), executable_name)
+        .into_iter()
+        .find(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|directory| directory.join(executable_name))
+        .find(|path| path.is_file())
+}
+
+fn wps_install_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for variable in [
+        "ProgramW6432",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(path) = env::var_os(variable).map(PathBuf::from) {
+            if !roots.iter().any(|existing: &PathBuf| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())
+            }) {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
+
+fn wps_candidate_paths(roots: &[PathBuf], executable_name: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for root in roots {
+        let install_root = root.join("Kingsoft").join("WPS Office");
+        candidates.push(install_root.join("office6").join(executable_name));
+        if let Ok(entries) = fs::read_dir(&install_root) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            versions.sort_by_key(|path| std::cmp::Reverse(natural_version_key(path)));
+            candidates.extend(
+                versions
+                    .into_iter()
+                    .map(|version| version.join("office6").join(executable_name)),
+            );
+        }
+        candidates.push(
+            root.join("WPS Office")
+                .join("office6")
+                .join(executable_name),
+        );
+    }
+    candidates
+}
+
+fn natural_version_key(path: &Path) -> (Vec<u64>, String) {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let parts = name
+        .split('.')
+        .map_while(|part| part.parse::<u64>().ok())
+        .collect();
+    (parts, name.to_owned())
+}
+
+fn resolve_wps_server_path(path: &Path, executable_name: &str) -> Option<PathBuf> {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(executable_name))
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+    let parent = path.parent()?;
+    let mut candidates = vec![
+        parent.join("office6").join(executable_name),
+        parent.join(executable_name),
+    ];
+    if let Some(grandparent) = parent.parent() {
+        candidates.push(grandparent.join("office6").join(executable_name));
+        candidates.push(
+            grandparent
+                .join("WPS Office")
+                .join("office6")
+                .join(executable_name),
+        );
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn probe_version(
+    executable: &Path,
+    office_suite: Option<OfficeSuite>,
+) -> (Option<String>, Option<String>) {
     if let Ok(Some(version)) = SystemFileProbe.file_version(executable) {
         return (
             Some(version),
@@ -144,16 +381,23 @@ fn probe_version(canonical: &str, executable: &Path) -> (Option<String>, Option<
             }),
         );
     }
-    if matches!(canonical, "word" | "excel" | "powerpoint") {
-        if let Some(version) = registry_office_version() {
-            return (Some(version), Some("windows_registry".to_owned()));
-        }
+    if let Some(version) = office_registry_version_fallback(office_suite, registry_office_version) {
+        return (Some(version), Some("windows_registry".to_owned()));
     }
     (None, None)
 }
 
+fn office_registry_version_fallback(
+    office_suite: Option<OfficeSuite>,
+    lookup: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    (office_suite == Some(OfficeSuite::Microsoft))
+        .then(lookup)
+        .flatten()
+}
+
 #[cfg(windows)]
-fn registry_app_path(executable_name: &str) -> Option<PathBuf> {
+fn registry_app_paths(executable_name: &str) -> Vec<PathBuf> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
@@ -165,6 +409,7 @@ fn registry_app_path(executable_name: &str) -> Option<PathBuf> {
             "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{executable_name}"
         ),
     ];
+    let mut paths_found = Vec::new();
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         let root = RegKey::predef(hive);
         for path in &paths {
@@ -174,18 +419,109 @@ fn registry_app_path(executable_name: &str) -> Option<PathBuf> {
             let Ok(value) = key.get_value::<String, _>("") else {
                 continue;
             };
-            let trimmed = value.trim().trim_matches('"');
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
+            if let Some(path) = executable_from_local_server(&value) {
+                paths_found.push(path);
             }
+        }
+    }
+    paths_found
+}
+
+#[cfg(not(windows))]
+fn registry_app_paths(_executable_name: &str) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn registry_wps_local_server(canonical: &str) -> Option<PathBuf> {
+    wps_local_server_path_with_lookup(canonical, &registry_class_string)
+}
+
+#[cfg(windows)]
+fn wps_local_server_path_with_lookup(
+    canonical: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let prog_id = wps_prog_id(canonical);
+    if prog_id.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    let cur_version_path = format!("{prog_id}\\CurVer");
+    if let Some(cur_version) = lookup(&cur_version_path) {
+        let trimmed = cur_version.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    candidates.push(prog_id.to_owned());
+    for candidate in candidates {
+        let Some(clsid) = lookup(&format!("{candidate}\\CLSID")) else {
+            continue;
+        };
+        let clsid = clsid.trim().trim_matches('"');
+        if clsid.is_empty() {
+            continue;
+        }
+        let Some(server) = lookup(&format!("CLSID\\{clsid}\\LocalServer32")) else {
+            continue;
+        };
+        if let Some(path) = executable_from_local_server(&server) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn registry_class_string(path: &str) -> Option<String> {
+    use winreg::enums::{HKEY_CLASSES_ROOT, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    use winreg::RegKey;
+
+    for flags in [
+        KEY_READ | KEY_WOW64_64KEY,
+        KEY_READ | KEY_WOW64_32KEY,
+        KEY_READ,
+    ] {
+        let root = RegKey::predef(HKEY_CLASSES_ROOT);
+        let Ok(key) = root.open_subkey_with_flags(path, flags) else {
+            continue;
+        };
+        let Ok(value) = key.get_value::<String, _>("") else {
+            continue;
+        };
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
         }
     }
     None
 }
 
 #[cfg(not(windows))]
-fn registry_app_path(_executable_name: &str) -> Option<PathBuf> {
+fn registry_wps_local_server(_canonical: &str) -> Option<PathBuf> {
     None
+}
+
+#[cfg(windows)]
+fn executable_from_local_server(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let executable = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let end = lower
+            .find(".exe")
+            .map(|index| index + 4)
+            .unwrap_or_else(|| trimmed.find(char::is_whitespace).unwrap_or(trimmed.len()));
+        &trimmed[..end]
+    };
+    let path = PathBuf::from(executable.trim());
+    path.is_absolute().then_some(path)
 }
 
 #[cfg(windows)]
@@ -211,4 +547,168 @@ fn registry_office_version() -> Option<String> {
 #[cfg(not(windows))]
 fn registry_office_version() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn office_suite_selection_defaults_to_auto_and_rejects_unknown_values() {
+        assert_eq!(
+            OfficeSuiteSelection::parse(None).unwrap(),
+            OfficeSuiteSelection::Auto
+        );
+        assert_eq!(
+            OfficeSuiteSelection::parse(Some("  ")).unwrap(),
+            OfficeSuiteSelection::Auto
+        );
+        assert_eq!(
+            OfficeSuiteSelection::parse(Some(" AUTO ")).unwrap(),
+            OfficeSuiteSelection::Auto
+        );
+        assert_eq!(
+            OfficeSuiteSelection::parse(Some("microsoft")).unwrap(),
+            OfficeSuiteSelection::Microsoft
+        );
+        assert_eq!(
+            OfficeSuiteSelection::parse(Some("WPS")).unwrap(),
+            OfficeSuiteSelection::Wps
+        );
+        let error = OfficeSuiteSelection::parse(Some("kingsoft")).unwrap_err();
+        assert!(error.to_string().contains("THENDOCK_OFFICE_SUITE"));
+        assert!(error
+            .to_string()
+            .contains("expected auto, microsoft or wps"));
+        assert!(!error.to_string().contains("Kingsoft"));
+    }
+
+    #[test]
+    fn automatic_discovery_prefers_microsoft_and_explicit_suites_never_fall_back() {
+        let microsoft = || Some(PathBuf::from(r"C:\Synthetic\WINWORD.EXE"));
+        let wps = || Some(PathBuf::from(r"C:\Synthetic\wps.exe"));
+        assert_eq!(
+            select_office_installation(OfficeSuiteSelection::Auto, microsoft, wps),
+            Some((
+                OfficeSuite::Microsoft,
+                PathBuf::from(r"C:\Synthetic\WINWORD.EXE")
+            ))
+        );
+        assert_eq!(
+            select_office_installation(OfficeSuiteSelection::Auto, || None, wps),
+            Some((OfficeSuite::Wps, PathBuf::from(r"C:\Synthetic\wps.exe")))
+        );
+        assert_eq!(
+            select_office_installation(OfficeSuiteSelection::Auto, || None, || None),
+            None
+        );
+        assert_eq!(
+            select_office_installation(OfficeSuiteSelection::Microsoft, || None, wps),
+            None
+        );
+        assert_eq!(
+            select_office_installation(OfficeSuiteSelection::Microsoft, microsoft, || None),
+            Some((
+                OfficeSuite::Microsoft,
+                PathBuf::from(r"C:\Synthetic\WINWORD.EXE")
+            ))
+        );
+        assert_eq!(
+            select_office_installation(OfficeSuiteSelection::Wps, microsoft, || None),
+            None
+        );
+        assert_eq!(
+            select_office_installation(OfficeSuiteSelection::Wps, microsoft, wps),
+            Some((OfficeSuite::Wps, PathBuf::from(r"C:\Synthetic\wps.exe")))
+        );
+    }
+
+    #[test]
+    fn wps_candidate_discovery_uses_versioned_public_install_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Kingsoft").join("WPS Office");
+        let old = install.join("11.2.0.1").join("office6");
+        let new = install.join("12.1.0.30323").join("office6");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("wps.exe"), b"synthetic old").unwrap();
+        fs::write(new.join("wps.exe"), b"synthetic new").unwrap();
+        let candidates = wps_candidate_paths(&[temp.path().to_path_buf()], "wps.exe");
+        let existing = candidates
+            .into_iter()
+            .find(|path| path.is_file())
+            .expect("versioned WPS candidate");
+        assert_eq!(existing, new.join("wps.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wps_launcher_resolves_to_the_expected_office6_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let version = temp.path().join("12.1.0.30323");
+        let office6 = version.join("office6");
+        fs::create_dir_all(&office6).unwrap();
+        let launcher = version.join("ksolaunch.exe");
+        fs::write(&launcher, b"synthetic launcher").unwrap();
+        fs::write(office6.join("wps.exe"), b"synthetic writer").unwrap();
+        assert_eq!(
+            resolve_wps_server_path(&launcher, "wps.exe"),
+            Some(office6.join("wps.exe"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_server_commands_are_parsed_as_executable_and_arguments() {
+        assert_eq!(
+            executable_from_local_server(r#""C:\Synthetic\WPS\office6\wps.exe" /Automation"#),
+            Some(PathBuf::from(r"C:\Synthetic\WPS\office6\wps.exe"))
+        );
+        assert_eq!(
+            executable_from_local_server(r"C:\Synthetic\WPS\office6\et.exe /Embedding"),
+            Some(PathBuf::from(r"C:\Synthetic\WPS\office6\et.exe"))
+        );
+        assert_eq!(
+            executable_from_local_server(r"relative\wps.exe /Automation"),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wps_com_local_server_lookup_uses_suite_specific_progids() {
+        assert_eq!(wps_prog_id("word"), "KWPS.Application");
+        assert_eq!(wps_prog_id("excel"), "KET.Application");
+        assert_eq!(wps_prog_id("powerpoint"), "KWPP.Application");
+        let lookup = |path: &str| match path {
+            r"KWPS.Application\CLSID" => Some("{WPS-WRITER-CLSID}".to_owned()),
+            r"CLSID\{WPS-WRITER-CLSID}\LocalServer32" => Some(
+                r#""C:\Synthetic\WPS Office\12.1.0.30323\office6\wps.exe" /Automation"#.to_owned(),
+            ),
+            _ => None,
+        };
+        assert_eq!(
+            wps_local_server_path_with_lookup("word", &lookup),
+            Some(PathBuf::from(
+                r"C:\Synthetic\WPS Office\12.1.0.30323\office6\wps.exe"
+            ))
+        );
+    }
+
+    #[test]
+    fn microsoft_registry_version_fallback_is_never_used_for_wps() {
+        let called = Cell::new(false);
+        let version = office_registry_version_fallback(Some(OfficeSuite::Wps), || {
+            called.set(true);
+            Some("16.0.0.1".to_owned())
+        });
+        assert_eq!(version, None);
+        assert!(!called.get());
+
+        let version = office_registry_version_fallback(Some(OfficeSuite::Microsoft), || {
+            Some("16.0.0.1".to_owned())
+        });
+        assert_eq!(version.as_deref(), Some("16.0.0.1"));
+    }
 }

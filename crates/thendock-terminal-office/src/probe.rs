@@ -2,6 +2,61 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+pub const OFFICE_SUITE_ENV: &str = "THENDOCK_OFFICE_SUITE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OfficeSuite {
+    Microsoft,
+    Wps,
+}
+
+impl OfficeSuite {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Microsoft => "Microsoft Office",
+            Self::Wps => "WPS Office",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Microsoft => "microsoft",
+            Self::Wps => "wps",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeSuiteSelection {
+    Auto,
+    Microsoft,
+    Wps,
+}
+
+impl OfficeSuiteSelection {
+    pub fn parse(value: Option<&str>) -> Result<Self, ProbeError> {
+        match value.map(str::trim).filter(|value| !value.is_empty()) {
+            None => Ok(Self::Auto),
+            Some(value) if value.eq_ignore_ascii_case("auto") => Ok(Self::Auto),
+            Some(value) if value.eq_ignore_ascii_case("microsoft") => Ok(Self::Microsoft),
+            Some(value) if value.eq_ignore_ascii_case("wps") => Ok(Self::Wps),
+            Some(_) => Err(ProbeError::new(format!(
+                "invalid {OFFICE_SUITE_ENV}; expected auto, microsoft or wps"
+            ))),
+        }
+    }
+
+    pub fn from_environment() -> Result<Self, ProbeError> {
+        match std::env::var(OFFICE_SUITE_ENV) {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ProbeError::new(format!(
+                "invalid {OFFICE_SUITE_ENV}; expected UTF-8 auto, microsoft or wps"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMetadata {
     pub exists: bool,
@@ -58,6 +113,7 @@ pub struct AppInfo {
     pub executable: Option<PathBuf>,
     pub version: Option<String>,
     pub version_source: Option<String>,
+    pub office_suite: Option<OfficeSuite>,
 }
 
 impl AppInfo {
@@ -67,6 +123,7 @@ impl AppInfo {
             executable: None,
             version: None,
             version_source: None,
+            office_suite: None,
         }
     }
 
@@ -80,6 +137,22 @@ impl AppInfo {
             executable: Some(executable.into()),
             version,
             version_source,
+            office_suite: None,
+        }
+    }
+
+    pub fn installed_in_suite(
+        executable: impl Into<PathBuf>,
+        version: Option<String>,
+        version_source: Option<String>,
+        office_suite: OfficeSuite,
+    ) -> Self {
+        Self {
+            installed: true,
+            executable: Some(executable.into()),
+            version,
+            version_source,
+            office_suite: Some(office_suite),
         }
     }
 }

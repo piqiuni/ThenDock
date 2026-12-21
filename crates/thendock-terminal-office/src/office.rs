@@ -8,10 +8,10 @@ use thendock_core::{
     RestoreItemResult, RestorePlanItem, RestoreStatus, SourceKind, VersionDiff, VersionEvidence,
 };
 
-use crate::app_probe::{executable_name, SystemAppProbe};
+use crate::app_probe::SystemAppProbe;
 use crate::launcher::{LaunchRequest, ProcessLauncher, SystemProcessLauncher};
 use crate::positions::{parse_office_position, OfficePosition};
-use crate::probe::{AppProbe, FileProbe};
+use crate::probe::{AppProbe, FileProbe, OfficeSuite};
 use crate::restorer::{
     OfficePositionRequest, OfficePositionRestorer, SystemOfficePositionRestorer,
 };
@@ -54,9 +54,16 @@ impl OfficeApp {
         let normalized = value.trim().to_ascii_lowercase();
         let normalized = normalized.strip_suffix(".exe").unwrap_or(&normalized);
         match normalized {
-            "word" | "winword" | "microsoft word" => Some(Self::Word),
-            "excel" | "microsoft excel" => Some(Self::Excel),
-            "powerpoint" | "powerpnt" | "microsoft powerpoint" => Some(Self::PowerPoint),
+            "word" | "winword" | "microsoft word" | "wps" | "kwps" | "wps writer" => {
+                Some(Self::Word)
+            }
+            "excel" | "microsoft excel" | "et" | "ket" | "wps spreadsheets" => Some(Self::Excel),
+            "powerpoint"
+            | "powerpnt"
+            | "microsoft powerpoint"
+            | "wpp"
+            | "kwpp"
+            | "wps presentation" => Some(Self::PowerPoint),
             _ => None,
         }
     }
@@ -98,9 +105,25 @@ enum PreparedPosition {
 #[derive(Debug, Clone)]
 struct PreparedOfficeAction {
     observation_id: String,
+    suite: OfficeSuite,
     executable: PathBuf,
+    app_version: Option<String>,
     document: PathBuf,
     position: PreparedPosition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundOfficeIdentity {
+    suite: OfficeSuite,
+    executable: PathBuf,
+    version: Option<String>,
+}
+
+enum OfficeIdentityCheck {
+    Bound,
+    Matched,
+    SuiteChanged,
+    ExecutableOrVersionChanged,
 }
 
 struct OfficeAdapter {
@@ -109,6 +132,7 @@ struct OfficeAdapter {
     files: Arc<dyn FileProbe>,
     apps: Arc<dyn AppProbe>,
     restorer: Arc<dyn OfficePositionRestorer>,
+    identity_binding: Mutex<Option<BoundOfficeIdentity>>,
     prepared: Mutex<HashMap<String, PreparedOfficeAction>>,
     outcomes: Mutex<HashMap<String, RestoreItemResult>>,
 }
@@ -127,9 +151,76 @@ impl OfficeAdapter {
             files,
             apps,
             restorer,
+            identity_binding: Mutex::new(None),
             prepared: Mutex::new(HashMap::new()),
             outcomes: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn bind_identity(
+        &self,
+        suite: OfficeSuite,
+        executable: &Path,
+        version: &Option<String>,
+    ) -> OfficeIdentityCheck {
+        let mut binding = self
+            .identity_binding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match binding.as_ref() {
+            None => {
+                *binding = Some(BoundOfficeIdentity {
+                    suite,
+                    executable: executable.to_path_buf(),
+                    version: version.clone(),
+                });
+                OfficeIdentityCheck::Bound
+            }
+            Some(bound) if bound.suite != suite => OfficeIdentityCheck::SuiteChanged,
+            Some(bound)
+                if !same_executable(&bound.executable, executable) || bound.version != *version =>
+            {
+                OfficeIdentityCheck::ExecutableOrVersionChanged
+            }
+            Some(_) => OfficeIdentityCheck::Matched,
+        }
+    }
+}
+
+pub(crate) fn executable_matches_suite(app: OfficeApp, suite: OfficeSuite, path: &Path) -> bool {
+    let expected = match (suite, app) {
+        (OfficeSuite::Microsoft, OfficeApp::Word) => "winword.exe",
+        (OfficeSuite::Microsoft, OfficeApp::Excel) => "excel.exe",
+        (OfficeSuite::Microsoft, OfficeApp::PowerPoint) => "powerpnt.exe",
+        (OfficeSuite::Wps, OfficeApp::Word) => "wps.exe",
+        (OfficeSuite::Wps, OfficeApp::Excel) => "et.exe",
+        (OfficeSuite::Wps, OfficeApp::PowerPoint) => "wpp.exe",
+    };
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+}
+
+fn same_executable(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn application_name(suite: OfficeSuite, app: OfficeApp) -> &'static str {
+    match (suite, app) {
+        (OfficeSuite::Microsoft, OfficeApp::Word) => "Microsoft Office Word",
+        (OfficeSuite::Microsoft, OfficeApp::Excel) => "Microsoft Office Excel",
+        (OfficeSuite::Microsoft, OfficeApp::PowerPoint) => "Microsoft Office PowerPoint",
+        (OfficeSuite::Wps, OfficeApp::Word) => "WPS Office Writer",
+        (OfficeSuite::Wps, OfficeApp::Excel) => "WPS Office Spreadsheets",
+        (OfficeSuite::Wps, OfficeApp::PowerPoint) => "WPS Office Presentation",
     }
 }
 
@@ -208,12 +299,17 @@ impl OfficeAdapter {
         let app_id = self.app.adapter_id();
         let locate = self.restorer.support(self.app);
         let version_text = match self.apps.probe(app_id) {
-            Ok(info) if info.installed => format!(
-                "{} version: {} (source: {})",
-                self.app.display_name(),
-                info.version.as_deref().unwrap_or("unknown"),
-                info.version_source.as_deref().unwrap_or("unknown"),
-            ),
+            Ok(info) if info.installed => {
+                let application = info
+                    .office_suite
+                    .map(|suite| application_name(suite, self.app))
+                    .unwrap_or("Office suite unknown");
+                format!(
+                    "{application} version: {} (source: {})",
+                    info.version.as_deref().unwrap_or("unknown"),
+                    info.version_source.as_deref().unwrap_or("unknown"),
+                )
+            }
             Ok(_) => format!("{} not detected", self.app.display_name()),
             Err(_) => format!("{} capability probe unavailable", self.app.display_name()),
         };
@@ -408,21 +504,97 @@ impl OfficeAdapter {
             current_file_version.as_deref(),
         );
         let app_id = self.app.adapter_id();
-        let (app_available, app_state, executable, unavailable_reason) =
+        let (app_available, app_state, app_identity, unavailable_reason) =
             match self.apps.probe(app_id) {
             Ok(info) if info.installed => {
-                let executable = info
-                    .executable
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(executable_name(app_id)));
+                let Some(suite) = info.office_suite else {
+                    self.remove_prepared(&item_id);
+                    return Ok(unavailable_item_with_diff(
+                        item_id,
+                        observation,
+                        self.app,
+                        title,
+                        "Unavailable: Office suite identity is unknown; nothing was opened or modified.",
+                        Some(format!(
+                            "Document: {document}; Application: suite unknown; Version: {}",
+                            diff_state(&version_diff)
+                        )),
+                        version_diff,
+                    ));
+                };
+                let Some(executable) = info.executable.clone() else {
+                    self.remove_prepared(&item_id);
+                    return Ok(unavailable_item_with_diff(
+                        item_id,
+                        observation,
+                        self.app,
+                        title,
+                        "Unavailable: Office executable identity is unknown; nothing was opened or modified.",
+                        Some(format!(
+                            "Document: {document}; Application: {} without executable; Version: {}",
+                            suite.display_name(),
+                            diff_state(&version_diff)
+                        )),
+                        version_diff,
+                    ));
+                };
+                if !executable_matches_suite(self.app, suite, &executable) {
+                    self.remove_prepared(&item_id);
+                    return Ok(unavailable_item_with_diff(
+                        item_id,
+                        observation,
+                        self.app,
+                        title,
+                        "Unavailable: selected executable does not match the declared Office suite; nothing was opened or modified.",
+                        Some(format!(
+                            "Document: {document}; Application: {} but executable identity mismatched; Version: {}",
+                            suite.display_name(),
+                            diff_state(&version_diff)
+                        )),
+                        version_diff,
+                    ));
+                }
+                match self.bind_identity(suite, &executable, &info.version) {
+                    OfficeIdentityCheck::Bound | OfficeIdentityCheck::Matched => {}
+                    OfficeIdentityCheck::SuiteChanged => {
+                        self.remove_prepared(&item_id);
+                        return Ok(unavailable_item_with_diff(
+                            item_id,
+                            observation,
+                            self.app,
+                            title,
+                            "Unavailable: selected Office suite changed after preview; preview again in a fresh runtime. Nothing was opened or modified.",
+                            Some(format!(
+                                "Document: {document}; Application: suite changed; Version: {}",
+                                diff_state(&version_diff)
+                            )),
+                            version_diff,
+                        ));
+                    }
+                    OfficeIdentityCheck::ExecutableOrVersionChanged => {
+                        self.remove_prepared(&item_id);
+                        return Ok(unavailable_item_with_diff(
+                            item_id,
+                            observation,
+                            self.app,
+                            title,
+                            "Unavailable: Office executable or version changed after preview; preview again in a fresh runtime. Nothing was opened or modified.",
+                            Some(format!(
+                                "Document: {document}; Application: executable or version changed; Version: {}",
+                                diff_state(&version_diff)
+                            )),
+                            version_diff,
+                        ));
+                    }
+                }
                 (
                     true,
                     format!(
                         "{} {}",
-                        self.app.display_name(),
+                        application_name(suite, self.app),
                         info.version.as_deref().unwrap_or("(version unknown)")
                     ),
-                    Some(executable),
+                    Some((executable, suite, info.version.clone())),
                     None,
                 )
             }
@@ -435,13 +607,13 @@ impl OfficeAdapter {
                     self.app.display_name()
                 )),
             ),
-            Err(_) => (
+            Err(error) => (
                 false,
                 format!("{} (availability probe failed)", self.app.display_name()),
                 None,
                 Some(format!(
-                    "Unavailable: {} availability could not be verified; nothing was opened or modified.",
-                    self.app.display_name()
+                    "Unavailable: {} availability could not be verified ({error}); nothing was opened or modified.",
+                    self.app.display_name(),
                 )),
             ),
         };
@@ -461,6 +633,8 @@ impl OfficeAdapter {
                 version_diff,
             ));
         }
+        let (executable, suite, app_version) =
+            app_identity.expect("available Office app has identity");
         let locate = self.restorer.support(self.app);
         let (prepared_position, position_state, reason) =
             match extract_position(restore, &observation.payload) {
@@ -518,12 +692,15 @@ impl OfficeAdapter {
             &item_id,
             PreparedOfficeAction {
                 observation_id: observation.id.clone(),
-                executable: executable.expect("available app has executable"),
+                suite,
+                executable,
+                app_version,
                 document: document_path.clone(),
                 position: prepared_position.clone(),
             },
         );
         let version_state = diff_state(&version_diff);
+        let application_label = application_name(suite, self.app);
         let locate_state = format!(
             "{} ({})",
             support_short(locate),
@@ -532,12 +709,12 @@ impl OfficeAdapter {
         let proposed_action = match &prepared_position {
             PreparedPosition::Attempt(position) => format!(
                 "After confirmation, open the current version of {document} in {} and attempt to restore {}. Document content is never modified or overwritten.",
-                self.app.display_name(),
+                application_label,
                 position.describe()
             ),
             PreparedPosition::Degraded(_) | PreparedPosition::NotRecorded => format!(
                 "After confirmation, open the current version of {document} in {} at the default position. Document content is never modified or overwritten.",
-                self.app.display_name()
+                application_label
             ),
         };
         Ok(RestorePlanItem {
@@ -570,6 +747,26 @@ impl OfficeAdapter {
                 "A matching confirmed preview is required; no Office document was opened.",
             ));
         };
+        let current_identity = matches!(
+            self.apps.probe(app_id),
+            Ok(info)
+                if info.installed
+                    && info.office_suite == Some(action.suite)
+                    && info.version == action.app_version
+                    && info.executable.as_deref().is_some_and(|executable| {
+                        same_executable(executable, &action.executable)
+                            && executable_matches_suite(self.app, action.suite, executable)
+                    })
+        );
+        if !current_identity {
+            let result = skipped_result(
+                &item.id,
+                "Office suite, executable, or version identity changed or became unknown after preview; nothing was launched.",
+            );
+            self.store_outcome(item.id.clone(), result.clone());
+            return Ok(result);
+        }
+        let application_label = application_name(action.suite, self.app);
         let document_ready = matches!(
             self.files.metadata(&action.document),
             Ok(metadata) if metadata.exists && metadata.is_file
@@ -582,14 +779,14 @@ impl OfficeAdapter {
             self.store_outcome(item.id.clone(), result.clone());
             return Ok(result);
         }
-        let request = LaunchRequest::new(action.executable).arg(action.document.clone());
+        let request = LaunchRequest::new(action.executable.clone()).arg(action.document.clone());
         let result = match self.launcher.launch(&request) {
             Err(error) => RestoreItemResult {
                 item_id: item.id.clone(),
                 status: RestoreStatus::Failed,
                 message: format!(
                     "Failed to open the current document in {}: {}",
-                    self.app.display_name(),
+                    application_label,
                     crate::safety::sanitize_error_detail(&error.to_string())
                 ),
                 verified: false,
@@ -599,6 +796,8 @@ impl OfficeAdapter {
                     let description = position.describe();
                     let restore_request = OfficePositionRequest {
                         app: self.app,
+                        suite: action.suite,
+                        executable: action.executable.clone(),
                         document: action.document.clone(),
                         position: position.clone(),
                         process_id: outcome.pid,
@@ -609,7 +808,7 @@ impl OfficeAdapter {
                             status: RestoreStatus::Succeeded,
                             message: format!(
                                 "Opened the current document in {} and restored {}; location verified.",
-                                self.app.display_name(),
+                                application_label,
                                 description
                             ),
                             verified: true,
@@ -619,7 +818,7 @@ impl OfficeAdapter {
                             status: RestoreStatus::Succeeded,
                             message: format!(
                                 "Opened the current document in {} and requested {}; location was not independently verified.",
-                                self.app.display_name(),
+                                application_label,
                                 description
                             ),
                             verified: false,
@@ -629,7 +828,7 @@ impl OfficeAdapter {
                             status: RestoreStatus::Failed,
                             message: format!(
                                 "Partial restore: opened the current document in {}, but restoring {} failed: {}; location was not verified.",
-                                self.app.display_name(),
+                                application_label,
                                 description,
                                 crate::safety::sanitize_error_detail(&error.to_string())
                             ),
@@ -646,7 +845,7 @@ impl OfficeAdapter {
                     },
                     message: format!(
                         "Opened the current document in {}; position was not restored: {} (degraded; location not verified).",
-                        self.app.display_name(),
+                        application_label,
                         detail
                     ),
                     verified: false,
@@ -660,7 +859,7 @@ impl OfficeAdapter {
                     },
                     message: format!(
                         "Opened the current document in {} at the default position; no saved position was available (location not verified).",
-                        self.app.display_name()
+                        application_label
                     ),
                     verified: false,
                 },
