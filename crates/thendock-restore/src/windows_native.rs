@@ -564,9 +564,7 @@ fn normalize_ui_address(value: &str) -> Option<String> {
         return None;
     }
     let lower = value.to_ascii_lowercase();
-    let host_end = lower
-        .find(|ch| matches!(ch, '/' | '?' | '#'))
-        .unwrap_or(lower.len());
+    let host_end = lower.find(['/', '?', '#']).unwrap_or(lower.len());
     let authority = &lower[..host_end];
     let loopback = authority == "localhost"
         || authority.starts_with("localhost:")
