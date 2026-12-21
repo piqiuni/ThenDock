@@ -303,11 +303,26 @@ fn encrypted_store_requires_unlock_survives_restart_and_rejects_corruption() {
     assert_eq!(doctor.status, "ok");
     assert_eq!(doctor.metadata.schema_version, 2);
     assert_eq!(doctor.metadata.records.observations, 1);
-    assert!(doctor.restore.adapters.contains(&"chrome".to_owned()));
-    assert!(doctor
-        .restore
-        .adapters
-        .contains(&"agent_session".to_owned()));
+    for expected in [
+        "chrome",
+        "edge",
+        "vscode",
+        "powershell",
+        "windows-terminal",
+        "word",
+        "excel",
+        "powerpoint",
+        "agent_session",
+    ] {
+        assert!(
+            doctor
+                .restore
+                .adapters
+                .iter()
+                .any(|adapter| adapter == expected),
+            "production assembly is missing restore adapter `{expected}`"
+        );
+    }
     assert!(!doctor.unknown_capabilities.is_empty());
     drop(reopened);
 

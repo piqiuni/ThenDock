@@ -1493,6 +1493,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thendock-core",
+ "thendock-restore",
  "thiserror",
  "windows-sys 0.61.2",
  "winreg",

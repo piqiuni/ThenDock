@@ -54,6 +54,12 @@ CLI/MCP shared authorization has a separate production-binary test:
 cargo test --locked -p thendock-app --test beta_app production_binaries_share_encrypted_state_and_authorization -- --exact
 ```
 
+Native Windows tray verification is split from browser verification. Do not start
+`thendock tray` in automated runs because it creates a notification-area icon.
+Use the synthetic controller/HTTP commands in [native tray](features/tray.md);
+real icon, menu and Explorer behavior require the separately authorized
+[Windows tray checklist](../../../docs/TRAY_WINDOWS_ACCEPTANCE.md).
+
 ## Evidence
 
 Check exit 0, the printed `PASS`, unchanged record counts and retained evidence

@@ -29,6 +29,7 @@ Usage:
   thendock [--data-dir DIR] agents sync [--device-id ID] [--json]
   thendock [--data-dir DIR] run [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
   thendock [--data-dir DIR] ui [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
+  thendock [--data-dir DIR] tray [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--json]
   thendock [--data-dir DIR] mcp --agent-id ID [--allow-tool-agent-id]
   thendock [--data-dir DIR] grant --bootstrap-admin --agent-id ID --permission manage,search_metadata [--json]
   thendock [--data-dir DIR] <search|context|gaps|evidence|preview-restore|confirm-restore|delete-history|ask|grant|revoke|audit|list-grants> ...
@@ -97,7 +98,7 @@ fn run_app(raw: Vec<String>, executable: &str) -> Result<()> {
             print!("{HELP}");
             return Ok(());
         }
-        return run_ui_command(data_dir, Vec::new());
+        return run_ui_command(data_dir, Vec::new(), false);
     }
     match args[0].as_str() {
         "help" | "--help" | "-h" => {
@@ -111,7 +112,8 @@ fn run_app(raw: Vec<String>, executable: &str) -> Result<()> {
         "consent" => run_consent(data_dir, &args[1..]),
         "modules" => run_modules(data_dir, &args[1..]),
         "agents" => run_agents(data_dir, &args[1..]),
-        "run" | "ui" => run_ui_command(data_dir, args[1..].to_vec()),
+        "run" | "ui" => run_ui_command(data_dir, args[1..].to_vec(), false),
+        "tray" => run_ui_command(data_dir, args[1..].to_vec(), true),
         "mcp" | "serve" => run_mcp_command(data_dir, &args[1..]),
         _ => run_application_cli(data_dir, &args),
     }
@@ -460,7 +462,7 @@ fn parse_only_flag(args: &[String], flag: &str, command: &str) -> Result<bool> {
     Ok(matched)
 }
 
-fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
+fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: bool) -> Result<()> {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
@@ -486,6 +488,9 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
                 bail!("{name} does not accept a value");
             }
             if name == "--no-runtime" {
+                if native_tray {
+                    bail!("tray requires the production runtime and does not accept --no-runtime");
+                }
                 runtime_enabled = false;
             } else {
                 json_status = true;
@@ -544,19 +549,23 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>) -> Result<()> {
         .enable_all()
         .build()
         .context("failed to initialize UI runtime")?;
-    tokio_runtime
-        .block_on(runtime.serve_ui_with_optional_theme(
-            bind,
-            agent_id,
-            theme,
-            ready_file,
-            crate::runtime::UiRunOptions {
-                duration,
-                runtime_enabled,
-                json_status,
-            },
-        ))
-        .map(|_| ())
+    let options = crate::runtime::UiRunOptions {
+        duration,
+        runtime_enabled,
+        json_status,
+    };
+    if native_tray {
+        tokio_runtime.block_on(
+            runtime
+                .serve_native_tray_with_optional_theme(bind, agent_id, theme, ready_file, options),
+        )
+    } else {
+        tokio_runtime
+            .block_on(
+                runtime.serve_ui_with_optional_theme(bind, agent_id, theme, ready_file, options),
+            )
+            .map(|_| ())
+    }
 }
 
 fn parse_theme(value: &str) -> Result<ThemePreference> {

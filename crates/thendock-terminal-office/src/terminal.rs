@@ -49,6 +49,7 @@ impl TerminalApp {
 
 #[derive(Debug, Clone)]
 struct PreparedTerminalAction {
+    observation_id: String,
     executable: PathBuf,
     cwd: PathBuf,
 }
@@ -87,7 +88,7 @@ impl TerminalAdapter {
                 "Item belongs to a different adapter; nothing was launched.",
             ));
         }
-        let Some(action) = self.remove_prepared(&item.id) else {
+        let Some(action) = self.take_prepared(&item.id, &item.observation_id) else {
             return Ok(skipped_result(
                 &item.id,
                 "A matching confirmed local preview is required; no process was launched.",
@@ -169,6 +170,21 @@ impl TerminalAdapter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(item_id)
+    }
+
+    fn take_prepared(&self, item_id: &str, observation_id: &str) -> Option<PreparedTerminalAction> {
+        let mut prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if prepared.contains_key(item_id) {
+            return prepared.remove(item_id);
+        }
+        let key = prepared
+            .iter()
+            .find(|(_, action)| action.observation_id == observation_id)
+            .map(|(key, _)| key.clone())?;
+        prepared.remove(&key)
     }
 
     fn store_prepared(&self, item_id: &str, action: PreparedTerminalAction) {
@@ -585,6 +601,7 @@ impl TerminalAdapter {
         self.store_prepared(
             &item_id,
             PreparedTerminalAction {
+                observation_id: observation.id.clone(),
                 executable: executable.expect("available app has executable"),
                 cwd: PathBuf::from(&cwd),
             },

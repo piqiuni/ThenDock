@@ -23,11 +23,11 @@ ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust �
 
 `thendock.exe` 是主应用入口，`thendock-cli.exe` 与 `thendock-mcp.exe` 复用同一加密存储、授权与 `ApplicationService`。数据目录通过 `THENDOCK_DATA_DIR` 隔离；Windows 默认用 DPAPI 保护主密钥，也可用 `THENDOCK_PASSPHRASE` 口令模式。用法与边界见 [Windows Beta 打包与验证](packaging/windows-beta/README.md) 和[本地工作上下文](docs/LOCAL_CONTEXT.md)。
 
-自动化测试在临时目录运行，不读取真实的屏幕、浏览器历史、Agent 会话或本机工作记录，也不访问外网。Windows 活动监听与 GDI 截图后端已接入生产默认运行时，但真实桌面、多屏、系统托盘图标、第三方应用会话检查与恢复执行仍未完成真实 Windows 验收。
+自动化测试在临时目录运行，不读取真实的屏幕、浏览器历史、Agent 会话或本机工作记录，也不访问外网。Windows 活动监听与 GDI 截图后端已接入生产默认运行时，原生 Windows 托盘宿主也可由 `thendock tray` 启动；真实桌面图标与菜单交互、多屏、第三方应用会话检查与恢复执行仍未完成真实 Windows 验收。
 
 ## 持续运行与后台生命周期
 
-`thendock run`、`thendock ui` 与无参数启动都会启动同一个本地 UI 和后台运行时；`thendock run --duration 30`（或 `ui --duration 30`）会在指定秒数后正常退出。首次启动没有记录授权时运行时保持暂停，不创建活动监听或截图任务；必须在 UI 点击“同意并开始记录”，或执行 `thendock consent --grant` 后才可记录。`thendock consent --decline` 持久化拒绝且仍可查看历史。`--no-runtime` 只用于隔离的 UI 测试或不采集的冒烟，不能用于验收真实采集。
+`thendock run`、`thendock ui` 与无参数启动都会启动同一个本地 UI 和后台运行时；`thendock tray` 则启动一个持有原生 Windows 通知区图标和唯一 scheduler 的后台宿主，常驻监听同一个 controller。`thendock run --duration 30`（或 `ui --duration 30`）会在指定秒数后正常退出。首次启动没有记录授权时运行时保持暂停，不创建活动监听或截图任务；必须在 UI 点击“同意并开始记录”，或执行 `thendock consent --grant` 后才可记录。`thendock consent --decline` 持久化拒绝且仍可查看历史。`tray` 不接受 `--no-runtime`；该开关只用于隔离的普通 UI 测试或不采集的冒烟。
 
 - 后台监督线程统一管理 Windows `ActivityCollector`（前台、锁屏、空闲与工作区）、`CaptureEngine` 定时 tick，以及 `LifecycleService::purge_expired` 定期清理。
 - 截图 tick 默认每 5 秒检查一次（`THENDOCK_CAPTURE_TICK_INTERVAL_SECS`，1–60），到期清理默认每小时执行并在启动时立即执行一次（`THENDOCK_RETENTION_PURGE_INTERVAL_SECS`，60–86400）；历史默认保留 30 天。
@@ -35,9 +35,9 @@ ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust �
 - 每次显式保存授权都会生成新的加密 transition 标识。已运行的无参数 UI/`run`/`ui` scheduler 在每个监督周期（默认 250 ms）对账该持久标识：另一进程写入 `denied`、`undecided` 或 `unknown` 后，当前进程会撤销内存授权并停止 activity/capture，不再继续写入；随后显式写入新的 `granted` transition 会启动一次。用户手动暂停后，重复读取或再次保存 `granted` 不会越过暂停自动恢复，必须由用户明确执行恢复。
 - 独立模块开关通过 `thendock modules [--enable A,B] [--disable A,B] [--reset-defaults] [--json]` 管理，并以加密配置持久化。`screen_capture` 依赖有效的 `activity` 隐私清单；停用活动会同时停用截图。`ocr` 默认关闭，生产组合根通过 `ModuleStateSource::availability(Ocr)` 向按需 OCR worker 暴露统一资源门禁。MCP、恢复适配器及 Agent 适配器在执行前复核开关；配置损坏时所有模块按 fail-closed 停用，需显式 `--reset-defaults`。
 - UI 主题由应用按数据目录加密保存，点击主题按钮或传入 `--theme` 会更新该设置；浏览器 `localStorage` 只作当前源的绘制缓存，因此主题可随同数据目录在新端口恢复，筛选与选择等临时页面状态不作跨端口承诺。
-- UI 窗口关闭、Ctrl+C 或 `--duration` 到期都会停止活动监听、释放抓取会话、等待后台线程退出并注销录制状态订阅。
+- 普通 `run`/`ui` 中，UI 窗口关闭、Ctrl+C 或 `--duration` 到期都会停止活动监听、释放抓取会话、等待后台线程退出并注销录制状态订阅。`tray` 中的界面关闭仅切回“界面已关闭”状态，后台 controller 和 scheduler 保持；只有托盘“Exit ThenDock”、Ctrl+C 或 `--duration` 才关闭 UI server、释放端口并停止任务。原生菜单提供状态、打开、暂停、15 分钟暂停、手动恢复和退出；菜单不能授予记录同意。每个数据目录用一个 Windows 命名互斥锁阻止第二个托盘宿主重复创建 scheduler。
 
-运行时可注入合成 provider、时钟与 tick hook；自动化测试不会触碰真实屏幕或用户数据。生产默认使用 Windows Win32 活动提供器与 GDI 截图后端，但**真实 Windows 11 多屏、第三方应用、连续 8 小时和干净安装验收尚未执行，不能把合成测试视为实测通过**。
+运行时可注入合成 provider、时钟与 tick hook；自动化测试不会触碰真实屏幕或用户数据。生产默认使用 Windows Win32 活动提供器与 GDI 截图后端，但**真实 Windows 11 原生托盘交互、多屏、第三方应用、连续 8 小时和干净安装验收尚未执行，不能把合成测试视为实测通过**。专用授权桌面步骤见 [Windows 原生托盘验收](docs/TRAY_WINDOWS_ACCEPTANCE.md)。
 
 自动化的模块启停与回落见[模块验证地图](.cursor/skills/verify-thendock/features/modules.md)。真实逐模块测量只允许在另行授权的专用 Windows 桌面执行 `scripts/measure-module-lifecycle.ps1 -AuthorizedDedicatedEnvironment ...`；当前仓库不包含该实机结果。
 

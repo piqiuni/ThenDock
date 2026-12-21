@@ -16,8 +16,13 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
   combinations and independent CLI readback through `timeline-search`.
 - [Settings](settings.md): application-persisted themes, same-origin reload,
   real close-button shutdown, new-port restart and empty/abnormal recovery.
+- [Native Windows tray](tray.md): one-process background host, icon/menu
+  controller mapping, consent-gated pause/timed pause/resume, detached UI close
+  and external shutdown; native desktop checks remain authorization-gated.
 - [Privacy](privacy.md): explicit consent, pause controls and negative capture checks.
-- [Restore](restore.md): preview boundaries; no external launches.
+- [Restore](restore.md): preview/cancel, permission and version revalidation,
+  Chrome/Edge/VS Code/Word/Excel/PowerPoint confirmation boundaries; no real
+  external launches.
 - [AI agent sessions](agent-sessions.md): four-source synthetic metadata sync,
   per-source access, version evidence and preview-first reopen boundaries.
 - [Storage lifecycle](storage.md): synthetic migration, retention and blob cleanup.
