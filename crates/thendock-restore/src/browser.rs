@@ -240,8 +240,9 @@ fn map_browser_snapshot(
     }
     if unknown_identity || unknown_profile || unknown_tabs || unknown_tab_url {
         return Err(CoreError::Unavailable(
-            "Browser window, profile, or tab facts could not be verified; existing-tab reuse is unavailable."
-                .into(),
+            format!(
+                "Browser window, profile, or tab facts could not be verified; existing-tab reuse is unavailable (identity={unknown_identity}, profile={unknown_profile}, tabs={unknown_tabs}, url={unknown_tab_url})."
+            ),
         ));
     }
     Ok(state)
