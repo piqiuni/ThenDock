@@ -25,8 +25,9 @@ pub use open::{
     SessionOpenReceipt, SessionOpenRequest, SessionOpenResult,
 };
 pub use opener::{
-    AgentSessionCommandLauncher, AgentSessionLaunchCommand, SupportedAgentSessionOpener,
-    SystemAgentSessionCommandLauncher, CLAUDE_EXECUTABLE_ENV, CODEX_EXECUTABLE_ENV,
+    AgentSessionCommandLauncher, AgentSessionLaunchCommand, AgentSessionTerminalMode,
+    SupportedAgentSessionOpener, SystemAgentSessionCommandLauncher, CLAUDE_EXECUTABLE_ENV,
+    CODEX_EXECUTABLE_ENV,
 };
 pub use query::{
     AgentContentMatch, AgentQueryResult, AgentQueryService, AgentSearchHit, AgentSearchQuery,
