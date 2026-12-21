@@ -597,6 +597,7 @@ pub(crate) fn build_production_scheduler(
             capture_blobs.clone(),
             capture_recording.clone(),
             capture_policy.clone(),
+            capture_ocr.clone(),
         )
         .map_err(|error| error.to_string())?;
         Ok(

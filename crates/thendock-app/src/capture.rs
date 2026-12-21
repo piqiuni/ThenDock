@@ -11,23 +11,31 @@ use thendock_core::{
 use thendock_privacy::{ExclusionPolicy, RecordingController};
 
 use crate::encrypted_store::EncryptedSqliteContextStore;
+use crate::ocr::ProductionOcrService;
 
 pub struct RuntimeEvidenceSink {
     store: Arc<EncryptedSqliteContextStore>,
     blobs: Arc<dyn BlobStore>,
+    ocr: Arc<ProductionOcrService>,
 }
 
 impl RuntimeEvidenceSink {
-    pub fn new(store: Arc<EncryptedSqliteContextStore>, blobs: Arc<dyn BlobStore>) -> Self {
-        Self { store, blobs }
+    pub fn new(
+        store: Arc<EncryptedSqliteContextStore>,
+        blobs: Arc<dyn BlobStore>,
+        ocr: Arc<ProductionOcrService>,
+    ) -> Self {
+        Self { store, blobs, ocr }
     }
 }
 
 impl EvidenceSink for RuntimeEvidenceSink {
     fn save_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
-        self.store
-            .insert_captured_visual_evidence(evidence)
-            .map(|_| ())
+        let inserted = self.store.insert_captured_visual_evidence(evidence)?;
+        if inserted && evidence.duplicate_of.is_none() {
+            self.ocr.evidence_captured(&evidence.id);
+        }
+        Ok(())
     }
 
     fn update_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
@@ -130,9 +138,10 @@ pub fn build_capture_engine(
     blobs: Arc<dyn BlobStore>,
     recording: Arc<RecordingController>,
     policy: Arc<RwLock<ExclusionPolicy>>,
+    ocr: Arc<ProductionOcrService>,
 ) -> CoreResult<CaptureEngine> {
     let privacy_gate: Arc<dyn PrivacyGate> = Arc::new(RuntimePrivacyGate::new(recording, policy));
-    let sink: Arc<dyn EvidenceSink> = Arc::new(RuntimeEvidenceSink::new(store, blobs.clone()));
+    let sink: Arc<dyn EvidenceSink> = Arc::new(RuntimeEvidenceSink::new(store, blobs.clone(), ocr));
     #[cfg(windows)]
     {
         let source: Arc<dyn thendock_capture::ScreenSource> =
