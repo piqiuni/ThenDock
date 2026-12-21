@@ -35,7 +35,7 @@ pub use cli::{dispatch_cli, extract_global_options, CliAction, GlobalCliOptions}
 pub use encoding::{base64_decode, base64_encode, evidence_deep_link, observation_deep_link};
 pub use error::{ServiceError, ServiceResult};
 pub use grants::{parse_permission, scope_name, AccessController, GrantRegistry, GrantStore};
-pub use mcp::{McpServer, McpServerConfig};
+pub use mcp::{McpRuntimeGate, McpServer, McpServerConfig};
 pub use memory_store::{MemoryBlobStore, MemoryContextStore};
 pub use pending::{PendingHandle, PendingKind, PendingRegistry};
 pub use query_service::{ContextCatalog, EvidenceAccess, EvidencePayload, QueryService};

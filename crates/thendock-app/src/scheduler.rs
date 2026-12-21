@@ -13,6 +13,7 @@ use thendock_privacy::{
     EncryptedRecordingConsentStore, RecordingConsentSnapshot, RecordingConsentState,
     RecordingController,
 };
+use thendock_resource::{ModuleStateSnapshot, ModuleStateSource, ResourceModule};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -96,6 +97,8 @@ pub struct RuntimeSchedulerStatus {
     pub activity: RuntimeTaskStatus,
     pub capture: RuntimeTaskStatus,
     pub retention: RuntimeTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_state: Option<ModuleStateSnapshot>,
     pub capture_status: Option<SchedulerCaptureSummary>,
     pub last_purge: Option<DeleteReport>,
     pub last_error: Option<String>,
@@ -113,6 +116,7 @@ impl Default for RuntimeSchedulerStatus {
             activity: RuntimeTaskStatus::default(),
             capture: RuntimeTaskStatus::default(),
             retention: RuntimeTaskStatus::default(),
+            module_state: None,
             capture_status: None,
             last_purge: None,
             last_error: None,
@@ -169,6 +173,23 @@ impl RuntimeSchedulerStatus {
                 self.retention.last_error.as_deref().unwrap_or("none")
             ),
         ];
+        if let Some(modules) = &self.module_state {
+            let effective = modules
+                .effective_modules
+                .iter()
+                .map(|module| module.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(format!(
+                "modules: fail_closed={} effective={}",
+                modules.fail_closed,
+                if effective.is_empty() {
+                    "none".to_owned()
+                } else {
+                    effective
+                }
+            ));
+        }
         if let Some(error) = &self.last_error {
             lines.push(format!("last_error: {error}"));
         }
@@ -241,6 +262,7 @@ pub struct RuntimeSchedulerHooks {
     pub retention: Arc<dyn SchedulerRetention>,
     pub context: Arc<dyn CaptureContextProvider>,
     pub consent_source: Option<Arc<dyn ConsentSource>>,
+    pub module_source: Option<Arc<dyn ModuleStateSource>>,
 }
 
 impl RuntimeSchedulerHooks {
@@ -256,11 +278,17 @@ impl RuntimeSchedulerHooks {
             retention,
             context,
             consent_source: None,
+            module_source: None,
         }
     }
 
     pub fn with_consent_source(mut self, consent_source: Arc<dyn ConsentSource>) -> Self {
         self.consent_source = Some(consent_source);
+        self
+    }
+
+    pub fn with_module_source(mut self, module_source: Arc<dyn ModuleStateSource>) -> Self {
+        self.module_source = Some(module_source);
         self
     }
 }
@@ -555,20 +583,53 @@ fn run_worker(
         let controller_ok = refresh_recording_state(&context, &mut last_state);
         let consent_granted =
             sync_capture_consent(&context, &mut live, now, controller_ok, consent_allowed);
+        let module_state = context
+            .hooks
+            .module_source
+            .as_ref()
+            .map(|source| source.snapshot());
+        let activity_enabled = module_enabled(module_state.as_ref(), ResourceModule::Activity);
+        let capture_enabled = module_enabled(module_state.as_ref(), ResourceModule::ScreenCapture);
+        sync_module_switches(&context, &mut live, activity_enabled, capture_enabled, now);
         check_activity_health(&context, &mut live, now);
-        ensure_activity(&context, &mut live, last_state, consent_granted, now);
-        ensure_capture(&context, &mut live, last_state, consent_granted, now);
+        ensure_activity(
+            &context,
+            &mut live,
+            last_state,
+            consent_granted && activity_enabled,
+            now,
+        );
+        ensure_capture(
+            &context,
+            &mut live,
+            last_state,
+            consent_granted && capture_enabled,
+            now,
+        );
         sync_activity_pause(&context, &mut live, last_state, now);
         run_retention_if_due(&context, &mut live, now);
         if controller_ok {
-            run_capture_if_due(&context, &mut live, last_state, now);
+            run_capture_if_due(
+                &context,
+                &mut live,
+                last_state,
+                consent_granted && capture_enabled,
+                now,
+            );
         } else {
             record_global_error(
                 &context,
                 "recording state unavailable; capture skipped".to_owned(),
             );
         }
-        publish_worker_status(&context, &live, last_state, true, None);
+        publish_worker_status(
+            &context,
+            &live,
+            last_state,
+            true,
+            None,
+            module_state.as_ref(),
+        );
         if let Some(ack) = completion {
             let _ = ack.send(Ok(context_status(&context)));
         }
@@ -581,6 +642,59 @@ fn run_worker(
     };
 
     cleanup_worker(&context, Some(&mut live), subscription_id, &shutdown_reason);
+}
+
+fn module_enabled(state: Option<&ModuleStateSnapshot>, module: ResourceModule) -> bool {
+    state.map_or(true, |state| {
+        !state.fail_closed && state.effective_modules.contains(&module)
+    })
+}
+
+fn sync_module_switches(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    activity_enabled: bool,
+    capture_enabled: bool,
+    now: Timestamp,
+) {
+    if !activity_enabled {
+        if let Some(mut activity) = live.activity.take() {
+            if let Err(error) = activity.stop() {
+                record_task_error(
+                    context,
+                    TaskKind::Activity,
+                    format!("activity stop after module disable: {error}"),
+                );
+                live.activity = Some(activity);
+            } else {
+                live.activity_paused = None;
+                live.next_pause_sync = None;
+                live.next_activity_attempt = Some(now);
+            }
+        }
+        let mut status = lock_status(&context.status);
+        status.activity.live = live.activity.is_some();
+    }
+    if !capture_enabled {
+        if let Some(mut capture) = live.capture.take() {
+            if let Err(error) = capture.stop() {
+                record_task_error(
+                    context,
+                    TaskKind::Capture,
+                    format!("capture stop after module disable: {error}"),
+                );
+                update_capture_status(context, capture.as_ref());
+                live.capture = Some(capture);
+            } else {
+                update_capture_status(context, capture.as_ref());
+                live.next_capture_attempt = Some(now);
+                live.next_capture = None;
+                live.capture_state = RecordingState::Paused;
+            }
+        }
+        let mut status = lock_status(&context.status);
+        status.capture.live = live.capture.is_some();
+    }
 }
 
 enum TaskKind {
@@ -905,8 +1019,13 @@ fn run_capture_if_due(
     context: &WorkerContext,
     live: &mut LiveTasks,
     recording_state: RecordingState,
+    module_enabled: bool,
     now: Timestamp,
 ) {
+    if !module_enabled {
+        live.next_capture = None;
+        return;
+    }
     if live.capture_state != recording_state {
         let was_active = live.capture_state == RecordingState::Active;
         live.capture_state = recording_state;
@@ -1023,6 +1142,7 @@ fn publish_worker_status(
     recording_state: RecordingState,
     running: bool,
     shutdown: Option<(&str, Timestamp)>,
+    module_state: Option<&ModuleStateSnapshot>,
 ) {
     let mut status = lock_status(&context.status);
     status.running = running;
@@ -1042,6 +1162,7 @@ fn publish_worker_status(
         live.next_capture_attempt
     };
     status.retention.next_run_at = live.next_retention;
+    status.module_state = module_state.cloned();
     if let Some((reason, stopped_at)) = shutdown {
         status.stopped_at = Some(stopped_at);
         status.shutdown_reason = Some(reason.to_owned());
@@ -1100,12 +1221,18 @@ fn cleanup_worker(
     let recording_state = context.recording.state().unwrap_or(RecordingState::Paused);
     let stopped_at = context.clock.now();
     if let Some(tasks) = live.as_deref() {
+        let module_state = context
+            .hooks
+            .module_source
+            .as_ref()
+            .map(|source| source.snapshot());
         publish_worker_status(
             context,
             tasks,
             recording_state,
             false,
             Some((shutdown_reason, stopped_at)),
+            module_state.as_ref(),
         );
     } else {
         let mut status = lock_status(&context.status);

@@ -64,6 +64,27 @@ pwsh -NoProfile -File scripts/test-windows-beta-acceptance-harness.ps1 `
 
 冒烟通常需约 1–2 分钟（取决于 WMI 冷启动，首次 Cargo 构建另计），输出只位于指定目录，产物标记 `not_acceptance_evidence=true`。
 
+逐模块启停和资源回落使用同一采样器，但必须先获得单独授权，并只在专用的
+Windows 测试桌面运行：
+
+```powershell
+pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
+  -AuthorizedDedicatedEnvironment `
+  -ThendockExe C:\isolated\thendock.exe `
+  -DataDir C:\isolated\temp-data `
+  -ProcessId 12345 `
+  -ReadyFile C:\isolated\ready.txt `
+  -OutputDirectory C:\isolated\module-evidence
+```
+
+脚本在任何数据读取或模块切换前检查显式授权、临时数据目录、进程路径、回环
+就绪文件和已有记录同意。它逐个切换目标模块并记录
+`closed_baseline`、`enabled`、`stable`、`disabled`、`repeat_cycle_active` 与
+`repeat_cycle_closed`，最后在 `finally` 中恢复原配置。报告区分
+`activated_and_returned`、`returned_without_observable_resident_delta` 和
+`not_returned`；未回落项给出内存、线程、句柄、监听或缓冲的具体原因。脚本
+不授予同意，也不应指向个人数据目录。
+
 ## 原始 JSON 字段
 
 顶层包含 `schema_version`、`kind`、`data_origin: automated_harness`、`stage`、`scenario`、`policy`、`status`、`requested_duration_seconds`、`sample_interval_seconds`、`wall_duration_seconds`、`measured_span_seconds`、`timing_complete`、`max_sample_gap_seconds`、`max_sample_jitter_ms`、`target`、`environment`、`summary`、`samples`、`limitations`。

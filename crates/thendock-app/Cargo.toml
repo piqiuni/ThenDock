@@ -18,6 +18,7 @@ thendock-capture = { path = "../thendock-capture" }
 thendock-core = { path = "../thendock-core" }
 thendock-mcp = { path = "../thendock-mcp" }
 thendock-privacy = { path = "../thendock-privacy" }
+thendock-resource = { path = "../thendock-resource" }
 thendock-restore = { path = "../thendock-restore" }
 thendock-terminal-office = { path = "../thendock-terminal-office" }
 thendock-ui = { path = "../thendock-ui" }

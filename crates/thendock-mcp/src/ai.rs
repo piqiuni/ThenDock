@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,7 @@ pub struct AskService {
     audit: AuditRecorder,
     provider: RwLock<Option<Arc<dyn CloudAiProvider>>>,
     disabled: AtomicBool,
+    provider_generation: AtomicU64,
 }
 
 impl AskService {
@@ -159,12 +160,14 @@ impl AskService {
         audit: AuditRecorder,
         provider: Option<Arc<dyn CloudAiProvider>>,
     ) -> Self {
+        let provider_generation = u64::from(provider.is_some());
         Self {
             query,
             access,
             audit,
             provider: RwLock::new(provider),
             disabled: AtomicBool::new(false),
+            provider_generation: AtomicU64::new(provider_generation),
         }
     }
 
@@ -177,6 +180,7 @@ impl AskService {
             previous.unload();
         }
         self.disabled.store(false, Ordering::SeqCst);
+        self.provider_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -184,6 +188,7 @@ impl AskService {
     /// future asks return the offline fallback without cloud calls.
     pub fn disable(&self) -> bool {
         self.disabled.store(true, Ordering::SeqCst);
+        self.provider_generation.fetch_add(1, Ordering::SeqCst);
         match self.provider.write() {
             Ok(mut guard) => {
                 let removed = guard.take();
@@ -301,22 +306,42 @@ impl AskService {
             Refused,
             Answered(AiProviderResponse),
         }
-        let outcome = {
+        let provider = {
             let guard = self
                 .provider
                 .read()
                 .map_err(|_| ServiceError::Storage("AI provider lock poisoned".to_owned()))?;
             if self.disabled.load(Ordering::SeqCst) {
-                ProviderOutcome::Disabled
-            } else if let Some(provider) = guard.as_ref() {
-                match provider.query(ai_request) {
-                    Ok(response) => ProviderOutcome::Answered(response),
-                    Err(AiProviderError::Offline) => ProviderOutcome::Offline,
-                    Err(AiProviderError::Failed) => ProviderOutcome::Failed,
-                    Err(AiProviderError::Refused) => ProviderOutcome::Refused,
-                }
+                None
             } else {
-                ProviderOutcome::Missing
+                guard
+                    .as_ref()
+                    .cloned()
+                    .map(|provider| (provider, self.provider_generation.load(Ordering::SeqCst)))
+            }
+        };
+        let outcome = match provider {
+            Some((provider, generation)) => {
+                let result = provider.query(ai_request);
+                if self.disabled.load(Ordering::SeqCst)
+                    || self.provider_generation.load(Ordering::SeqCst) != generation
+                {
+                    ProviderOutcome::Disabled
+                } else {
+                    match result {
+                        Ok(response) => ProviderOutcome::Answered(response),
+                        Err(AiProviderError::Offline) => ProviderOutcome::Offline,
+                        Err(AiProviderError::Failed) => ProviderOutcome::Failed,
+                        Err(AiProviderError::Refused) => ProviderOutcome::Refused,
+                    }
+                }
+            }
+            None => {
+                if self.disabled.load(Ordering::SeqCst) {
+                    ProviderOutcome::Disabled
+                } else {
+                    ProviderOutcome::Missing
+                }
             }
         };
 

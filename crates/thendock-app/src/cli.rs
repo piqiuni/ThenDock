@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::json;
 use thendock_core::{ContextStore, CoreError, SyntheticScene};
 use thendock_mcp::{CliAction, McpServerConfig, ServiceError};
+use thendock_resource::{ModuleStateSnapshot, ResourceModule};
 use thendock_ui::ThemePreference;
 
 use crate::config::AppConfig;
@@ -23,6 +24,7 @@ Usage:
   thendock [--data-dir DIR] stats [--json]
   thendock [--data-dir DIR] maintenance [--json]
   thendock [--data-dir DIR] consent [--grant|--decline] [--json]
+  thendock [--data-dir DIR] modules [--enable A,B] [--disable A,B] [--reset-defaults] [--json]
   thendock [--data-dir DIR] agents status [--json]
   thendock [--data-dir DIR] agents sync [--device-id ID] [--json]
   thendock [--data-dir DIR] run [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
@@ -49,6 +51,10 @@ Environment:
   THENDOCK_CLAUDE_EXECUTABLE       explicit native Claude Code executable for resume
   THENDOCK_CAPTURE_TICK_INTERVAL_SECS  capture scheduler tick interval (default: 5)
   THENDOCK_RETENTION_PURGE_INTERVAL_SECS  background purge interval (default: 3600)
+
+Runtime modules:
+  activity, screen_capture, ocr, indexing, compression, agent_adapters,
+  restore_adapters, mcp. Capture requires an effective activity module.
 
 UI theme is stored encrypted per data directory; --theme sets that stored preference.
 Legacy --scene, --grant-file, --audit-file and in-memory stores are not accepted.
@@ -104,6 +110,7 @@ fn run_app(raw: Vec<String>, executable: &str) -> Result<()> {
         "stats" => run_stats(data_dir, &args[1..]),
         "maintenance" => run_maintenance(data_dir, &args[1..]),
         "consent" => run_consent(data_dir, &args[1..]),
+        "modules" => run_modules(data_dir, &args[1..]),
         "agents" => run_agents(data_dir, &args[1..]),
         "run" | "ui" => run_ui_command(data_dir, args[1..].to_vec(), false),
         "tray" => run_ui_command(data_dir, args[1..].to_vec(), true),
@@ -239,7 +246,7 @@ fn run_agents(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
     }
     let runtime = AppRuntime::open(build_config(data_dir)?)?;
     if action == "status" {
-        let sources = runtime.agent_capability_matrix();
+        let sources = runtime.agent_capability_matrix()?;
         if json {
             print_json(&json!({ "sources": sources }))
         } else {
@@ -323,6 +330,123 @@ fn run_consent(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
     } else {
         println!("recording consent: {}", consent.as_str());
         Ok(())
+    }
+}
+
+fn run_modules(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
+    let mut enable = Vec::new();
+    let mut disable = Vec::new();
+    let mut reset_defaults = false;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--json" => json = true,
+            "--reset-defaults" => reset_defaults = true,
+            "--enable" | "--disable" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| anyhow!("{arg} requires a comma-separated module list"))?;
+                let modules = parse_module_list(value)?;
+                if arg == "--enable" {
+                    enable.extend(modules);
+                } else {
+                    disable.extend(modules);
+                }
+            }
+            _ => bail!("unknown option `{arg}` for modules"),
+        }
+        index += 1;
+    }
+    if reset_defaults && (!enable.is_empty() || !disable.is_empty()) {
+        bail!("--reset-defaults cannot be combined with --enable or --disable");
+    }
+    if enable.iter().any(|module| disable.contains(module)) {
+        bail!("a module cannot be enabled and disabled in the same command");
+    }
+    let runtime = AppRuntime::open(build_config(data_dir)?)?;
+    let state = if reset_defaults {
+        runtime.modules().reset_defaults()?
+    } else if !enable.is_empty() || !disable.is_empty() {
+        let current = runtime.module_state();
+        if current.fail_closed {
+            bail!(
+                "runtime module configuration unavailable; use --reset-defaults to restore safe defaults"
+            );
+        }
+        let mut configured = current.configured_modules;
+        for module in disable {
+            configured.remove(&module);
+        }
+        for module in enable {
+            configured.insert(module);
+        }
+        runtime.modules().set_configured(configured)?
+    } else {
+        runtime.module_state()
+    };
+    if json {
+        print_json(&state)
+    } else {
+        print_module_state(&state);
+        Ok(())
+    }
+}
+
+fn parse_module_list(value: &str) -> Result<Vec<ResourceModule>> {
+    let mut modules = Vec::new();
+    for item in value.split(',') {
+        let module = ResourceModule::parse(item)
+            .ok_or_else(|| anyhow!("unknown runtime module `{item}`"))?;
+        if !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
+    if modules.is_empty() {
+        bail!("module list cannot be empty");
+    }
+    Ok(modules)
+}
+
+fn print_module_state(state: &ModuleStateSnapshot) {
+    for module in ResourceModule::ALL {
+        let availability = state.availability(module);
+        let configured = if state.configured_modules.contains(&module) {
+            "yes"
+        } else {
+            "no"
+        };
+        let effective = if state.effective_modules.contains(&module) {
+            "yes"
+        } else {
+            "no"
+        };
+        let reasons = availability
+            .reasons
+            .iter()
+            .map(|reason| match reason {
+                thendock_resource::ModuleBlockReason::UserDisabled => "user_disabled",
+                thendock_resource::ModuleBlockReason::DependencyDisabled { .. } => {
+                    "dependency_disabled"
+                }
+                thendock_resource::ModuleBlockReason::PolicyDeferred { .. } => "policy_deferred",
+                thendock_resource::ModuleBlockReason::ConfigurationUnavailable => {
+                    "configuration_unavailable"
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "{}: configured={configured} effective={effective} blocked_by={}",
+            module.as_str(),
+            if reasons.is_empty() {
+                "none"
+            } else {
+                reasons.as_str()
+            }
+        );
     }
 }
 
@@ -512,9 +636,7 @@ fn run_mcp_command(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
     if let Some(agent_id) = config.configured_agent_id.as_deref() {
         runtime.ensure_grant(agent_id)?;
     }
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    runtime.serve_mcp(config, stdin.lock(), stdout.lock())
+    runtime.serve_mcp(config, BufReader::new(io::stdin()), io::stdout())
 }
 
 fn run_mcp_binary(raw: Vec<String>) -> Result<()> {
@@ -559,9 +681,7 @@ fn run_application_cli(data_dir: Option<PathBuf>, args: &[String]) -> Result<()>
             if let Some(agent_id) = config.configured_agent_id.as_deref() {
                 runtime.ensure_grant(agent_id)?;
             }
-            let stdin = io::stdin();
-            let stdout = io::stdout();
-            runtime.serve_mcp(config, stdin.lock(), stdout.lock())
+            runtime.serve_mcp(config, BufReader::new(io::stdin()), io::stdout())
         }
     }
 }

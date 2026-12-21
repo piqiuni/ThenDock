@@ -1,4 +1,9 @@
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -18,29 +23,85 @@ pub struct McpServerConfig {
     pub allow_tool_agent_id: bool,
 }
 
+pub trait McpRuntimeGate: Send + Sync {
+    fn available(&self) -> bool;
+}
+
 pub struct McpServer {
     app: ApplicationService,
     config: McpServerConfig,
+    gate: Option<Arc<dyn McpRuntimeGate>>,
 }
 
 impl McpServer {
     pub fn new(app: ApplicationService, config: McpServerConfig) -> Self {
-        Self { app, config }
+        Self {
+            app,
+            config,
+            gate: None,
+        }
+    }
+
+    pub fn with_runtime_gate(mut self, gate: Arc<dyn McpRuntimeGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    fn runtime_available(&self) -> bool {
+        self.gate.as_ref().map_or(true, |gate| gate.available())
+    }
+
+    fn ensure_runtime_available(&self) -> ServiceResult<()> {
+        if self.runtime_available() {
+            Ok(())
+        } else {
+            Err(ServiceError::Unavailable(
+                "runtime module `mcp` is disabled or deferred".to_owned(),
+            ))
+        }
+    }
+
+    fn spawn_gate_watcher(&self) -> Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> {
+        let gate = self.gate.clone()?;
+        let app = self.app.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let watcher_stopped = stopped.clone();
+        let handle = thread::spawn(move || {
+            while !watcher_stopped.load(Ordering::SeqCst) {
+                if !gate.available() {
+                    let _ = app.shutdown();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Some((stopped, handle))
+    }
+
+    fn stop_gate_watcher(watcher: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>) {
+        if let Some((stopped, handle)) = watcher {
+            stopped.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
     }
 
     /// Runs newline-delimited JSON-RPC 2.0 until EOF. The application service
     /// is shut down on every exit path, unloading the AI provider and clearing
     /// pending operations.
     pub fn serve<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> ServiceResult<()> {
+        self.ensure_runtime_available()?;
         self.app.enable();
+        let watcher = self.spawn_gate_watcher();
         let loop_result = (|| -> ServiceResult<()> {
             let mut line = String::new();
             loop {
+                self.ensure_runtime_available()?;
                 line.clear();
                 let read = reader.read_line(&mut line)?;
                 if read == 0 {
                     break;
                 }
+                self.ensure_runtime_available()?;
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -56,6 +117,72 @@ impl McpServer {
             }
             Ok(())
         })();
+        Self::stop_gate_watcher(watcher);
+        let _ = self.app.shutdown();
+        loop_result
+    }
+
+    /// Production stdio loop. Reading happens on a bounded helper thread so a
+    /// module disable can stop the server even while no client request is
+    /// arriving. The caller normally exits immediately after this returns.
+    pub fn serve_interruptible<R, W>(&self, mut reader: R, mut writer: W) -> ServiceResult<()>
+    where
+        R: BufRead + Send + 'static,
+        W: Write,
+    {
+        self.ensure_runtime_available()?;
+        self.app.enable();
+        let watcher = self.spawn_gate_watcher();
+        let (sender, receiver) = mpsc::channel::<std::io::Result<Option<String>>>();
+        let _reader_thread = thread::spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = sender.send(Ok(None));
+                        return;
+                    }
+                    Ok(_) => {
+                        if sender.send(Ok(Some(line.clone()))).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                }
+            }
+        });
+        let loop_result = (|| -> ServiceResult<()> {
+            loop {
+                let line = match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(Some(line))) => line,
+                    Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.ensure_runtime_available()?;
+                        continue;
+                    }
+                };
+                self.ensure_runtime_available()?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let response = match serde_json::from_str::<Value>(&line) {
+                    Ok(value) => self.process_value(value),
+                    Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
+                };
+                if let Some(response) = response {
+                    serde_json::to_writer(&mut writer, &response)?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                }
+            }
+            Ok(())
+        })();
+        Self::stop_gate_watcher(watcher);
         let _ = self.app.shutdown();
         loop_result
     }
@@ -77,6 +204,9 @@ impl McpServer {
             // Valid JSON-RPC notifications never receive a response. MCP's
             // `notifications/initialized` is intentionally a no-op.
             return None;
+        }
+        if !self.runtime_available() {
+            return Some(rpc_error(id, -32001, "MCP module is disabled"));
         }
         let params = object.get("params").cloned().unwrap_or(Value::Null);
         if !matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {

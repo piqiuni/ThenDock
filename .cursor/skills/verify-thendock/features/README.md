@@ -28,6 +28,9 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Storage lifecycle](storage.md): synthetic migration, retention and blob cleanup.
 - [Authorization and audit](authorization.md): production CLI/MCP/UI grants,
   confirmations, revocation, prompt safety and metadata-only audit evidence.
+- [Module switches and resource release](modules.md): persisted independent
+  switches, dependencies, cross-process stop/restart, OCR resource interface and
+  the separately authorized Windows measurement procedure.
 
 Record PASS, FAIL, BLOCKED, SKIPPED or NOT_IMPLEMENTED per path. Missing required
 fixture data fails the journey; document it in Gotchas. A blocked environment

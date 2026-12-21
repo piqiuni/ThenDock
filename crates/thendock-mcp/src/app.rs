@@ -520,6 +520,16 @@ impl ApplicationService {
                 return Err(error);
             }
         };
+        if let Err(error) = self.ensure_enabled() {
+            self.record_restore_error(
+                &principal.id,
+                AuditAction::RestorePreview,
+                error.audit_outcome(),
+                "preview_restore",
+                &error,
+            )?;
+            return Err(error);
+        }
         if let Err(error) = validate_restore_plan(&plan, &request.observation_ids) {
             self.record_restore_error(
                 &principal.id,
@@ -545,6 +555,17 @@ impl ApplicationService {
                 &principal.id,
                 AuditAction::RestorePreview,
                 AuditOutcome::Failed,
+                "preview_restore",
+                &error,
+            )?;
+            return Err(error);
+        }
+        if let Err(error) = self.ensure_enabled() {
+            let _ = self.inner.pending.remove(&plan.id);
+            self.record_restore_error(
+                &principal.id,
+                AuditAction::RestorePreview,
+                error.audit_outcome(),
                 "preview_restore",
                 &error,
             )?;

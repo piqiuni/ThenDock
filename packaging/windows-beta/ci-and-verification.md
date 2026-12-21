@@ -13,15 +13,17 @@
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
 4. `pwsh -NoProfile -File scripts/verify.ps1 -Mode CI`
 5. `pwsh -NoProfile -File scripts/test-verify.ps1`
-6. `pwsh -NoProfile -File scripts/build-windows-beta.ps1`
-7. 对生成的 zip 运行 `scripts/verify-windows-beta-package.ps1`
-8. 运行 `scripts/test-windows-beta-package-verifier.ps1 -PackageZipPath <真实生成包>`
+6. `pwsh -NoProfile -File scripts/test-module-lifecycle.ps1`
+7. `pwsh -NoProfile -File scripts/build-windows-beta.ps1`
+8. 对生成的 zip 运行 `scripts/verify-windows-beta-package.ps1`
+9. 运行 `scripts/test-windows-beta-package-verifier.ps1 -PackageZipPath <真实生成包>`
 
 工作流固定 Node 22，并让验证入口从 `tests/e2e/package-lock.json` 安装
 `playwright-core@1.56.1`。该开发依赖位于忽略目录，不进入发布包。第 4 步运行
 CI 必测的 UTC 搜索与 `Asia/Shanghai` 本地日期/UTC 边界闭环；第 5 步同时启动
 两次正常搜索和一次模拟启动失败，使用本机 Edge、独立浏览器配置和
 `--no-runtime`，核对进程归属、报告、清理与缺必测项非零退出。
+第 6 步只验证模块测量脚本的语法、授权门禁和无副作用失败路径，不会切换真实模块或采集桌面；真实逐模块测量仍需另行授权。
 
 Cargo 与 npm 缓存可选；Cargo 缓存键包含 `Cargo.lock` 的哈希。
 

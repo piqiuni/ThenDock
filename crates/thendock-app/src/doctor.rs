@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use thendock_core::StoreStats;
+use thendock_resource::ModuleStateSnapshot;
 
-use crate::scheduler::RuntimeTaskStatus;
+use crate::scheduler::{RuntimeTaskStatus, SchedulerCaptureSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -72,6 +73,10 @@ pub struct RuntimeReport {
     pub activity: RuntimeTaskStatus,
     pub capture: RuntimeTaskStatus,
     pub retention: RuntimeTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_status: Option<SchedulerCaptureSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_state: Option<ModuleStateSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -81,6 +86,12 @@ pub struct RestoreReport {
     pub backend: String,
     pub adapters: Vec<String>,
     pub invocation: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +143,26 @@ impl DoctorReport {
                 self.runtime.retention_purge_interval_secs
             ),
             format!(
+                "runtime resources: buffered_frame_bytes={} effective_modules={}",
+                self.runtime
+                    .capture_status
+                    .as_ref()
+                    .map(|status| status.buffered_frame_bytes.to_string())
+                    .unwrap_or_else(|| "unavailable".to_owned()),
+                self.runtime
+                    .module_state
+                    .as_ref()
+                    .map(|state| {
+                        state
+                            .effective_modules
+                            .iter()
+                            .map(|module| module.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_else(|| "unavailable".to_owned())
+            ),
+            format!(
                 "capture: {} ({})",
                 self.capture.backend, self.capture.status
             ),
@@ -139,7 +170,11 @@ impl DoctorReport {
                 "activity: {} ({})",
                 self.activity.backend, self.activity.status
             ),
-            format!("restore: {}", self.restore.adapters.join(", ")),
+            format!(
+                "restore: enabled={} adapters={}",
+                self.restore.enabled,
+                self.restore.adapters.join(", ")
+            ),
             format!("ai: {} ({})", self.ai.backend, self.ai.status),
         ];
         lines.push("unknown capabilities:".to_owned());

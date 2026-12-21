@@ -1367,6 +1367,7 @@ dependencies = [
  "thendock-core",
  "thendock-mcp",
  "thendock-privacy",
+ "thendock-resource",
  "thendock-restore",
  "thendock-store",
  "thendock-terminal-office",

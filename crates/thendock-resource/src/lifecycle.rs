@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::report::DataOrigin;
+use crate::ResourceModule;
 use crate::{ResourceError, ResourceResult};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -42,6 +44,16 @@ pub struct ModuleResources {
     pub model_loaded: bool,
     pub running_jobs: usize,
     pub private_working_set_mb: f64,
+    #[serde(default)]
+    pub cpu_pct: f64,
+    #[serde(default)]
+    pub threads: usize,
+    #[serde(default)]
+    pub handles: usize,
+    #[serde(default)]
+    pub disk_write_bytes: u64,
+    #[serde(default)]
+    pub buffered_bytes: u64,
 }
 
 impl ModuleResources {
@@ -53,6 +65,13 @@ impl ModuleResources {
             && self.private_working_set_mb.is_finite()
             && self.private_working_set_mb >= 0.0
             && self.private_working_set_mb <= f64::EPSILON
+            && self.cpu_pct.is_finite()
+            && self.cpu_pct >= 0.0
+            && self.cpu_pct <= f64::EPSILON
+            && self.threads == 0
+            && self.handles == 0
+            && self.disk_write_bytes == 0
+            && self.buffered_bytes == 0
     }
 
     fn add_assign(&mut self, other: &Self) {
@@ -61,6 +80,11 @@ impl ModuleResources {
         self.model_loaded |= other.model_loaded;
         self.running_jobs = self.running_jobs.saturating_add(other.running_jobs);
         self.private_working_set_mb += other.private_working_set_mb;
+        self.cpu_pct += other.cpu_pct;
+        self.threads = self.threads.saturating_add(other.threads);
+        self.handles = self.handles.saturating_add(other.handles);
+        self.disk_write_bytes = self.disk_write_bytes.saturating_add(other.disk_write_bytes);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(other.buffered_bytes);
     }
 }
 
@@ -134,6 +158,11 @@ impl FakeModule {
                 model_loaded: true,
                 running_jobs: 1,
                 private_working_set_mb: 24.0,
+                cpu_pct: 0.5,
+                threads: 2,
+                handles: 16,
+                disk_write_bytes: 4096,
+                buffered_bytes: 1024,
             },
             resources: ModuleResources::default(),
             failures: BTreeMap::new(),
@@ -196,6 +225,110 @@ impl FakeModule {
             });
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleLifecyclePhase {
+    ClosedBaseline,
+    Enabled,
+    Stable,
+    Disabled,
+    RepeatCycle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModuleResourceObservation {
+    pub module: ResourceModule,
+    pub phase: ModuleLifecyclePhase,
+    pub data_origin: DataOrigin,
+    pub private_working_set_mb: f64,
+    pub cpu_pct: f64,
+    pub threads: usize,
+    pub handles: usize,
+    pub listeners: usize,
+    pub disk_write_bytes: u64,
+    pub buffered_bytes: u64,
+    pub resumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreturned_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModuleLifecycleReport {
+    pub schema_version: u32,
+    pub module: ResourceModule,
+    pub observations: Vec<ModuleResourceObservation>,
+    pub passed: bool,
+    pub limitations: Vec<String>,
+}
+
+impl ModuleLifecycleReport {
+    pub fn evaluate(
+        module: ResourceModule,
+        origin: DataOrigin,
+        observations: Vec<ModuleResourceObservation>,
+    ) -> Self {
+        let required = [
+            ModuleLifecyclePhase::ClosedBaseline,
+            ModuleLifecyclePhase::Enabled,
+            ModuleLifecyclePhase::Stable,
+            ModuleLifecyclePhase::Disabled,
+            ModuleLifecyclePhase::RepeatCycle,
+        ];
+        let mut passed = required
+            .iter()
+            .all(|phase| observations.iter().any(|sample| sample.phase == *phase));
+        for sample in &observations {
+            let valid_numbers = sample.private_working_set_mb.is_finite()
+                && sample.private_working_set_mb >= 0.0
+                && sample.cpu_pct.is_finite()
+                && sample.cpu_pct >= 0.0;
+            let released = sample.private_working_set_mb <= f64::EPSILON
+                && sample.cpu_pct <= f64::EPSILON
+                && sample.threads == 0
+                && sample.handles == 0
+                && sample.listeners == 0
+                && sample.disk_write_bytes == 0
+                && sample.buffered_bytes == 0;
+            if !valid_numbers {
+                passed = false;
+            }
+            if matches!(
+                sample.phase,
+                ModuleLifecyclePhase::Enabled | ModuleLifecyclePhase::Stable
+            ) && !sample.resumed
+            {
+                passed = false;
+            }
+            if matches!(
+                sample.phase,
+                ModuleLifecyclePhase::ClosedBaseline
+                    | ModuleLifecyclePhase::Disabled
+                    | ModuleLifecyclePhase::RepeatCycle
+            ) && (!released || sample.resumed)
+            {
+                passed = false;
+            }
+        }
+        let mut limitations = vec![
+            "Process-tree samples use private working set, normalized CPU, thread/handle counts, listener ownership, write-I/O deltas and buffered bytes; short-lived work between samples can be missed."
+                .to_owned(),
+        ];
+        if origin == DataOrigin::Synthetic {
+            limitations.push(
+                "Synthetic module observations validate the lifecycle/report contract and are not Windows resource measurements."
+                    .to_owned(),
+            );
+        }
+        Self {
+            schema_version: 1,
+            module,
+            observations,
+            passed,
+            limitations,
+        }
     }
 }
 

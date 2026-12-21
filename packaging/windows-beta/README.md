@@ -4,7 +4,7 @@
 
 ## 产物
 
-- `bin/thendock.exe`：主应用入口，无参数或 `run`/`ui` 启动本地 UI 与生产后台运行时；`tray` 启动原生 Windows 通知区宿主并升级为原生菜单驱动的单一后台 scheduler（`--duration` 可限时，`--no-runtime` 仅供普通隔离冒烟且 `tray` 会拒绝）。首次没有记录授权时运行时保持暂停且不创建采集任务，只有 UI 显式同意或 `consent --grant` 才启用记录。它也承载 `doctor`、`import`、`stats`、`maintenance`、`consent`、`mcp` 及授权查询命令。
+- `bin/thendock.exe`：主应用入口，无参数或 `run`/`ui` 启动本地 UI 与生产后台运行时；`tray` 启动原生 Windows 通知区宿主并升级为原生菜单驱动的单一后台 scheduler（`--duration` 可限时，`--no-runtime` 仅供普通隔离冒烟且 `tray` 会拒绝）。首次没有记录授权时运行时保持暂停且不创建采集任务，只有 UI 显式同意或 `consent --grant` 才启用记录。它也承载 `doctor`、`import`、`stats`、`maintenance`、`consent`、`modules`、`mcp` 及授权查询命令。
 - `bin/thendock-cli.exe`：同一生产组合根的命令行入口，适合脚本调用。
 - `bin/thendock-mcp.exe`：纯 stdio JSON-RPC MCP 入口，要求在启动前为声明主体建立本地授权。
 - `bin/thendock-resource-report.exe`：资源报告计算工具，只用于验证报告管线，不代表完整产品。
@@ -14,6 +14,7 @@
 - `acceptance-harness.md`：Windows 采集、转换、已实测判定、代理指标与隐私边界说明。
 - `clean-windows11-acceptance-checklist.md`：干净 Windows 11 安装/启动/退出/卸载人工清单；所有结果仍为“未实测”。
 - `scripts/measure-windows-beta.ps1`、`scripts/convert-windows-beta-measurement.ps1`：进程树采集脱敏 JSON 与 `BenchmarkDataset` 转换。
+- `scripts/measure-module-lifecycle.ps1`：仅在另行授权且确认专用 Windows 桌面后运行，逐模块记录关闭、开启、稳定、关闭和循环阶段；未授权时在任何数据读写前拒绝执行。真实逐模块结果当前为 `BLOCKED`。
 - `scripts/check-windows11-beta-acceptance.ps1`：安装包哈希、进程状态、卸载残留与系统预检（只做被动检查）。
 - `scripts/windows-beta-common.ps1`、`scripts/test-windows-beta-acceptance-harness.ps1`：共享写前校验与短时合成进程冒烟。
 - `scripts/verify-windows-beta-package.ps1`、`scripts/test-windows-beta-package-verifier.ps1`：包哈希/清单/构建元数据、隔离 `doctor` 冒烟及反例测试。
