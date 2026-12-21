@@ -269,6 +269,10 @@ impl AppRuntime {
     }
 
     pub fn ocr(&self) -> Arc<dyn OcrStatusProvider> {
+        self.ocr_service()
+    }
+
+    pub(crate) fn ocr_service(&self) -> Arc<ProductionOcrService> {
         self.ocr.clone()
     }
 

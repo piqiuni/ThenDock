@@ -7,7 +7,8 @@ must be synthetic, masked-capture fixtures or generated pixels.
 
 - `default-off`, `module-gate`, `masked-eligibility`, `english`, `chinese`,
   `missing-language`, `progress`, `cancel`, `restart`, `hit`, `miss`,
-  `delete-cascade`, `expiry-cascade`, `worker-release`, `engine-unload`.
+  `live-enqueue`, `delete-cascade`, `expiry-cascade`, `worker-release`,
+  `engine-unload`.
 
 ## Preconditions
 
@@ -30,6 +31,9 @@ to `UiService`. The default module configuration keeps `ocr` disabled.
 2. Enable through `POST /api/ocr {"action":"enable"}`. The same action persists
    the explicit module choice. Verify `/api/ocr` reports progress, the current
    evidence ID while indexing, `indexed_items`, and `pending_items`.
+   Enabling an empty store keeps one idle OCR worker ready. A later masked
+   capture saved by `RuntimeEvidenceSink` is enqueued and wakes that same
+   worker without a restart or an extra history scan.
 3. Cancel with `POST /api/ocr {"action":"cancel"}`. Verify the response is
    `cancelled`, no new OCR text is written after return, and
    `worker_running == false`.
@@ -68,7 +72,13 @@ The `ocr::tests` suite covers:
   actual engine output, and is restored by `ClearDerived`;
 - populated progress/current item, cancellation, partial results across
   restart, queued-item resume, foreground-capture backpressure, external module
-  disable during a blocked recognition call, and worker/engine release;
+  disable during a blocked recognition call, service-drop cleanup, and
+  worker/engine release;
+- empty-store enable followed by a later production-sink capture is processed
+  without restart; a disabled or cancelled pass does not enqueue that capture,
+  while re-enable reconciles and processes it once; concurrent enable/capture
+  and a capture during external module disable/reenable are deduplicated and
+  caught up correctly;
 - only evidence inserted by the masked capture sink is eligible; imported or
   unmasked evidence and direct blob reads are rejected by OCR;
 - manual delete and 30-day retention remove OCR text, derivation state and

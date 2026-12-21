@@ -67,6 +67,7 @@
 
 - `encrypted_ocr_index` 只保存 32 字节 HMAC 对象键与本机密钥认证加密的 `OcrIndexRecord`；信封 AAD 使用独立 `thendock:ocr-index:v1:` 域并绑定对象键。记录包含证据 ID、内容哈希、可选原 OCR 文本和 `derived` 标记，不保存图像路径或明文识别内容。
 - 只有生产 `RuntimeEvidenceSink` 保存通过遮罩的视觉证据时，才在同一 SQLite 事务内写入资格记录。CLI/MCP 导入、重复证据和无资格 blob 不会进入 OCR 队列。
+- OCR 已启用且未取消/暂停时，保存新合格证据会按证据 ID 去重并唤醒空闲 worker，不依赖模块 revision 变化或全表重扫。禁用、取消或删除暂停期间的新证据不会入队；重新启用从加密资格记录对账补齐。
 - `ocr_write_text` 在同一事务中更新加密证据文本和 `derived=true`；若原证据已有 `ocr_text`，首次识别前保存原值。`ClearDerived` 只撤销 ThenDock 派生文本并恢复原值。
 - 视觉证据经手动删除或保留期删除时，同一事务删除其资格/派生记录；停用、取消或运行结束时，OCR worker 线程、队列、当前识别操作和语言引擎缓存均被撤销，工作区资源信号恢复不会重新打开用户明确关闭的 OCR。
 

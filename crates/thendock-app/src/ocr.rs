@@ -14,6 +14,7 @@ use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::modules::ModuleController;
 
 const WAKE_INTERVAL: Duration = Duration::from_millis(50);
+const IDLE_MODULE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) trait ProductionOcrEngine: Send + Sync {
     fn recognize(
@@ -97,6 +98,7 @@ impl OcrCancellation {
 struct OcrRuntime {
     status: OcrStatus,
     queue: VecDeque<String>,
+    known_ids: BTreeSet<String>,
     total: usize,
     completed: usize,
     paused_for_delete: bool,
@@ -113,6 +115,7 @@ struct ProductionOcrInner {
     engine: Arc<dyn ProductionOcrEngine>,
     delay: Duration,
     runtime: Mutex<OcrRuntime>,
+    runtime_wake: Condvar,
     worker: Mutex<Option<ActiveWorker>>,
     generation: AtomicU64,
     foreground_busy: AtomicBool,
@@ -140,10 +143,12 @@ impl ProductionOcrService {
                 runtime: Mutex::new(OcrRuntime {
                     status: OcrStatus::disabled(),
                     queue: VecDeque::new(),
+                    known_ids: BTreeSet::new(),
                     total: 0,
                     completed: 0,
                     paused_for_delete: false,
                 }),
+                runtime_wake: Condvar::new(),
                 worker: Mutex::new(None),
                 generation: AtomicU64::new(0),
                 foreground_busy: AtomicBool::new(false),
@@ -168,6 +173,49 @@ impl ProductionOcrService {
         }
     }
 
+    /// Adds newly captured evidence to an already enabled OCR pass without a
+    /// history scan. Disabled, cancelled, paused or failed passes learn about
+    /// the evidence through the full reconciliation on the next enable.
+    pub(crate) fn evidence_captured(&self, evidence_id: &str) -> bool {
+        let _transition = self
+            .inner
+            .module_transition
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.inner.modules.availability(ResourceModule::Ocr).allowed {
+            return false;
+        }
+        let mut runtime = self.runtime();
+        if !runtime.status.enabled
+            || runtime.paused_for_delete
+            || !matches!(runtime.status.phase, OcrPhase::Idle | OcrPhase::Indexing)
+        {
+            return false;
+        }
+        if !runtime.known_ids.insert(evidence_id.to_owned()) {
+            return false;
+        }
+        runtime.queue.push_back(evidence_id.to_owned());
+        runtime.total = runtime.total.saturating_add(1);
+        let pending = runtime.queue.len();
+        let completed = runtime.completed;
+        let total = runtime.total;
+        runtime.status.pending_items = pending;
+        if let Some(progress) = runtime.status.progress.as_mut() {
+            progress.completed = completed;
+            progress.total = Some(total);
+            progress.pending_items = pending;
+            progress.percent = Some(if total == 0 {
+                100.0
+            } else {
+                completed as f64 * 100.0 / total as f64
+            });
+        }
+        drop(runtime);
+        self.inner.runtime_wake.notify_one();
+        true
+    }
+
     pub(crate) fn shutdown(&self) {
         let _transition = self
             .inner
@@ -189,7 +237,13 @@ impl ProductionOcrService {
     }
 
     fn refresh_idle_counts(&self) {
-        if self.worker_running() {
+        let idle = {
+            let runtime = self.runtime();
+            runtime.status.enabled
+                && runtime.status.phase == OcrPhase::Idle
+                && runtime.queue.is_empty()
+        };
+        if !idle {
             return;
         }
         let Ok(derived) = self.inner.store.ocr_derived_ids() else {
@@ -226,6 +280,7 @@ impl ProductionOcrService {
             .take();
         if let Some(active) = active {
             active.cancellation.cancel();
+            self.inner.runtime_wake.notify_all();
             let _ = active.handle.join();
         }
         self.inner.engine.unload();
@@ -298,6 +353,7 @@ impl ProductionOcrService {
         };
         {
             let mut runtime = self.runtime();
+            runtime.known_ids = pending.iter().cloned().collect();
             runtime.queue = pending.into();
             runtime.total = total;
             runtime.completed = indexed_items;
@@ -346,6 +402,7 @@ impl ProductionOcrService {
             .unwrap_or_else(|_| self.raw_status().indexed_items);
         let mut runtime = self.runtime();
         runtime.queue.clear();
+        runtime.known_ids.clear();
         runtime.paused_for_delete = false;
         runtime.status = OcrStatus {
             enabled: false,
@@ -369,6 +426,7 @@ impl ProductionOcrService {
         let mut runtime = self.runtime();
         let pending = runtime.queue.len();
         runtime.queue.clear();
+        runtime.known_ids.clear();
         runtime.status.enabled = true;
         runtime.status.phase = OcrPhase::Cancelled;
         runtime.status.indexed_items = indexed_items;
@@ -385,6 +443,7 @@ impl ProductionOcrService {
         self.inner.store.ocr_clear_all_derived_text()?;
         let mut runtime = self.runtime();
         runtime.queue.clear();
+        runtime.known_ids.clear();
         runtime.total = 0;
         runtime.completed = 0;
         runtime.paused_for_delete = false;
@@ -430,14 +489,8 @@ impl ProductionOcrService {
 
     #[cfg(test)]
     pub(crate) fn wait_until_idle(&self) -> bool {
-        let running = self
-            .inner
-            .worker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .is_some_and(|worker| !worker.handle.is_finished());
-        !running && !self.inner.foreground_busy.load(Ordering::SeqCst)
+        let status = self.raw_status();
+        status.phase == OcrPhase::Idle && !self.inner.foreground_busy.load(Ordering::SeqCst)
     }
 
     fn persist_enabled(&self, enabled: bool) -> CoreResult<()> {
@@ -445,6 +498,12 @@ impl ProductionOcrService {
             .modules
             .set_enabled(ResourceModule::Ocr, enabled)
             .map(|_| ())
+    }
+}
+
+impl Drop for ProductionOcrService {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -511,6 +570,7 @@ impl OcrStatusProvider for ProductionOcrService {
         let mut runtime = self.runtime();
         runtime.paused_for_delete = true;
         runtime.queue.retain(|id| !ids.contains(id));
+        runtime.known_ids.retain(|id| !ids.contains(id));
         if runtime
             .status
             .progress
@@ -576,7 +636,7 @@ fn worker_loop(inner: Arc<ProductionOcrInner>, generation: u64, cancellation: Oc
         }
     }
     let _engine_guard = EngineGuard(inner.engine.as_ref());
-    loop {
+    'worker: loop {
         if generation != inner.generation.load(Ordering::SeqCst) {
             return;
         }
@@ -601,35 +661,46 @@ fn worker_loop(inner: Arc<ProductionOcrInner>, generation: u64, cancellation: Oc
             if !runtime.status.enabled || runtime.paused_for_delete {
                 return;
             }
-            let Some(id) = runtime.queue.pop_front() else {
-                runtime.status.phase = OcrPhase::Idle;
-                runtime.status.pending_items = 0;
-                let completed = runtime.completed;
-                if let Some(progress) = runtime.status.progress.as_mut() {
-                    progress.completed = completed;
-                    progress.pending_items = 0;
-                    progress.percent = Some(100.0);
-                    progress.current_item_id = None;
+            match runtime.queue.pop_front() {
+                Some(id) => {
+                    runtime.status.phase = OcrPhase::Indexing;
+                    let completed = runtime.completed;
+                    let total = runtime.total;
+                    let pending = runtime.queue.len();
+                    runtime.status.pending_items = pending;
+                    if let Some(progress) = runtime.status.progress.as_mut() {
+                        progress.completed = completed;
+                        progress.total = Some(total);
+                        progress.pending_items = pending;
+                        progress.percent = Some(if total == 0 {
+                            100.0
+                        } else {
+                            completed as f64 * 100.0 / total as f64
+                        });
+                        progress.current_item_id = Some(id.clone());
+                    }
+                    Some(id)
                 }
-                return;
-            };
-            runtime.status.phase = OcrPhase::Indexing;
-            let completed = runtime.completed;
-            let total = runtime.total;
-            let pending = runtime.queue.len();
-            runtime.status.pending_items = pending;
-            if let Some(progress) = runtime.status.progress.as_mut() {
-                progress.completed = completed;
-                progress.total = Some(total);
-                progress.pending_items = pending;
-                progress.percent = Some(if total == 0 {
-                    100.0
-                } else {
-                    completed as f64 * 100.0 / total as f64
-                });
-                progress.current_item_id = Some(id.clone());
+                None => {
+                    runtime.status.phase = OcrPhase::Idle;
+                    runtime.status.pending_items = 0;
+                    let completed = runtime.completed;
+                    if let Some(progress) = runtime.status.progress.as_mut() {
+                        progress.completed = completed;
+                        progress.pending_items = 0;
+                        progress.percent = Some(100.0);
+                        progress.current_item_id = None;
+                    }
+                    let _ = inner
+                        .runtime_wake
+                        .wait_timeout(runtime, IDLE_MODULE_POLL_INTERVAL)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    None
+                }
             }
-            id
+        };
+        let Some(next) = next else {
+            continue 'worker;
         };
 
         if cancellation.wait_timeout(inner.delay) {
@@ -680,6 +751,7 @@ fn worker_loop(inner: Arc<ProductionOcrInner>, generation: u64, cancellation: Oc
         if generation != inner.generation.load(Ordering::SeqCst) {
             return;
         }
+        runtime.known_ids.remove(&next);
         runtime.completed = runtime.completed.saturating_add(1);
         if written {
             runtime.status.indexed_items = runtime.status.indexed_items.saturating_add(1);
@@ -736,6 +808,7 @@ fn module_cancel_finish(inner: &ProductionOcrInner, generation: u64) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         runtime.queue.clear();
+        runtime.known_ids.clear();
         runtime.status.enabled = false;
         runtime.status.phase = OcrPhase::Disabled;
         runtime.status.progress = None;
@@ -1246,10 +1319,13 @@ mod windows_ocr {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
 
     use super::*;
+    use crate::capture::RuntimeEvidenceSink;
     use crate::config::AppConfig;
     use crate::runtime::AppRuntime;
+    use thendock_capture::EvidenceSink;
     use thendock_core::{ContextStore, DeleteFilter, SearchQuery};
 
     struct FakeOcrEngine {
@@ -1337,6 +1413,31 @@ mod tests {
         width: u32,
         height: u32,
     ) -> VisualEvidence {
+        let evidence = prepared_evidence(
+            runtime,
+            id,
+            captured_at,
+            prefilled,
+            image_bytes,
+            width,
+            height,
+        );
+        assert!(runtime
+            .store()
+            .insert_captured_visual_evidence(&evidence)
+            .expect("store captured evidence with OCR eligibility"));
+        evidence
+    }
+
+    fn prepared_evidence(
+        runtime: &AppRuntime,
+        id: &str,
+        captured_at: thendock_core::Timestamp,
+        prefilled: Option<&str>,
+        image_bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> VisualEvidence {
         let blob_id = format!("blob-{id}");
         runtime
             .blobs()
@@ -1357,10 +1458,6 @@ mod tests {
             ocr_text: prefilled.map(str::to_owned),
             related_observation_ids: Vec::new(),
         };
-        assert!(runtime
-            .store()
-            .insert_captured_visual_evidence(&evidence)
-            .expect("store captured evidence with OCR eligibility"));
         evidence
     }
 
@@ -1411,9 +1508,13 @@ mod tests {
         assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
 
         let completed = wait_for(&service, |status| {
-            status.phase == OcrPhase::Idle && status.indexed_items == 1 && !service.worker_running()
+            status.phase == OcrPhase::Idle && status.indexed_items == 1
         });
         assert!(service.wait_until_idle());
+        assert!(
+            service.worker_running(),
+            "enabled OCR keeps one idle worker ready for newly captured evidence"
+        );
         assert_eq!(completed.pending_items, 0);
         assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1465,6 +1566,199 @@ mod tests {
     }
 
     #[test]
+    fn enabled_empty_ocr_wakes_for_new_captured_evidence_without_restart() {
+        let (_temp, _config, runtime) = fixture();
+        let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(5)));
+        let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
+        let enabled = service
+            .control(OcrAction::Enable)
+            .expect("enable OCR on empty store");
+        assert!(enabled.enabled);
+        assert_eq!(enabled.phase, OcrPhase::Idle);
+        assert_eq!(enabled.indexed_items, 0);
+        assert_eq!(enabled.pending_items, 0);
+        assert_eq!(enabled.progress.as_ref().and_then(|p| p.total), Some(0));
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            service.worker_running(),
+            "empty enabled OCR keeps its idle worker available"
+        );
+
+        let sink = RuntimeEvidenceSink::new(runtime.store(), runtime.blobs(), service.clone());
+        let evidence = prepared_evidence(
+            &runtime,
+            "ocr-live",
+            chrono::Utc::now(),
+            None,
+            b"synthetic-masked-live-bytes",
+            2,
+            2,
+        );
+        sink.save_evidence(&evidence)
+            .expect("save live captured evidence");
+        let completed = wait_for(service.as_ref(), |status| {
+            status.phase == OcrPhase::Idle && status.indexed_items == 1 && status.pending_items == 0
+        });
+        assert_eq!(completed.progress.as_ref().and_then(|p| p.total), Some(1));
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            runtime.store().ocr_derived_ids().expect("derived ids"),
+            vec!["ocr-live"]
+        );
+        assert_eq!(
+            runtime.store().all_visual_evidence().expect("evidence")[0]
+                .ocr_text
+                .as_deref(),
+            Some("recognized ocr-live masked")
+        );
+        assert!(service.worker_running());
+        service.control(OcrAction::Disable).expect("disable OCR");
+        assert!(!service.worker_running());
+    }
+
+    #[test]
+    fn dropping_enabled_service_releases_idle_worker_and_engine() {
+        let (_temp, _config, runtime) = fixture();
+        let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(5)));
+        let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
+        service
+            .control(OcrAction::Enable)
+            .expect("enable OCR on empty store");
+        assert!(service.worker_running());
+        let inner = Arc::downgrade(&service.inner);
+        let unloaded = engine.unloaded.load(Ordering::SeqCst);
+
+        drop(service);
+
+        assert_eq!(
+            inner.strong_count(),
+            0,
+            "enabled idle worker must not keep the OCR service alive after drop"
+        );
+        assert!(engine.unloaded.load(Ordering::SeqCst) > unloaded);
+    }
+
+    #[test]
+    fn disabled_ocr_does_not_enqueue_new_capture_and_reenable_catches_up() {
+        let (_temp, _config, runtime) = fixture();
+        let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(5)));
+        let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
+        let sink = RuntimeEvidenceSink::new(runtime.store(), runtime.blobs(), service.clone());
+        let now = chrono::Utc::now();
+        let first = prepared_evidence(
+            &runtime,
+            "ocr-before-enable",
+            now,
+            None,
+            b"synthetic-first",
+            2,
+            2,
+        );
+        sink.save_evidence(&first).expect("save while disabled");
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+        assert!(runtime
+            .store()
+            .ocr_derived_ids()
+            .expect("derived disabled")
+            .is_empty());
+
+        service.control(OcrAction::Enable).expect("enable OCR");
+        wait_for(service.as_ref(), |status| {
+            status.phase == OcrPhase::Idle && status.indexed_items == 1
+        });
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+        service.control(OcrAction::Disable).expect("disable OCR");
+        let second = prepared_evidence(
+            &runtime,
+            "ocr-while-disabled",
+            now + chrono::Duration::seconds(1),
+            None,
+            b"synthetic-second",
+            2,
+            2,
+        );
+        sink.save_evidence(&second).expect("save after disable");
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            runtime
+                .store()
+                .ocr_derived_ids()
+                .expect("derived after disable"),
+            vec!["ocr-before-enable"]
+        );
+
+        service.control(OcrAction::Enable).expect("reenable OCR");
+        wait_for(service.as_ref(), |status| {
+            status.phase == OcrPhase::Idle && status.indexed_items == 2
+        });
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            runtime
+                .store()
+                .ocr_derived_ids()
+                .expect("derived after catch-up"),
+            vec!["ocr-before-enable", "ocr-while-disabled"]
+        );
+        service.control(OcrAction::Disable).expect("final disable");
+    }
+
+    #[test]
+    fn concurrent_enable_and_capture_enqueues_the_new_evidence_exactly_once() {
+        let (_temp, _config, runtime) = fixture();
+        let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(20)));
+        let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
+        let sink = Arc::new(RuntimeEvidenceSink::new(
+            runtime.store(),
+            runtime.blobs(),
+            service.clone(),
+        ));
+        let evidence = prepared_evidence(
+            &runtime,
+            "ocr-enable-race",
+            chrono::Utc::now(),
+            None,
+            b"synthetic-race-bytes",
+            2,
+            2,
+        );
+        let barrier = Arc::new(Barrier::new(2));
+        let enabling_service = service.clone();
+        let first_barrier = barrier.clone();
+        let enable_thread = thread::spawn(move || {
+            first_barrier.wait();
+            enabling_service
+                .control(OcrAction::Enable)
+                .expect("enable OCR during capture");
+        });
+        let saving_sink = sink.clone();
+        let second_barrier = barrier;
+        let capture_thread = thread::spawn(move || {
+            second_barrier.wait();
+            saving_sink
+                .save_evidence(&evidence)
+                .expect("save capture during enable");
+        });
+        enable_thread.join().expect("enable thread");
+        capture_thread.join().expect("capture thread");
+        wait_for(service.as_ref(), |status| {
+            status.phase == OcrPhase::Idle && status.indexed_items == 1 && status.pending_items == 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            engine.calls.load(Ordering::SeqCst),
+            1,
+            "scan and capture notification must not enqueue the same evidence twice"
+        );
+        assert_eq!(
+            runtime.store().ocr_derived_ids().expect("derived ids"),
+            vec!["ocr-enable-race"]
+        );
+        service.control(OcrAction::Disable).expect("disable OCR");
+    }
+
+    #[test]
     fn progress_cancel_and_restart_resume_only_remaining_ocr_items() {
         let (temp, config, runtime) = fixture();
         let now = chrono::Utc::now();
@@ -1513,8 +1807,9 @@ mod tests {
         let continued = second.status();
         assert!(continued.enabled, "persisted OCR module should resume");
         let idle = wait_for(&second, |status| {
-            status.phase == OcrPhase::Idle && status.indexed_items == 2 && !second.worker_running()
+            status.phase == OcrPhase::Idle && status.indexed_items == 2
         });
+        assert!(second.worker_running());
         assert_eq!(idle.pending_items, 0);
         assert_eq!(
             restarted
@@ -1533,8 +1828,8 @@ mod tests {
     fn external_module_disable_cancels_inflight_ocr_and_releases_worker_and_engine() {
         let (_temp, config, runtime) = fixture();
         seed_evidence(&runtime, "ocr-blocked", chrono::Utc::now(), None);
-        let engine = Arc::new(FakeOcrEngine::new(Duration::from_secs(5)));
-        let service = service(&runtime, engine.clone(), Duration::from_millis(0));
+        let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(300)));
+        let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
         service.control(OcrAction::Enable).expect("enable OCR");
         let active_deadline = Instant::now() + Duration::from_secs(2);
         while engine.active.load(Ordering::SeqCst) != 1 {
@@ -1547,7 +1842,9 @@ mod tests {
             .modules()
             .set_enabled(ResourceModule::Ocr, false)
             .expect("disable OCR from another runtime");
-        let disabled = wait_for(&service, |status| status.phase == OcrPhase::Disabled);
+        let disabled = wait_for(service.as_ref(), |status| {
+            status.phase == OcrPhase::Disabled
+        });
         assert!(!disabled.enabled);
         assert_eq!(disabled.pending_items, 0);
         assert!(!service.worker_running());
@@ -1558,6 +1855,46 @@ mod tests {
             .ocr_derived_ids()
             .expect("derived ids")
             .is_empty());
+        let sink = RuntimeEvidenceSink::new(runtime.store(), runtime.blobs(), service.clone());
+        let after_disable = prepared_evidence(
+            &runtime,
+            "ocr-after-disable",
+            chrono::Utc::now() + chrono::Duration::seconds(1),
+            None,
+            b"synthetic-after-disable",
+            2,
+            2,
+        );
+        sink.save_evidence(&after_disable)
+            .expect("save while module is externally disabled");
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            engine.calls.load(Ordering::SeqCst),
+            1,
+            "disabled module must not enqueue the new capture"
+        );
+        assert!(runtime
+            .store()
+            .ocr_derived_ids()
+            .expect("derived after disabled capture")
+            .is_empty());
+
+        external
+            .modules()
+            .set_enabled(ResourceModule::Ocr, true)
+            .expect("reenable OCR from another runtime");
+        assert!(service.status().enabled);
+        wait_for(service.as_ref(), |status| {
+            status.phase == OcrPhase::Idle && status.indexed_items == 2
+        });
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            runtime.store().ocr_derived_ids().expect("catch-up ids"),
+            vec!["ocr-after-disable", "ocr-blocked"]
+        );
+        service
+            .control(OcrAction::Disable)
+            .expect("final OCR disable");
     }
 
     #[test]
@@ -1575,8 +1912,9 @@ mod tests {
         let service = service(&runtime, engine, Duration::from_millis(0));
         service.control(OcrAction::Enable).expect("enable OCR");
         wait_for(&service, |status| {
-            status.phase == OcrPhase::Idle && status.indexed_items == 2 && !service.worker_running()
+            status.phase == OcrPhase::Idle && status.indexed_items == 2
         });
+        assert!(service.worker_running());
         assert_eq!(
             runtime.store().ocr_index_row_count().expect("index rows"),
             2
@@ -1753,8 +2091,20 @@ mod tests {
             .iter()
             .any(|tag| tag.to_ascii_lowercase().starts_with("zh"));
         let now = chrono::Utc::now();
+        let provider = runtime.ocr();
+        assert_eq!(provider.status().phase, OcrPhase::Disabled);
+        assert!(!runtime.module_availability(ResourceModule::Ocr).allowed);
+        let enabled = provider
+            .control(OcrAction::Enable)
+            .expect("enable local system OCR on an empty store");
+        assert_eq!(enabled.indexed_items, 0);
+        assert_eq!(enabled.pending_items, 0);
+        assert_eq!(enabled.progress.as_ref().and_then(|p| p.total), Some(0));
+
+        let sink =
+            RuntimeEvidenceSink::new(runtime.store(), runtime.blobs(), runtime.ocr_service());
         let mut expected = 1_usize;
-        seed_evidence_bytes(
+        sink.save_evidence(&prepared_evidence(
             &runtime,
             "ocr-blank",
             now,
@@ -1762,9 +2112,10 @@ mod tests {
             include_bytes!("../tests/fixtures/ocr-blank.png"),
             320,
             120,
-        );
+        ))
+        .expect("capture blank evidence after OCR enable");
         if has_english {
-            seed_evidence_bytes(
+            sink.save_evidence(&prepared_evidence(
                 &runtime,
                 "ocr-english",
                 now - chrono::Duration::seconds(1),
@@ -1772,11 +2123,12 @@ mod tests {
                 include_bytes!("../tests/fixtures/ocr-english.png"),
                 960,
                 320,
-            );
+            ))
+            .expect("capture English evidence after OCR enable");
             expected += 1;
         }
         if has_chinese {
-            seed_evidence_bytes(
+            sink.save_evidence(&prepared_evidence(
                 &runtime,
                 "ocr-chinese",
                 now - chrono::Duration::seconds(2),
@@ -1784,17 +2136,10 @@ mod tests {
                 include_bytes!("../tests/fixtures/ocr-chinese.png"),
                 960,
                 320,
-            );
+            ))
+            .expect("capture Chinese evidence after OCR enable");
             expected += 1;
         }
-        let provider = runtime.ocr();
-        assert_eq!(provider.status().phase, OcrPhase::Disabled);
-        assert!(!runtime.module_availability(ResourceModule::Ocr).allowed);
-        let enabled = provider
-            .control(OcrAction::Enable)
-            .expect("enable local system OCR");
-        assert_eq!(enabled.indexed_items, 0);
-        assert_eq!(enabled.pending_items, expected);
         let completed = wait_for(provider.as_ref(), |status| {
             status.phase == OcrPhase::Idle && status.indexed_items == expected
         });
