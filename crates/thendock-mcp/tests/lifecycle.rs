@@ -236,6 +236,28 @@ struct BlockingReader {
     release: mpsc::Receiver<()>,
 }
 
+struct FailingReader;
+
+impl Read for FailingReader {
+    fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "synthetic input failure",
+        ))
+    }
+}
+
+impl BufRead for FailingReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "synthetic input failure",
+        ))
+    }
+
+    fn consume(&mut self, _amount: usize) {}
+}
+
 impl Read for BlockingReader {
     fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
         let _ = self.release.recv();
@@ -296,6 +318,30 @@ fn interruptible_mcp_serve_exits_and_shuts_down_when_gate_closes_while_idle() {
     assert!(!app.is_enabled());
     assert_eq!(app.pending_count().unwrap(), 0);
     drop(release_tx);
+}
+
+#[test]
+fn interruptible_mcp_preserves_eof_error_propagation_and_shutdown_idempotence() {
+    let h = Harness::new();
+    let app = h.app();
+    let independent = h.app();
+    let gate = Arc::new(ToggleGate(AtomicBool::new(true)));
+    let server = McpServer::new(app.clone(), McpServerConfig::default()).with_runtime_gate(gate);
+
+    server
+        .serve_interruptible(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new())
+        .expect("EOF should end the interruptible server normally");
+    assert!(!app.is_enabled());
+    assert!(independent.is_enabled());
+    let _ = app.shutdown();
+
+    let error = server
+        .serve_interruptible(FailingReader, Vec::<u8>::new())
+        .expect_err("reader error must propagate from the interruptible server");
+    assert!(matches!(error, ServiceError::Io(_)));
+    assert!(!app.is_enabled());
+    assert!(independent.is_enabled());
+    let _ = app.shutdown();
 }
 
 #[derive(Default)]
