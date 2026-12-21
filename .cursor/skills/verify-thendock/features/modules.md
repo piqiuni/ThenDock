@@ -66,6 +66,10 @@ These tests use fake scheduler hooks and temporary encrypted data. They verify:
 - MCP and adapter entry points reject calls while disabled;
 - an idle interruptible MCP loop returns and shuts down pending application work
   after another runtime disables MCP;
+- the same runtime watcher calls `ApplicationService::shutdown` while a
+  restore preview or on-demand AI call is blocked, cancels pending work,
+  unloads the provider, discards a late provider answer and rejects the next
+  queued tool call;
 - synthetic module observations require closed, enabled, stable, disabled and
   repeated-cycle phases and zero retained listeners, threads, handles, buffers
   and memory claims at closure.

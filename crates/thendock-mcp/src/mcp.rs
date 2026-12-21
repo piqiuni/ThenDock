@@ -61,27 +61,37 @@ impl McpServer {
         }
     }
 
+    fn spawn_gate_watcher(&self) -> Option<(Arc<AtomicBool>, thread::JoinHandle<()>)> {
+        let gate = self.gate.clone()?;
+        let app = self.app.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let watcher_stopped = stopped.clone();
+        let handle = thread::spawn(move || {
+            while !watcher_stopped.load(Ordering::SeqCst) {
+                if !gate.available() {
+                    let _ = app.shutdown();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Some((stopped, handle))
+    }
+
+    fn stop_gate_watcher(watcher: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>) {
+        if let Some((stopped, handle)) = watcher {
+            stopped.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
+    }
+
     /// Runs newline-delimited JSON-RPC 2.0 until EOF. The application service
     /// is shut down on every exit path, unloading the AI provider and clearing
     /// pending operations.
     pub fn serve<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> ServiceResult<()> {
         self.ensure_runtime_available()?;
         self.app.enable();
-        let watcher = self.gate.clone().map(|gate| {
-            let app = self.app.clone();
-            let stopped = Arc::new(AtomicBool::new(false));
-            let watcher_stopped = stopped.clone();
-            let handle = thread::spawn(move || {
-                while !watcher_stopped.load(Ordering::SeqCst) {
-                    if !gate.available() {
-                        let _ = app.shutdown();
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-            });
-            (stopped, handle)
-        });
+        let watcher = self.spawn_gate_watcher();
         let loop_result = (|| -> ServiceResult<()> {
             let mut line = String::new();
             loop {
@@ -107,10 +117,7 @@ impl McpServer {
             }
             Ok(())
         })();
-        if let Some((stopped, handle)) = watcher {
-            stopped.store(true, Ordering::SeqCst);
-            let _ = handle.join();
-        }
+        Self::stop_gate_watcher(watcher);
         let _ = self.app.shutdown();
         loop_result
     }
@@ -125,6 +132,7 @@ impl McpServer {
     {
         self.ensure_runtime_available()?;
         self.app.enable();
+        let watcher = self.spawn_gate_watcher();
         let (sender, receiver) = mpsc::channel::<std::io::Result<Option<String>>>();
         let _reader_thread = thread::spawn(move || {
             let mut line = String::new();
@@ -174,6 +182,7 @@ impl McpServer {
             }
             Ok(())
         })();
+        Self::stop_gate_watcher(watcher);
         let _ = self.app.shutdown();
         loop_result
     }

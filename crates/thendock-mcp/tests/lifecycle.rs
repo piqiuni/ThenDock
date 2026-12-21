@@ -6,12 +6,16 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{grant, principal, Harness, AGENT_A};
+use common::{grant, principal, Harness, ADMIN, AGENT_A};
 use serde_json::{json, Value};
-use thendock_core::{PermissionScope, PrincipalKind, SearchQuery};
+use thendock_core::{
+    AgentGrant, ContextStore, Observation, PermissionScope, PrincipalKind, RestoreConfirmation,
+    RestoreDisposition, RestoreItemResult, RestorePlan, RestorePlanItem, SearchQuery,
+};
 use thendock_mcp::{
-    AiProviderError, AiProviderResponse, AiRequest, AskRequest, AskStatus, CloudAiProvider,
-    McpRuntimeGate, McpServer, McpServerConfig, PreviewRestoreRequest, ServiceError,
+    AiProviderError, AiProviderResponse, AiRequest, ApplicationService, AskRequest, AskStatus,
+    CloudAiProvider, McpRuntimeGate, McpServer, McpServerConfig, PreviewRestoreRequest,
+    RestoreBackend, ServiceError, ServiceResult,
 };
 
 struct TrackingProvider {
@@ -292,4 +296,256 @@ fn interruptible_mcp_serve_exits_and_shuts_down_when_gate_closes_while_idle() {
     assert!(!app.is_enabled());
     assert_eq!(app.pending_count().unwrap(), 0);
     drop(release_tx);
+}
+
+#[derive(Default)]
+struct BlockingRestoreBackend {
+    preview_calls: AtomicUsize,
+    execute_calls: AtomicUsize,
+    entered: AtomicBool,
+    release: AtomicBool,
+}
+
+impl RestoreBackend for BlockingRestoreBackend {
+    fn preview(
+        &self,
+        _store: &dyn ContextStore,
+        _grant: &AgentGrant,
+        observations: &[Observation],
+        _overwrite: bool,
+    ) -> ServiceResult<RestorePlan> {
+        self.preview_calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(RestorePlan {
+            id: "synthetic-blocked-plan".into(),
+            created_at: chrono::Utc::now(),
+            items: observations
+                .iter()
+                .map(|observation| RestorePlanItem {
+                    id: format!("item-{}", observation.id),
+                    observation_id: observation.id.clone(),
+                    adapter_id: "synthetic-blocking-adapter".into(),
+                    title: "synthetic blocked preview".into(),
+                    source_kind: observation.source.kind,
+                    disposition: RestoreDisposition::Reopenable,
+                    reason: None,
+                    proposed_action: "do not execute in this test".into(),
+                    current_state: None,
+                    version_diff: None,
+                })
+                .collect(),
+            warnings: Vec::new(),
+        })
+    }
+
+    fn execute(
+        &self,
+        _store: &dyn ContextStore,
+        _plan: &RestorePlan,
+        _confirmation: &RestoreConfirmation,
+        _overwrite: bool,
+    ) -> ServiceResult<Vec<RestoreItemResult>> {
+        self.execute_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn runtime_gate_cancels_blocking_tool_call_and_rejects_the_next_request() {
+    let h = Harness::new();
+    let backend = Arc::new(BlockingRestoreBackend::default());
+    let app = ApplicationService::builder(h.store.clone())
+        .catalog(h.store.clone())
+        .blob_store(h.blobs.clone())
+        .grant_store(h.grants.clone())
+        .audit_log(h.audit.clone())
+        .clock(h.clock.clone())
+        .restore_backend(backend.clone())
+        .build();
+    let gate = Arc::new(ToggleGate(AtomicBool::new(true)));
+    let server = McpServer::new(
+        app.clone(),
+        McpServerConfig {
+            configured_agent_id: Some(ADMIN.into()),
+            allow_tool_agent_id: false,
+        },
+    )
+    .with_runtime_gate(gate.clone());
+    let lines = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "preview_restore",
+                "arguments": {"observation_ids": ["obs-file-a"], "overwrite": false}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "preview_restore",
+                "arguments": {"observation_ids": ["obs-file-a"], "overwrite": false}
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let (result_tx, result_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = server.serve_interruptible(Cursor::new(lines), &mut output);
+        let _ = result_tx.send((result, output));
+    });
+    let entered_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !backend.entered.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < entered_deadline,
+            "blocking preview was not entered"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    gate.0.store(false, Ordering::SeqCst);
+    let disabled_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while app.is_enabled() {
+        assert!(
+            std::time::Instant::now() < disabled_deadline,
+            "gate watcher did not shut down the application while the tool call was blocked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    backend.release.store(true, Ordering::SeqCst);
+
+    let (result, output) = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("interruptible MCP did not return after blocked work was cancelled");
+    assert!(matches!(result, Err(ServiceError::Unavailable(_))));
+    assert_eq!(backend.preview_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.execute_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(app.pending_count().unwrap(), 0);
+    let responses = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["error"]["code"], -32007);
+    assert_eq!(responses[0]["error"]["data"]["code"], "unavailable");
+}
+
+#[derive(Default)]
+struct BlockingAiProvider {
+    query_calls: AtomicUsize,
+    entered: AtomicBool,
+    unloaded: AtomicBool,
+}
+
+impl CloudAiProvider for BlockingAiProvider {
+    fn query(&self, _request: AiRequest) -> Result<AiProviderResponse, AiProviderError> {
+        self.query_calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.unloaded.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Deliberately return late success: AskService must still discard it
+        // when shutdown was requested while the provider call was in flight.
+        Ok(AiProviderResponse {
+            answer: "late answer that must not escape".into(),
+            citations: Vec::new(),
+        })
+    }
+
+    fn unload(&self) {
+        self.unloaded.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn runtime_gate_unloads_inflight_ai_and_discards_its_late_answer() {
+    let h = Harness::new();
+    let provider = Arc::new(BlockingAiProvider::default());
+    let app = h.app_with_provider(Some(provider.clone()));
+    let gate = Arc::new(ToggleGate(AtomicBool::new(true)));
+    let server = McpServer::new(
+        app.clone(),
+        McpServerConfig {
+            configured_agent_id: Some(ADMIN.into()),
+            allow_tool_agent_id: false,
+        },
+    )
+    .with_runtime_gate(gate.clone());
+    let ask = json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+            "name": "ask_ai",
+            "arguments": {
+                "question": "Build notes",
+                "max_snippets": 5,
+                "include_screenshots": false
+            }
+        }
+    });
+    let first = {
+        let mut value = ask.clone();
+        value["id"] = json!(1);
+        value
+    };
+    let second = {
+        let mut value = ask;
+        value["id"] = json!(2);
+        value
+    };
+    let input = format!("{}\n{}\n", first, second);
+    let (result_tx, result_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = server.serve_interruptible(Cursor::new(input), &mut output);
+        let _ = result_tx.send((result, output));
+    });
+    let entered_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !provider.entered.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < entered_deadline,
+            "blocking AI request was not entered"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    gate.0.store(false, Ordering::SeqCst);
+    let unload_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !provider.unloaded.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < unload_deadline,
+            "gate watcher did not unload the in-flight AI provider"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (result, output) = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("blocking AI call did not return after gate disable");
+    assert!(matches!(result, Err(ServiceError::Unavailable(_))));
+    assert_eq!(provider.query_calls.load(Ordering::SeqCst), 1);
+    assert!(!app.is_enabled());
+    let responses = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["status"],
+        "offline"
+    );
+    assert_eq!(
+        responses[0]["result"]["structuredContent"]["error_code"],
+        "ai_disabled"
+    );
+    assert!(!responses[0].to_string().contains("late answer"));
 }
