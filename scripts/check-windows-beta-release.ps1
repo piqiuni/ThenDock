@@ -458,10 +458,14 @@ function Get-MarkdownReport {
     $lines.Add('')
     $lines.Add('## Monthly Storage Projection')
     $lines.Add('')
-    $lines.Add("- Basis: linear projection from the measured office span; office hours/day ``$($Report.storage.office_hours_per_day)``; workdays/month ``$($Report.storage.workdays_per_month)``.")
-    $lines.Add("- Measured office span: ``$([Math]::Round([double]$Report.storage.measured_seconds, 3))`` seconds.")
-    $lines.Add("- Measured bytes: images ``$($Report.storage.measured_categories.images_bytes)``; index ``$($Report.storage.measured_categories.index_bytes)``; metadata ``$($Report.storage.measured_categories.metadata_bytes)``; backup ``$($Report.storage.measured_categories.backup_bytes)``; other ``$($Report.storage.measured_categories.other_bytes)``.")
-    $lines.Add("- Monthly projected bytes: images ``$($Report.storage.monthly_categories.images_bytes)``; index ``$($Report.storage.monthly_categories.index_bytes)``; metadata ``$($Report.storage.monthly_categories.metadata_bytes)``; backup ``$($Report.storage.monthly_categories.backup_bytes)``; other ``$($Report.storage.monthly_categories.other_bytes)``; total ``$($Report.storage.monthly_total_bytes)``; limit ``$($Report.storage.limit_bytes)``.")
+    if ($null -eq $Report.storage) {
+        $lines.Add('Not measured; classified storage evidence was not accepted.')
+    } else {
+        $lines.Add("- Basis: linear projection from the measured office span; office hours/day ``$($Report.storage.office_hours_per_day)``; workdays/month ``$($Report.storage.workdays_per_month)``.")
+        $lines.Add("- Measured office span: ``$([Math]::Round([double]$Report.storage.measured_seconds, 3))`` seconds.")
+        $lines.Add("- Measured bytes: images ``$($Report.storage.measured_categories.images_bytes)``; index ``$($Report.storage.measured_categories.index_bytes)``; metadata ``$($Report.storage.measured_categories.metadata_bytes)``; backup ``$($Report.storage.measured_categories.backup_bytes)``; other ``$($Report.storage.measured_categories.other_bytes)``.")
+        $lines.Add("- Monthly projected bytes: images ``$($Report.storage.monthly_categories.images_bytes)``; index ``$($Report.storage.monthly_categories.index_bytes)``; metadata ``$($Report.storage.monthly_categories.metadata_bytes)``; backup ``$($Report.storage.monthly_categories.backup_bytes)``; other ``$($Report.storage.monthly_categories.other_bytes)``; total ``$($Report.storage.monthly_total_bytes)``; limit ``$($Report.storage.limit_bytes)``.")
+    }
     $lines.Add('')
     $lines.Add('Synthetic fixture validation never constitutes release acceptance. Real 8-hour and clean Windows 11 evidence must be collected only on an explicitly authorized dedicated environment.')
     return (($lines -join "`n") + "`n")

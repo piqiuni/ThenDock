@@ -410,12 +410,15 @@ try {
     $blockedArgs = $common.Clone()
     $blockedArgs.Remove('SyntheticFixtureValidation')
     $blockedArgs.OutputPath = $blockedPath
+    $blockedArgs.MarkdownPath = Join-Path $WorkRoot 'blocked-gate.md'
     $blockedExit = Invoke-ChildScript -ScriptPath $gate -Values $blockedArgs
     Assert-GateTest ($blockedExit -eq 4) "unauthorized real gate exit $blockedExit"
     $blocked = Get-Report $blockedPath
     Assert-GateTest ($blocked.status -eq 'BLOCKED') 'unauthorized gate status'
     Assert-GateTest ($blocked.real_acceptance_claimed -eq $false) `
         'blocked gate must not claim acceptance'
+    Assert-GateTest (Test-Path -LiteralPath $blockedArgs.MarkdownPath -PathType Leaf) `
+        'blocked gate Markdown missing'
 
     $shortDoc = New-MeasurementDocument -Candidate $candidate -Stage 'Collection' `
         -Kind 'eight_hour_office' -Name 'office_7h_short' -StartUtc '2027-01-15T00:00:00Z' `
