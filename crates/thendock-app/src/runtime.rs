@@ -26,7 +26,7 @@ use thendock_resource::{
     ModuleAvailability, ModuleStateSnapshot, ModuleStateSource, ResourceModule, ResourcePolicy,
 };
 use thendock_ui::{
-    DisabledOcr, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
+    OcrStatusProvider, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
     UiServerConfig, UiServerOptions, UiService, UiSettingsStore, WindowClosePolicy,
 };
 
@@ -41,6 +41,7 @@ use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 use crate::keyring;
 use crate::modules::ModuleController;
+use crate::ocr::{production_ocr_engine, ProductionOcrService};
 use crate::runtime_support::{
     build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
 };
@@ -66,6 +67,7 @@ pub struct AppRuntime {
     recording: Arc<RecordingController>,
     consent_store: Arc<EncryptedRecordingConsentStore>,
     modules: Arc<ModuleController>,
+    ocr: Arc<ProductionOcrService>,
     policy: Arc<RwLock<ExclusionPolicy>>,
     lifecycle: Arc<LifecycleService>,
     adapters: AdapterAssembly,
@@ -142,6 +144,12 @@ impl AppRuntime {
             clock.clone(),
             ResourcePolicy::balanced(),
         ));
+        let ocr = Arc::new(ProductionOcrService::new(
+            store.clone(),
+            modules.clone(),
+            production_ocr_engine(),
+            Duration::from_millis(5),
+        ));
         let store_trait: Arc<dyn ContextStore> = store.clone();
         let lifecycle = Arc::new(
             LifecycleService::new(
@@ -176,6 +184,7 @@ impl AppRuntime {
                 recording: recording.clone(),
                 consent_store: consent_store.clone(),
                 modules: modules.clone(),
+                ocr: ocr.clone(),
                 policy: policy.clone(),
                 lifecycle: lifecycle.clone(),
                 markers: markers.clone(),
@@ -197,6 +206,7 @@ impl AppRuntime {
             recording,
             consent_store,
             modules,
+            ocr,
             policy,
             lifecycle,
             adapters,
@@ -256,6 +266,10 @@ impl AppRuntime {
 
     pub fn modules(&self) -> Arc<ModuleController> {
         self.modules.clone()
+    }
+
+    pub fn ocr(&self) -> Arc<dyn OcrStatusProvider> {
+        self.ocr.clone()
     }
 
     pub fn module_state(&self) -> ModuleStateSnapshot {
@@ -902,7 +916,7 @@ impl AppRuntime {
         let service = UiService::new(
             self.store.clone(),
             self.blob_store(),
-            Arc::new(DisabledOcr),
+            self.ocr.clone(),
             ui_lifecycle,
         )
         .with_options(UiServerOptions {
@@ -985,6 +999,7 @@ impl Default for UiRunOptions {
 impl Drop for AppRuntime {
     fn drop(&mut self) {
         let _ = self.runtime_scheduler.stop();
+        self.ocr.shutdown();
     }
 }
 

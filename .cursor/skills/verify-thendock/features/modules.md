@@ -9,7 +9,7 @@ and resource fall-back without collecting a real desktop.
 |---|---|---|
 | `activity` | enabled after recording consent | Activity listener and privacy inventory. |
 | `screen_capture` | enabled after recording consent | Requires an effective `activity` module; capture stops when the dependency is disabled. |
-| `ocr` | disabled | On-demand consumer of `ModuleStateSource::availability(Ocr)`. The real OCR worker belongs to A09. |
+| `ocr` | disabled | On-demand Windows.Media.Ocr worker gated by `ModuleStateSource::availability(Ocr)`; see [local OCR](ocr.md). |
 | `indexing` | enabled | Background indexing; deferred by resource policy. |
 | `compression` | enabled | Background compression; deferred by resource policy. |
 | `agent_adapters` | enabled | Gates agent-source registry access and agent restore items. |
@@ -117,7 +117,7 @@ must be exercised separately.
 | Adapter/MCP gating and idle MCP cancellation | `PASS` | Synthetic API calls and blocked stub reader |
 | Battery/load recovery preserving user-disabled modules | `PASS` | Deterministic clock and resource signals |
 | Real per-module process-tree measurement | `BLOCKED` | Requires separate authorization and dedicated Windows desktop |
-| Real OCR worker start/cancel/release | `BLOCKED` | Production OCR is implemented by A09 |
+| Real OCR worker start/cancel/release | `PASS` (synthetic pixels) | Windows.Media.Ocr with installed local packs; real desktop capture remains `BLOCKED` |
 
 Do not mark the real rows as PASS from synthetic unit tests. The measurement
 script validates inputs before toggling and must restore the prior configuration

@@ -18,3 +18,8 @@
 `scripts/measure-module-lifecycle.ps1 -AuthorizedDedicatedEnvironment ...`。
 该脚本复用进程树私有工作集、归一化 CPU 与写盘增量采样，并补充线程、句柄、
 监听、捕获缓冲和模块生效状态；合成测试的数值不得填入真实测量报告。
+
+本地 OCR 使用单独的按需 worker，验证了同时最多一个识别任务（1 → 0）、停用后
+worker 线程退出、已加载语言引擎缓存清空（合成标签 1 → 0），以及避免在后台
+整机预算中计入这些峰值。该生命周期计数不是 RSS、CPU 或八小时场景的实测替代。
+入口见[本地 OCR 功能地图](.cursor/skills/verify-thendock/features/ocr.md)。

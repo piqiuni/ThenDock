@@ -16,5 +16,5 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 
 ## 未实测限制
 
-- 本 crate 不再提供独立的演示可执行文件；生产应使用 `thendock.exe run` 或 `thendock.exe ui`。真实采集由应用运行时装配，OCR worker 与原生 Windows 托盘图标仍未接通。
+- 本 crate 不再提供独立的演示可执行文件；生产应使用 `thendock.exe run` 或 `thendock.exe ui`。真实采集和本地 Windows OCR 由应用运行时装配，原生托盘由 `thendock tray` 装配。
 - 未在真实 Windows 11 桌面与多显示器环境验收全局快捷键、托盘图标和真实截图。

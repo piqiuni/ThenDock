@@ -1356,6 +1356,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "png",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1374,6 +1375,8 @@ dependencies = [
  "thendock-ui",
  "thiserror",
  "tokio",
+ "windows 0.62.2",
+ "windows-future",
  "windows-sys 0.59.0",
 ]
 

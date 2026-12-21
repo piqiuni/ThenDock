@@ -25,7 +25,9 @@ impl RuntimeEvidenceSink {
 
 impl EvidenceSink for RuntimeEvidenceSink {
     fn save_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
-        self.store.insert_visual_evidence(evidence).map(|_| ())
+        self.store
+            .insert_captured_visual_evidence(evidence)
+            .map(|_| ())
     }
 
     fn update_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
