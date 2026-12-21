@@ -195,3 +195,51 @@ function ConvertFrom-JsonPreservingDates {
     }
     return ($Text | ConvertFrom-Json -Depth 64)
 }
+
+function New-WindowsBetaCampaignContext {
+    [CmdletBinding()]
+    param(
+        [string]$CampaignId = '',
+        [string]$CandidateSha256 = '',
+        [string]$CandidateRevision = '',
+        [string]$DeviceAlias = '',
+        [string]$ModuleConfigurationSha256 = '',
+        [switch]$Required,
+        [switch]$AuthorizedDedicatedEnvironment
+    )
+
+    $values = @(
+        $CampaignId, $CandidateSha256, $CandidateRevision, $DeviceAlias,
+        $ModuleConfigurationSha256
+    )
+    $provided = @($values | Where-Object {
+        -not [string]::IsNullOrWhiteSpace([string]$_)
+    }).Count
+    if ($provided -eq 0 -and -not $Required) {
+        return $null
+    }
+    if ($provided -ne $values.Count) {
+        throw 'campaign context requires CampaignId, CandidateSha256, CandidateRevision, DeviceAlias, and ModuleConfigurationSha256 together.'
+    }
+    if (-not $AuthorizedDedicatedEnvironment) {
+        throw 'campaign context requires explicit AuthorizedDedicatedEnvironment.'
+    }
+    if ($CandidateSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'CandidateSha256 must be 64 hexadecimal characters.'
+    }
+    if ($CandidateRevision -notmatch '^[0-9A-Fa-f]{40}$') {
+        throw 'CandidateRevision must be 40 hexadecimal characters.'
+    }
+    if ($ModuleConfigurationSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'ModuleConfigurationSha256 must be 64 hexadecimal characters.'
+    }
+    $safeCampaign = Assert-SafeLabel -Value $CampaignId -Name 'CampaignId'
+    $safeDevice = Assert-SafeLabel -Value $DeviceAlias -Name 'DeviceAlias'
+    return [ordered]@{
+        authorization_campaign_id = $safeCampaign
+        candidate_sha256 = $CandidateSha256.ToLowerInvariant()
+        candidate_revision = $CandidateRevision.ToLowerInvariant()
+        device_alias = $safeDevice
+        module_configuration_sha256 = $ModuleConfigurationSha256.ToLowerInvariant()
+    }
+}

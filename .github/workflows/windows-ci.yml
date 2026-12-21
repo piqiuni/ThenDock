@@ -90,6 +90,12 @@ jobs:
           pwsh -NoProfile -File scripts/test-module-lifecycle.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Validate release gates with synthetic fixtures
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-windows-beta-release-gates.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build Windows Beta package
         shell: pwsh
         run: |

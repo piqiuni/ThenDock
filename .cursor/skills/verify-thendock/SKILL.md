@@ -35,6 +35,18 @@ only there, and runs `thendock ui --agent-id verify --no-runtime --bind 127.0.0.
 --ready-file <run-specific file> --duration 90`. The helper supplies the path.
 Never omit `--no-runtime`. Each run owns its port, Edge context and scratch data.
 
+Release-candidate resource and clean-machine gates are separate from this
+synthetic UI suite:
+
+```powershell
+pwsh -NoProfile -File scripts/test-windows-beta-release-gates.ps1
+```
+
+That command validates gate rules with explicit `synthetic_fixture` inputs only.
+See [Alpha release gates](features/release-gates.md) for the authorized real
+commands. It never substitutes for five real 8-hour scenarios or a clean
+Windows 11 install/uninstall run.
+
 ## Doctor
 
 Before navigation require the ready URL to be loopback with a listener owned by

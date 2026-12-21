@@ -12,7 +12,13 @@ param(
     )][string]$ScenarioKind = 'custom',
     [string]$ScenarioName = 'windows_beta_collection',
     [ValidateSet('power_saver', 'balanced', 'full', 'custom')][string]$Policy = 'balanced',
-    [Parameter(Mandatory)][string]$OutputPath
+    [Parameter(Mandatory)][string]$OutputPath,
+    [switch]$AuthorizedDedicatedEnvironment,
+    [string]$CampaignId = '',
+    [string]$CandidateSha256 = '',
+    [string]$CandidateRevision = '',
+    [string]$DeviceAlias = '',
+    [string]$ModuleConfigurationSha256 = ''
 )
 
 Set-StrictMode -Version Latest
@@ -28,6 +34,18 @@ try {
 
 if (-not $IsWindows) {
     [Console]::Error.WriteLine('error: Windows Beta measurements require Windows.')
+    exit 2
+}
+try {
+    $campaignContext = New-WindowsBetaCampaignContext `
+        -CampaignId $CampaignId `
+        -CandidateSha256 $CandidateSha256 `
+        -CandidateRevision $CandidateRevision `
+        -DeviceAlias $DeviceAlias `
+        -ModuleConfigurationSha256 $ModuleConfigurationSha256 `
+        -AuthorizedDedicatedEnvironment:$AuthorizedDedicatedEnvironment
+} catch {
+    [Console]::Error.WriteLine("error: invalid campaign context: $($_.Exception.Message)")
     exit 2
 }
 try {
@@ -725,6 +743,7 @@ function New-MeasurementDocument {
         [object]$Environment,
         [object]$Target,
         [object]$Summary,
+        [AllowNull()][object]$CampaignContext,
         [double]$WallDurationSeconds,
         [double]$MeasuredSpanSeconds,
         [bool]$TimingComplete,
@@ -739,6 +758,8 @@ function New-MeasurementDocument {
         schema_version = 1
         kind = 'thendock.windows_beta_measurement'
         data_origin = 'automated_harness'
+        authorized_dedicated_environment = [bool]$AuthorizedDedicatedEnvironment
+        campaign = $CampaignContext
         stage = $Stage
         scenario = [ordered]@{ name = $safeScenarioName; kind = $ScenarioKind }
         policy = $Policy
@@ -793,7 +814,8 @@ function Write-FailedMeasurement {
     $issues = @($summary.RequiredMetricIssues) + @($Reason)
     $doc = New-MeasurementDocument -Status 'failed' -ErrorReason $Reason `
         -TerminationReason $Reason -Samples $samples -Environment $Environment `
-        -Target $Target -Summary $summary -WallDurationSeconds 0.0 `
+        -Target $Target -Summary $summary -CampaignContext $campaignContext `
+        -WallDurationSeconds 0.0 `
         -MeasuredSpanSeconds 0.0 -TimingComplete $false `
         -TimingGapLimitSeconds ([Math]::Max(5.0, $SampleIntervalSeconds * 1.25 + 2.0)) `
         -MaxSampleGapSeconds 0.0 -MaxSampleJitterMs 0.0 `
@@ -954,6 +976,7 @@ $errorReason = if ($targetMissing) { 'target_missing' } else { $null }
 $document = New-MeasurementDocument -Status $status -ErrorReason $errorReason `
     -TerminationReason $terminationReason -Samples @($samples) `
     -Environment $environment -Target $targetInfo -Summary $summary `
+    -CampaignContext $campaignContext `
     -WallDurationSeconds $wallDurationSeconds -MeasuredSpanSeconds $measuredSpanSeconds `
     -TimingComplete $timingComplete -TimingGapLimitSeconds $timingGapLimitSeconds `
     -MaxSampleGapSeconds $maxSampleGapSeconds -MaxSampleJitterMs $maxSampleJitterMs `

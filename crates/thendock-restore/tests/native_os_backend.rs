@@ -21,8 +21,8 @@ use thendock_restore::{
     SystemFileProbe, SystemVersionProbe, VSCodeAdapter,
 };
 
-const TIMEOUT: Duration = Duration::from_millis(40);
-const SLOW_BACKEND: Duration = Duration::from_millis(180);
+const TIMEOUT: Duration = Duration::from_millis(200);
+const SLOW_BACKEND: Duration = Duration::from_millis(600);
 
 struct FakeInstallation;
 

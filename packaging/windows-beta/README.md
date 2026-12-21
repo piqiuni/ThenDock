@@ -11,10 +11,15 @@
 - `capability-matrix.md`：各 Beta 应用与运行场景的证据状态；未提供真实证据的单元格统一标为“未实测（未达标）”。
 - `report-template.md`：人工与自动共用的脱敏报告骨架；未知值必须保留“未实测”。
 - `benchmark-dataset-template.json`：仅用于验证报告管线的合成失败夹具。它故意超过预算，不包含真实硬件、用户路径或工作记录。
+- `storage-accounting-template.json`：同一 office 测量窗口的图像、索引、元数据、备份和其他字节分项模板；未填写时不得作为真实存储证据。
+- `manual-clean-attestation-template.json`：专用干净 Windows 11 人工安装、升级迁移、退出、卸载与用户数据处置证据模板。
 - `acceptance-harness.md`：Windows 采集、转换、已实测判定、代理指标与隐私边界说明。
 - `clean-windows11-acceptance-checklist.md`：干净 Windows 11 安装/启动/退出/卸载人工清单；所有结果仍为“未实测”。
 - `scripts/measure-windows-beta.ps1`、`scripts/convert-windows-beta-measurement.ps1`：进程树采集脱敏 JSON 与 `BenchmarkDataset` 转换。
 - `scripts/measure-module-lifecycle.ps1`：仅在另行授权且确认专用 Windows 桌面后运行，逐模块记录关闭、开启、稳定、关闭和循环阶段；未授权时在任何数据读写前拒绝执行。真实逐模块结果当前为 `BLOCKED`。
+- `scripts/check-windows-beta-release.ps1`：绑定同一候选 ZIP SHA、revision、campaign、脱敏设备别名和模块配置摘要，强制五个场景各至少 8 小时，并从原始样本复核内存/CPU/GPU 和分类月增。
+- `scripts/check-windows11-clean-release.ps1`：合并被动阶段证据与人工 attestation，校验候选包和安装器哈希；当前没有安装器和专用干净镜像时保持 `BLOCKED`。
+- `scripts/test-windows-beta-release-gates.ps1`：只用明确标记的合成夹具验证上述门禁正反例，输出 `SYNTHETIC_PASS`，永不声明真实验收。
 - `scripts/check-windows11-beta-acceptance.ps1`：安装包哈希、进程状态、卸载残留与系统预检（只做被动检查）。
 - `scripts/windows-beta-common.ps1`、`scripts/test-windows-beta-acceptance-harness.ps1`：共享写前校验与短时合成进程冒烟。
 - `scripts/verify-windows-beta-package.ps1`、`scripts/test-windows-beta-package-verifier.ps1`：包哈希/清单/构建元数据、隔离 `doctor` 冒烟及反例测试。
@@ -95,6 +100,14 @@ pwsh -NoProfile -File scripts/test-windows-beta-acceptance-harness.ps1 `
 
 真实测量以 `measure-windows-beta.ps1` 分别采集无采集基线与采集阶段，再由 `convert-windows-beta-measurement.ps1` 转成 `BenchmarkDataset` 交给现有报告 CLI。请求 8 小时时脚本按首尾样本跨度实跑，不缩短冒充完成；本轮未执行 8 小时。
 
+严格候选门禁要求无采集基线、单屏、双屏、快速切窗、连续办公各至少 28800 秒，
+全部使用同一候选包/设备别名/模块配置摘要。门禁从原始样本重算预算，接受
+分类存储账本做月增线性外推；合成自测只验证规则，真实门禁在未获授权时写
+`BLOCKED`。完整命令与字段见 `acceptance-harness.md`。
+
 ## 干净 Windows 11 验收
 
-先读 `clean-windows11-acceptance-checklist.md`。`check-windows11-beta-acceptance.ps1` 只做被动预检、哈希、进程观测与卸载残留检查，固定输出 `clean_windows11_acceptance_claimed=false`。本工作树未在干净 Windows 11 镜像执行安装、启动、退出或卸载实测。
+先读 `clean-windows11-acceptance-checklist.md`。`check-windows11-beta-acceptance.ps1` 只做被动预检、哈希、进程观测与卸载残留检查，固定输出 `clean_windows11_acceptance_claimed=false`。最终门禁
+`check-windows11-clean-release.ps1`还需要真实安装器、五份自动阶段证据和完整人工
+attestation；当前只有便携 ZIP，未在干净 Windows 11 镜像执行安装、升级、退出或
+卸载实测，因此该门禁为 `BLOCKED`，不是 PASS。
