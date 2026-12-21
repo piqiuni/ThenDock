@@ -16,7 +16,6 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
@@ -227,34 +226,37 @@ fn query_command_lines() -> Option<HashMap<u32, String>> {
             EOAC_NONE,
         )
         .ok()?;
-        let query = "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'chrome.exe' OR Name = 'msedge.exe' OR Name = 'Code.exe'";
-        let enumerator = services
-            .ExecQuery(
-                &BSTR::from("WQL"),
-                &BSTR::from(query),
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                None,
-            )
-            .ok()?;
         let mut result = HashMap::new();
-        loop {
-            let mut objects = [None];
-            let mut returned = 0_u32;
-            let _ = enumerator.Next(1, &mut objects, &mut returned);
-            if returned == 0 {
-                break;
-            }
-            let Some(object) = objects[0].as_ref() else {
-                continue;
-            };
-            let Some(pid) = wmi_u32(object, "ProcessId") else {
-                continue;
-            };
-            let Some(command_line) = wmi_string(object, "CommandLine") else {
-                continue;
-            };
-            if !command_line.trim().is_empty() {
-                result.insert(pid, command_line);
+        for name in ["chrome.exe", "msedge.exe", "Code.exe"] {
+            let query =
+                format!("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = '{name}'");
+            let enumerator = services
+                .ExecQuery(
+                    &BSTR::from("WQL"),
+                    &BSTR::from(query.as_str()),
+                    WBEM_FLAG_FORWARD_ONLY,
+                    None,
+                )
+                .ok()?;
+            loop {
+                let mut objects = [None];
+                let mut returned = 0_u32;
+                let _ = enumerator.Next(1, &mut objects, &mut returned);
+                if returned == 0 {
+                    break;
+                }
+                let Some(object) = objects[0].as_ref() else {
+                    continue;
+                };
+                let Some(pid) = wmi_u32(object, "ProcessId") else {
+                    continue;
+                };
+                let Some(command_line) = wmi_string(object, "CommandLine") else {
+                    continue;
+                };
+                if !command_line.trim().is_empty() {
+                    result.insert(pid, command_line);
+                }
             }
         }
         Some(result)
