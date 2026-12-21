@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -240,8 +240,9 @@ fn map_browser_snapshot(
     }
     if unknown_identity || unknown_profile || unknown_tabs || unknown_tab_url {
         return Err(CoreError::Unavailable(
-            "Browser window, profile, or tab facts could not be verified; existing-tab reuse is unavailable."
-                .into(),
+            format!(
+                "Browser window, profile, or tab facts could not be verified; existing-tab reuse is unavailable (identity={unknown_identity}, profile={unknown_profile}, tabs={unknown_tabs}, url={unknown_tab_url})."
+            ),
         ));
     }
     Ok(state)
@@ -443,6 +444,21 @@ fn extract_profile(observation: &Observation, target: &RestoreTarget) -> Option<
         .filter(|profile| !profile.is_empty())
 }
 
+fn extract_user_data_dir(observation: &Observation, target: &RestoreTarget) -> Option<String> {
+    string_field(
+        &target.metadata,
+        &["user_data_dir", "browser_user_data_dir"],
+    )
+    .or_else(|| {
+        string_field(
+            &observation.payload,
+            &["user_data_dir", "browser_user_data_dir"],
+        )
+    })
+    .map(|path| path.trim().to_owned())
+    .filter(|path| !path.is_empty())
+}
+
 fn extract_tab_group(observation: &Observation, target: &RestoreTarget) -> Option<String> {
     target
         .tab_group
@@ -501,6 +517,24 @@ fn validate_profile(profile: &str) -> Result<(), String> {
         return Err(
             "Browser profile identity contains unsupported path or control characters.".into(),
         );
+    }
+    Ok(())
+}
+
+fn validate_user_data_dir(path: &str) -> Result<(), String> {
+    if path.chars().any(char::is_control) {
+        return Err("Browser user-data directory contains control characters.".into());
+    }
+    let parsed = Path::new(path);
+    if !parsed.is_absolute()
+        || parsed.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Err("Browser user-data directory must be an absolute normalized path.".into());
     }
     Ok(())
 }
@@ -624,6 +658,7 @@ fn launch_spec(
     kind: BrowserKind,
     installation: &InstallationInfo,
     profile: &str,
+    user_data_dir: Option<&str>,
     url: &str,
     bounds: Option<WindowBounds>,
 ) -> CommandSpec {
@@ -633,7 +668,11 @@ fn launch_spec(
             BrowserKind::Edge => "msedge.exe",
         })
     });
-    let mut spec = CommandSpec::new(program)
+    let mut spec = CommandSpec::new(program);
+    if let Some(user_data_dir) = user_data_dir {
+        spec = spec.arg(format!("--user-data-dir={user_data_dir}"));
+    }
+    spec = spec
         .arg(format!("--profile-directory={profile}"))
         .arg("--new-tab")
         .arg(url);
@@ -838,6 +877,7 @@ impl BrowserAdapter {
             self.kind,
             &installation,
             &state.profile,
+            state.user_data_dir.as_deref(),
             &state.url,
             state.adapted_bounds,
         );
@@ -1160,6 +1200,8 @@ struct BrowserExecutionState {
     url: String,
     profile: String,
     #[serde(default)]
+    user_data_dir: Option<String>,
+    #[serde(default)]
     window_id: Option<String>,
     #[serde(default)]
     tab_group: Option<String>,
@@ -1201,6 +1243,12 @@ impl BrowserAdapter {
         };
         if let Err(reason) = validate_profile(&profile) {
             return Ok(unavailable_item(observation, self.kind, &reason, None));
+        }
+        let user_data_dir = extract_user_data_dir(observation, &target);
+        if let Some(path) = user_data_dir.as_deref() {
+            if let Err(reason) = validate_user_data_dir(path) {
+                return Ok(unavailable_item(observation, self.kind, &reason, None));
+            }
         }
 
         let installation = match self.installation.probe(self.kind.app_kind()) {
@@ -1293,6 +1341,7 @@ impl BrowserAdapter {
             action: action.clone(),
             url: url.clone(),
             profile: profile.clone(),
+            user_data_dir: user_data_dir.clone(),
             window_id,
             tab_group: tab_group.clone(),
             tab_group_mode: tab_group_mode.clone(),
@@ -1321,7 +1370,14 @@ impl BrowserAdapter {
                 display_profile(&profile)
             ),
             _ => {
-                let spec = launch_spec(self.kind, &installation, &profile, &url, adapted_bounds);
+                let spec = launch_spec(
+                    self.kind,
+                    &installation,
+                    &profile,
+                    None,
+                    &url,
+                    adapted_bounds,
+                );
                 format!(
                     "Open a tab in {} profile '{}' using {}",
                     self.kind.display_name(),

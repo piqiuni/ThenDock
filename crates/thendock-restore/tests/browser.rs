@@ -407,6 +407,58 @@ fn chrome_and_edge_keep_browser_and_profile_identity_separate() {
 }
 
 #[test]
+fn edge_launch_preserves_explicit_isolated_user_data_directory() {
+    let launcher = Arc::new(RecordingLauncher::default());
+    let inspector = Arc::new(FakeBrowserInspector::new());
+    let installation = Arc::new(FakeInstallation::both_installed());
+    let edge = Arc::new(BrowserAdapter::edge(
+        launcher.clone(),
+        inspector,
+        installation,
+    ));
+    let engine = engine_with_adapter(edge);
+    let mut observation = colored_observation(
+        "edge-isolated",
+        BrowserKind::Edge,
+        Some("ThenDock-Restore"),
+        "https://example.test/synthetic",
+        None,
+    );
+    let user_data_dir = std::env::temp_dir()
+        .join("thendock-edge-isolated-profile")
+        .display()
+        .to_string();
+    observation
+        .restore
+        .as_mut()
+        .expect("edge restore target")
+        .metadata["user_data_dir"] = serde_json::json!(user_data_dir);
+
+    let plan = engine.build_plan(std::slice::from_ref(&observation));
+    assert_eq!(plan.items[0].disposition, RestoreDisposition::Reopenable);
+    assert_eq!(launcher.attempts(), 0);
+    assert!(!plan.items[0].proposed_action.contains(&user_data_dir));
+
+    let _ = engine.confirm(&plan, confirmation(&plan)).unwrap();
+    assert_eq!(launcher.attempts(), 1);
+    let args = arg_strings(&launcher.commands()[0]);
+    assert!(args.contains(&format!("--user-data-dir={user_data_dir}")));
+    assert!(args.contains(&"--profile-directory=ThenDock-Restore".into()));
+
+    observation
+        .restore
+        .as_mut()
+        .expect("edge restore target")
+        .metadata["user_data_dir"] = serde_json::json!("relative-profile");
+    let rejected = engine.build_plan(&[observation]);
+    assert_eq!(
+        rejected.items[0].disposition,
+        RestoreDisposition::Unavailable
+    );
+    assert_eq!(launcher.attempts(), 1);
+}
+
+#[test]
 fn preview_explains_dispositions_and_cancel_has_no_side_effects() {
     let launcher = Arc::new(RecordingLauncher::default());
     let inspector = Arc::new(FakeBrowserInspector::new());
