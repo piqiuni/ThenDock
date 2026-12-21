@@ -147,7 +147,7 @@ impl AppRuntime {
         let ocr = Arc::new(ProductionOcrService::new(
             store.clone(),
             modules.clone(),
-            production_ocr_engine(),
+            production_ocr_engine(&config),
             Duration::from_millis(5),
         ));
         let store_trait: Arc<dyn ContextStore> = store.clone();

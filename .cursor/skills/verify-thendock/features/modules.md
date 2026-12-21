@@ -9,7 +9,7 @@ and resource fall-back without collecting a real desktop.
 |---|---|---|
 | `activity` | enabled after recording consent | Activity listener and privacy inventory. |
 | `screen_capture` | enabled after recording consent | Requires an effective `activity` module; capture stops when the dependency is disabled. |
-| `ocr` | disabled | On-demand Windows.Media.Ocr worker gated by `ModuleStateSource::availability(Ocr)`; see [local OCR](ocr.md). |
+| `ocr` | disabled | On-demand Windows.Media.Ocr worker subprocess gated by `ModuleStateSource::availability(Ocr)`; see [local OCR](ocr.md). |
 | `indexing` | enabled | Background indexing; deferred by resource policy. |
 | `compression` | enabled | Background compression; deferred by resource policy. |
 | `agent_adapters` | enabled | Gates agent-source registry access and agent restore items. |
@@ -51,6 +51,7 @@ $env:CARGO_BUILD_JOBS = "2"
 cargo test --locked -p thendock-resource --all-targets
 cargo test --locked -p thendock-mcp --test lifecycle
 cargo test --locked -p thendock-app --test module_lifecycle -- --nocapture
+cargo test --locked -p thendock-app --test ocr_worker -- --nocapture --test-threads=1
 cargo test --locked -p thendock-app --lib production_module_switches_stop_tasks -- --nocapture
 cargo test --locked -p thendock-app --lib battery_and_load_recovery -- --nocapture
 pwsh -NoProfile -File scripts/test-module-lifecycle.ps1
@@ -64,6 +65,9 @@ These tests use fake scheduler hooks and temporary encrypted data. They verify:
 - startup/restart preserves configured choices and corrupt records fail closed;
 - resource-policy recovery keeps an explicitly disabled module off;
 - MCP and adapter entry points reject calls while disabled;
+- enabled production OCR exposes exactly one hidden worker subprocess, and every
+  disable, cancel, timeout, crash recovery, runtime drop and abrupt parent exit
+  waits for or causes that worker to terminate;
 - an idle interruptible MCP loop returns and shuts down pending application work
   after another runtime disables MCP;
 - the same runtime watcher calls `ApplicationService::shutdown` while a
@@ -102,6 +106,20 @@ disabled and repeated enable/close phases. Each phase uses
 `scripts/measure-windows-beta.ps1` for private working set, normalized CPU and
 write-I/O delta, then supplements thread count, handle count, listener count,
 captured frame buffer and runtime module state from the isolated process group.
+Descendants named `conhost.exe` or `OpenConsole.exe` are Windows console hosts,
+not product work; both scripts exclude them from product attribution while
+recording the excluded names and counts in the report (`target` for the windowed
+sampler and each lifecycle observation). Explicitly selected roots remain
+included, actual product children such as the OCR worker stay included, and no
+memory/thread/handle threshold is changed. UI/tray startup runs an internal,
+data-free prewarm child that exits immediately to initialize Windows' one-time
+`EtwRegistration`/`Key`/`File` process-creation cache before module baselines;
+the OCR integration test verifies every later enable/disable cycle returns to
+that exact parent thread and handle count. Even so, isolated local probes can
+still see a single transient handle during the first `disabled` phase from
+HTTP/OS timing; zero tolerance is retained and the authoritative result requires
+a quiet dedicated Windows desktop retest.
+
 A closed phase is marked `not_returned` with explicit reasons when memory,
 threads, handles, listeners or buffered bytes exceed baseline beyond the
 configured tolerances. A module that shows no resident delta is labelled

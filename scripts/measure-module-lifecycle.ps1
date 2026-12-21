@@ -91,32 +91,32 @@ function Restore-ModuleConfiguration {
     }
 }
 
-function Get-ProcessTreeIds {
+function Get-RuntimeProcessAttribution {
     param([int]$RootId)
-    $rows = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop)
-    $children = @{}
-    foreach ($row in $rows) {
-        $parent = [int]$row.ParentProcessId
-        if (-not $children.ContainsKey($parent)) {
-            $children[$parent] = [Collections.Generic.List[int]]::new()
-        }
-        $children[$parent].Add([int]$row.ProcessId)
-    }
-    $visited = [Collections.Generic.HashSet[int]]::new()
-    $queue = [Collections.Generic.Queue[int]]::new()
-    [void]$visited.Add($RootId)
-    $queue.Enqueue($RootId)
-    $ids = [Collections.Generic.List[int]]::new()
-    while ($queue.Count -gt 0) {
-        $id = $queue.Dequeue()
-        $ids.Add($id)
-        if ($children.ContainsKey($id)) {
-            foreach ($child in $children[$id]) {
-                if ($visited.Add($child)) { $queue.Enqueue($child) }
+    $rows = @(
+        Get-CimInstance Win32_Process -Property `
+            ProcessId, ParentProcessId, Name, CreationDate -ErrorAction Stop
+    )
+    $processes = foreach ($row in $rows) {
+        $created = 0L
+        if ($row.CreationDate -is [DateTime]) {
+            $date = [DateTime]$row.CreationDate
+            if ($date.Kind -eq [DateTimeKind]::Local) { $date = $date.ToUniversalTime() }
+            elseif ($date.Kind -eq [DateTimeKind]::Unspecified) {
+                $date = [DateTime]::SpecifyKind($date, [DateTimeKind]::Utc)
             }
+            $created = $date.ToFileTimeUtc()
+        }
+        [pscustomobject]@{
+            Id = [int]$row.ProcessId
+            ParentId = [int]$row.ParentProcessId
+            Name = [string]$row.Name
+            CreatedFileTime = [long]$created
         }
     }
-    return @($ids)
+    return Get-ProcessTreeAttribution `
+        -Processes @($processes) `
+        -RootIds @($RootId)
 }
 
 function Get-ListenerCount {
@@ -151,7 +151,8 @@ if (-not $readyUrl.IsLoopback -or
 }
 
 function Get-RuntimeSupplement {
-    $ids = @(Get-ProcessTreeIds -RootId $ProcessId)
+    $attribution = Get-RuntimeProcessAttribution -RootId $ProcessId
+    $ids = @($attribution.IncludedIds)
     $threads = 0
     $handles = 0
     foreach ($id in $ids) {
@@ -160,7 +161,7 @@ function Get-RuntimeSupplement {
         $handles += $process.HandleCount
     }
     $health = Invoke-RestMethod -Uri "$($readyUrl.GetLeftPart([UriPartial]::Authority))/healthz" `
-        -TimeoutSec 10 -ErrorAction Stop
+        -Headers @{ Connection = 'close' } -TimeoutSec 10 -ErrorAction Stop
     $buffer = $null
     $bufferStatus = 'unknown:capture_status_unavailable'
     $captureProperty = $health.runtime.PSObject.Properties['capture_status']
@@ -187,6 +188,8 @@ function Get-RuntimeSupplement {
         ActivityLive = [bool]$health.runtime.activity.live
         EffectiveModules = $effective
         RuntimeStatus = [string]$health.runtime.status
+        ExcludedHostCount = [int]$attribution.ExcludedHostIds.Count
+        ExcludedHosts = @($attribution.ExcludedHostNames)
     }
 }
 
@@ -264,6 +267,8 @@ function Measure-Phase {
         capture_live = [bool]$supplement.CaptureLive
         activity_live = [bool]$supplement.ActivityLive
         effective_modules = @($supplement.EffectiveModules)
+        excluded_os_host_process_count = [int]$supplement.ExcludedHostCount
+        excluded_os_host_processes = @($supplement.ExcludedHosts)
         raw_measurement_file = "raw/$rawName"
     }
 }
@@ -465,9 +470,16 @@ $report = [ordered]@{
     status = if ($passed) { 'PASS' } else { 'FAIL' }
     generated_at = [DateTimeOffset]::UtcNow.ToString('o')
     process_id = $ProcessId
+    process_attribution = [ordered]@{
+        included = 'product root process and descendant processes'
+        excluded_os_hosts = @('conhost.exe', 'OpenConsole.exe')
+        per_observation_field = 'excluded_os_host_processes'
+    }
     modules = @($moduleReports)
     limitations = @(
         'Each phase is measured by scripts/measure-windows-beta.ps1 and supplemented with thread, handle, listener and buffered-frame counters.'
+        'Windows console hosts (conhost.exe and OpenConsole.exe) are excluded from product resource attribution and listed per observation; thresholds are unchanged.'
+        'Windows one-time process/pipe caches are prewarmed before module baselines, but HTTP/OS transient handles still require a quiet dedicated desktop and strict zero-tolerance retest rather than looser thresholds.'
         'A zero resident delta only describes the resident process; on-demand work must be exercised separately.'
         'This script never grants consent and must only run on a separately authorized isolated Windows desktop.'
     )

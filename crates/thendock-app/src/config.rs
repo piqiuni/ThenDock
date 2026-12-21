@@ -1,6 +1,7 @@
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use thendock_privacy::SecretBytes;
 
@@ -15,6 +16,15 @@ pub enum KeySource {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum OcrWorkerMode {
+    IsolatedInProcess,
+    ExternalWorker {
+        executable: Option<PathBuf>,
+        request_timeout: Duration,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct AppConfig {
     pub data_dir: PathBuf,
     pub device_id: String,
@@ -23,6 +33,7 @@ pub struct AppConfig {
     pub key_source: KeySource,
     pub capture_tick_interval_secs: u64,
     pub retention_purge_interval_secs: u64,
+    pub(crate) ocr_worker_mode: OcrWorkerMode,
 }
 
 impl AppConfig {
@@ -93,6 +104,10 @@ impl AppConfig {
             key_source,
             capture_tick_interval_secs,
             retention_purge_interval_secs,
+            ocr_worker_mode: OcrWorkerMode::ExternalWorker {
+                executable: None,
+                request_timeout: crate::ocr::DEFAULT_OCR_WORKER_TIMEOUT,
+            },
         })
     }
 
@@ -107,6 +122,7 @@ impl AppConfig {
             key_source: KeySource::Auto,
             capture_tick_interval_secs: 5,
             retention_purge_interval_secs: 3600,
+            ocr_worker_mode: OcrWorkerMode::IsolatedInProcess,
         }
     }
 
@@ -116,6 +132,45 @@ impl AppConfig {
             fast_kdf,
         };
         self
+    }
+
+    /// Uses a separate OCR worker executable. Production entry points already
+    /// use the same executable in hidden worker mode; this is also available
+    /// to integration harnesses running outside that executable.
+    pub fn with_ocr_worker_executable(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.ocr_worker_mode = OcrWorkerMode::ExternalWorker {
+            executable: Some(executable.into()),
+            request_timeout: self.ocr_worker_request_timeout(),
+        };
+        self
+    }
+
+    /// Bounds one OCR worker request before the worker is terminated and
+    /// reaped. Production uses a fixed budget and does not read environment
+    /// variables for this value.
+    pub fn with_ocr_worker_timeout(mut self, request_timeout: Duration) -> Self {
+        let executable = match &self.ocr_worker_mode {
+            OcrWorkerMode::ExternalWorker { executable, .. } => executable.clone(),
+            OcrWorkerMode::IsolatedInProcess => None,
+        };
+        self.ocr_worker_mode = OcrWorkerMode::ExternalWorker {
+            executable,
+            request_timeout: request_timeout.max(Duration::from_millis(50)),
+        };
+        self
+    }
+
+    pub(crate) fn ocr_worker_mode(&self) -> &OcrWorkerMode {
+        &self.ocr_worker_mode
+    }
+
+    fn ocr_worker_request_timeout(&self) -> Duration {
+        match &self.ocr_worker_mode {
+            OcrWorkerMode::ExternalWorker {
+                request_timeout, ..
+            } => *request_timeout,
+            OcrWorkerMode::IsolatedInProcess => crate::ocr::DEFAULT_OCR_WORKER_TIMEOUT,
+        }
     }
 
     pub fn database_path(&self) -> PathBuf {

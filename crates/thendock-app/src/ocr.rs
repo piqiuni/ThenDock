@@ -6,7 +6,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use thendock_core::{CoreError, CoreResult, DeleteFilter, VisualEvidence};
+use thendock_core::{CoreError, CoreResult, DeleteFilter};
 use thendock_resource::ResourceModule;
 use thendock_ui::{OcrAction, OcrPhase, OcrProgress, OcrStatus, OcrStatusProvider};
 
@@ -17,10 +17,15 @@ const WAKE_INTERVAL: Duration = Duration::from_millis(50);
 const IDLE_MODULE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) trait ProductionOcrEngine: Send + Sync {
+    /// Establishes any process or runtime boundary before work is admitted.
+    fn prepare(&self, _cancellation: &OcrCancellation) -> CoreResult<()> {
+        Ok(())
+    }
+
     fn recognize(
         &self,
-        evidence: &VisualEvidence,
-        image_bytes: &[u8],
+        evidence_id: &str,
+        image_bytes: Vec<u8>,
         cancellation: &OcrCancellation,
     ) -> CoreResult<String>;
 
@@ -30,7 +35,7 @@ pub(crate) trait ProductionOcrEngine: Send + Sync {
 
 struct CancellationInner {
     cancelled: AtomicBool,
-    modules: Arc<ModuleController>,
+    modules: Option<Arc<ModuleController>>,
     wake: Mutex<()>,
     wake_condition: Condvar,
 }
@@ -45,7 +50,19 @@ impl OcrCancellation {
         Self {
             inner: Arc::new(CancellationInner {
                 cancelled: AtomicBool::new(false),
-                modules,
+                modules: Some(modules),
+                wake: Mutex::new(()),
+                wake_condition: Condvar::new(),
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    fn detached() -> Self {
+        Self {
+            inner: Arc::new(CancellationInner {
+                cancelled: AtomicBool::new(false),
+                modules: None,
                 wake: Mutex::new(()),
                 wake_condition: Condvar::new(),
             }),
@@ -54,7 +71,11 @@ impl OcrCancellation {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
-            || !self.inner.modules.availability(ResourceModule::Ocr).allowed
+            || self
+                .inner
+                .modules
+                .as_ref()
+                .is_some_and(|modules| !modules.availability(ResourceModule::Ocr).allowed)
     }
 
     fn cancel(&self) {
@@ -636,6 +657,10 @@ fn worker_loop(inner: Arc<ProductionOcrInner>, generation: u64, cancellation: Oc
         }
     }
     let _engine_guard = EngineGuard(inner.engine.as_ref());
+    if let Err(error) = inner.engine.prepare(&cancellation) {
+        worker_error(&inner, generation, error.to_string());
+        return;
+    }
     'worker: loop {
         if generation != inner.generation.load(Ordering::SeqCst) {
             return;
@@ -717,7 +742,7 @@ fn worker_loop(inner: Arc<ProductionOcrInner>, generation: u64, cancellation: Oc
             Some(evidence) => match inner.store.ocr_read_image(&next) {
                 Ok(image) => inner
                     .engine
-                    .recognize(&evidence, &image, &cancellation)
+                    .recognize(&evidence.id, image, &cancellation)
                     .map(Some),
                 Err(CoreError::NotFound(_)) => Ok(None),
                 Err(error) => Err(error),
@@ -821,13 +846,58 @@ fn module_cancel_finish(inner: &ProductionOcrInner, generation: u64) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(false);
 }
 
-pub(crate) fn production_ocr_engine() -> Arc<dyn ProductionOcrEngine> {
+pub(crate) const DEFAULT_OCR_WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+const OCR_WORKER_FLAG: &str = "--thendock-internal-ocr-worker";
+const OCR_RUNTIME_PREWARM_FLAG: &str = "--thendock-internal-runtime-prewarm";
+
+pub(crate) fn handle_internal_worker_entry(raw: &[String]) -> Option<std::process::ExitCode> {
+    if raw.len() == 1 && raw[0] == OCR_RUNTIME_PREWARM_FLAG {
+        return Some(std::process::ExitCode::SUCCESS);
+    }
+    if !raw.iter().any(|argument| argument == OCR_WORKER_FLAG) {
+        return None;
+    }
+    if raw.len() != 1 {
+        return Some(std::process::ExitCode::from(2));
+    }
     #[cfg(windows)]
     {
-        Arc::new(windows_ocr::WindowsLocalOcrEngine::new())
+        Some(out_of_process::run_worker_stdio())
     }
     #[cfg(not(windows))]
     {
+        Some(std::process::ExitCode::from(1))
+    }
+}
+
+pub(crate) fn prewarm_worker_runtime() {
+    #[cfg(windows)]
+    {
+        out_of_process::prewarm_worker_runtime();
+    }
+}
+
+pub(crate) fn production_ocr_engine(
+    config: &crate::config::AppConfig,
+) -> Arc<dyn ProductionOcrEngine> {
+    #[cfg(windows)]
+    {
+        match config.ocr_worker_mode() {
+            crate::config::OcrWorkerMode::IsolatedInProcess => {
+                Arc::new(windows_ocr::WindowsLocalOcrEngine::new())
+            }
+            crate::config::OcrWorkerMode::ExternalWorker {
+                executable,
+                request_timeout,
+            } => Arc::new(out_of_process::OutOfProcessOcrEngine::new(
+                executable.clone().or_else(|| std::env::current_exe().ok()),
+                *request_timeout,
+            )),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config;
         Arc::new(UnavailableOcrEngine)
     }
 }
@@ -839,8 +909,8 @@ struct UnavailableOcrEngine;
 impl ProductionOcrEngine for UnavailableOcrEngine {
     fn recognize(
         &self,
-        _evidence: &VisualEvidence,
-        _image_bytes: &[u8],
+        _evidence_id: &str,
+        _image_bytes: Vec<u8>,
         _cancellation: &OcrCancellation,
     ) -> CoreResult<String> {
         Err(CoreError::Unavailable(
@@ -850,6 +920,9 @@ impl ProductionOcrEngine for UnavailableOcrEngine {
 }
 
 #[cfg(windows)]
+mod out_of_process;
+
+#[cfg(windows)]
 mod windows_ocr {
     use std::collections::BTreeMap;
     use std::io::Cursor;
@@ -857,7 +930,7 @@ mod windows_ocr {
     use std::thread::ThreadId;
     use std::time::Duration;
 
-    use thendock_core::{CoreError, CoreResult, VisualEvidence};
+    use thendock_core::{CoreError, CoreResult};
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
@@ -1079,15 +1152,15 @@ mod windows_ocr {
     impl ProductionOcrEngine for WindowsLocalOcrEngine {
         fn recognize(
             &self,
-            _evidence: &VisualEvidence,
-            image_bytes: &[u8],
+            _evidence_id: &str,
+            image_bytes: Vec<u8>,
             cancellation: &OcrCancellation,
         ) -> CoreResult<String> {
             if cancellation.is_cancelled() {
                 return Err(CoreError::Unavailable("ocr_cancelled".into()));
             }
             self.ensure_winrt()?;
-            let bgra = decode_png_to_bgra(image_bytes)?;
+            let bgra = decode_png_to_bgra(&image_bytes)?;
             let width = i32::try_from(bgra.width)
                 .map_err(|_| CoreError::InvalidInput("ocr_image_dimensions_overflow".into()))?;
             let height = i32::try_from(bgra.height)
@@ -1326,7 +1399,7 @@ mod tests {
     use crate::config::AppConfig;
     use crate::runtime::AppRuntime;
     use thendock_capture::EvidenceSink;
-    use thendock_core::{ContextStore, DeleteFilter, SearchQuery};
+    use thendock_core::{ContextStore, DeleteFilter, SearchQuery, VisualEvidence};
 
     struct FakeOcrEngine {
         delay: Duration,
@@ -1351,8 +1424,8 @@ mod tests {
     impl ProductionOcrEngine for FakeOcrEngine {
         fn recognize(
             &self,
-            evidence: &VisualEvidence,
-            image_bytes: &[u8],
+            evidence_id: &str,
+            image_bytes: Vec<u8>,
             cancellation: &OcrCancellation,
         ) -> CoreResult<String> {
             assert!(!image_bytes.is_empty());
@@ -1371,7 +1444,7 @@ mod tests {
             if cancellation.is_cancelled() {
                 return Err(CoreError::Unavailable("ocr_cancelled".into()));
             }
-            Ok(format!("recognized {} masked", evidence.id))
+            Ok(format!("recognized {evidence_id} masked"))
         }
 
         fn unload(&self) {
@@ -2226,21 +2299,6 @@ mod tests {
     fn windows_ocr_reads_synthetic_english_and_chinese_images_locally() {
         let english = include_bytes!("../tests/fixtures/ocr-english.png");
         let chinese = include_bytes!("../tests/fixtures/ocr-chinese.png");
-        let evidence = VisualEvidence {
-            id: "synthetic-ocr".into(),
-            device_id: "synthetic".into(),
-            display_id: "synthetic".into(),
-            captured_at: chrono::Utc::now(),
-            recorded_at: chrono::Utc::now(),
-            blob_id: "synthetic".into(),
-            content_hash: "synthetic".into(),
-            width: 960,
-            height: 320,
-            mime_type: "image/png".into(),
-            duplicate_of: None,
-            ocr_text: Some("PREFILLED_TEXT_MUST_NOT_COUNT".into()),
-            related_observation_ids: Vec::new(),
-        };
         let (_temp, cancellation) = enabled_cancellation();
         let installed = windows_ocr::installed_language_tags().expect("installed OCR languages");
         if let Some(english_tag) = installed
@@ -2250,7 +2308,7 @@ mod tests {
             let english_engine =
                 windows_ocr::WindowsLocalOcrEngine::with_language(english_tag.clone());
             let english_text = english_engine
-                .recognize(&evidence, english, &cancellation)
+                .recognize("synthetic-ocr", english.to_vec(), &cancellation)
                 .expect("local English OCR");
             assert!(
                 english_text
@@ -2271,7 +2329,7 @@ mod tests {
             let chinese_engine =
                 windows_ocr::WindowsLocalOcrEngine::with_language(chinese_tag.clone());
             let chinese_text = chinese_engine
-                .recognize(&evidence, chinese, &cancellation)
+                .recognize("synthetic-ocr", chinese.to_vec(), &cancellation)
                 .expect("local Chinese OCR");
             assert!(chinese_text.contains("工作现场"), "{chinese_text}");
             assert!(chinese_text.contains("测试"), "{chinese_text}");
@@ -2292,8 +2350,8 @@ mod tests {
         let missing = windows_ocr::WindowsLocalOcrEngine::with_language(missing_tag);
         let error = missing
             .recognize(
-                &evidence,
-                include_bytes!("../tests/fixtures/ocr-english.png"),
+                "synthetic-ocr",
+                include_bytes!("../tests/fixtures/ocr-english.png").to_vec(),
                 &cancellation,
             )
             .expect_err("missing language must fail");
