@@ -577,6 +577,12 @@ try {
     $verificationPath = Resolve-GateInputFile `
         -Path $CandidateVerificationPath -Label 'CandidateVerificationPath'
     $baseline = Resolve-GateInputFile -Path $BaselinePath -Label 'BaselinePath'
+    $RunPath = @(
+        $RunPath |
+            ForEach-Object { ([string]$_) -split ',' } |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    )
     if ($RunPath.Count -ne $script:RequiredRunKinds.Count) {
         Stop-Gate 'exactly_four_required_collection_scenarios_required' 3
     }

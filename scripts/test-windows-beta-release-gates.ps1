@@ -389,6 +389,7 @@ try {
     $positiveReportPath = Join-Path $WorkRoot 'positive-gate.json'
     $positiveMarkdownPath = Join-Path $WorkRoot 'positive-gate.md'
     $args = $common.Clone()
+    $args.RunPath = "$singlePath,$dualPath,$rapidPath,$officePath"
     $args.OutputPath = $positiveReportPath
     $args.MarkdownPath = $positiveMarkdownPath
     $exit = Invoke-ChildScript -ScriptPath $gate -Values $args

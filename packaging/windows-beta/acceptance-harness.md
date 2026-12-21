@@ -120,7 +120,7 @@ pwsh -NoProfile -File scripts/measure-windows-beta.ps1 `
 pwsh -NoProfile -File scripts/check-windows-beta-release.ps1 `
   -CandidateZipPath $zip -CandidateVerificationPath dist\package-verification.json `
   -BaselinePath dist\baseline-8h.json `
-  -RunPath @('dist\single-8h.json','dist\dual-8h.json','dist\rapid-8h.json','dist\office-8h.json') `
+  -RunPath 'dist\single-8h.json,dist\dual-8h.json,dist\rapid-8h.json,dist\office-8h.json' `
   -StorageAccountingPath dist\storage-accounting.json `
   -OutputPath dist\release-gate.json -MarkdownPath dist\release-gate.md `
   -AuthorizedDedicatedEnvironment
