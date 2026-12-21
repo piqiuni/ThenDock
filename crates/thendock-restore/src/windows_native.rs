@@ -21,9 +21,8 @@ use windows::Win32::System::Wmi::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
-    UIA_PROPERTY_ID,
+    UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_NamePropertyId,
+    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_ValuePatternId, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::Shell::CommandLineToArgvW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -545,6 +544,38 @@ fn valid_ui_url(value: &str) -> Option<String> {
     (looks_like_url(value) && !value.chars().any(char::is_control)).then(|| value.to_owned())
 }
 
+fn known_address_bar_name(value: &str) -> bool {
+    let normalized = value.trim().to_ascii_lowercase();
+    normalized == "address and search bar"
+        || normalized == "address bar"
+        || normalized == "search or enter web address"
+        || value.trim() == "\u{5730}\u{5740}\u{548c}\u{641c}\u{7d22}\u{680f}"
+        || value.trim() == "\u{5730}\u{5740}\u{680f}"
+}
+
+fn normalize_ui_address(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(url) = valid_ui_url(value) {
+        return Some(url);
+    }
+    if value.chars().any(char::is_control) || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    let host_end = lower
+        .find(|ch| matches!(ch, '/' | '?' | '#'))
+        .unwrap_or(lower.len());
+    let authority = &lower[..host_end];
+    let loopback = authority == "localhost"
+        || authority.starts_with("localhost:")
+        || authority == "127.0.0.1"
+        || authority.starts_with("127.0.0.1:")
+        || authority == "[::1]"
+        || authority.starts_with("[::1]:");
+    let scheme = if loopback { "http://" } else { "https://" };
+    valid_ui_url(&format!("{scheme}{value}"))
+}
+
 fn private_window_marker(value: &str) -> bool {
     let lowered = value.to_ascii_lowercase();
     lowered.contains("incognito") || lowered.contains("inprivate")
@@ -573,21 +604,35 @@ fn address_bar_url(automation: &IUIAutomation, root: &IUIAutomationElement) -> O
         UIA_ControlTypePropertyId,
         VARIANT::from(UIA_EditControlTypeId.0),
     )?;
+    let elements = unsafe { root.FindAll(TreeScope_Descendants, &edit) }.ok()?;
+    let count = unsafe { elements.Length() }.ok()?;
+    if count <= 0 || count > MAX_UIA_ELEMENTS {
+        return None;
+    }
     let mut candidates = Vec::new();
-    // Web content can also contain Edit controls with similar names, so only
-    // stable browser automation identifiers are accepted for the omnibox.
+    // Web content can also contain Edit controls, so accept only known
+    // omnibox automation identifiers or current localized browser labels.
     let identifiers = ["omnibox", "addressbar-input", "address-bar", "addressbar"];
-    for identifier in identifiers {
-        let exact = property_condition(
-            automation,
-            UIA_AutomationIdPropertyId,
-            VARIANT::from(identifier),
-        )?;
-        let condition = unsafe { automation.CreateAndCondition(&edit, &exact) }.ok()?;
-        let Ok(element) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) }) else {
+    for index in 0..count {
+        let Ok(element) = (unsafe { elements.GetElement(index) }) else {
             continue;
         };
-        if let Some(url) = element_value(&element).and_then(|value| valid_ui_url(&value)) {
+        let automation_id = unsafe { element.CurrentAutomationId() }
+            .ok()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let name = unsafe { element.CurrentName() }
+            .ok()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        if !identifiers
+            .iter()
+            .any(|known| automation_id.eq_ignore_ascii_case(known))
+            && !known_address_bar_name(&name)
+        {
+            continue;
+        }
+        if let Some(url) = element_value(&element).and_then(|value| normalize_ui_address(&value)) {
             if !candidates.contains(&url) {
                 candidates.push(url);
             }
@@ -1046,6 +1091,32 @@ mod tests {
         let facts = parse_browser_launch_facts(&private);
         assert!(facts.private);
         assert_eq!(facts.profile, None);
+    }
+
+    #[test]
+    fn current_edge_omnibox_values_and_localized_labels_are_normalized() {
+        assert_eq!(
+            normalize_ui_address("127.0.0.1:48123/synthetic-edge").as_deref(),
+            Some("http://127.0.0.1:48123/synthetic-edge")
+        );
+        assert_eq!(
+            normalize_ui_address("localhost:9000/page").as_deref(),
+            Some("http://localhost:9000/page")
+        );
+        assert_eq!(
+            normalize_ui_address("example.test/path").as_deref(),
+            Some("https://example.test/path")
+        );
+        assert_eq!(
+            normalize_ui_address("https://example.test/path").as_deref(),
+            Some("https://example.test/path")
+        );
+        assert_eq!(normalize_ui_address("not a URL"), None);
+        assert!(known_address_bar_name("Address and search bar"));
+        assert!(known_address_bar_name(
+            "\u{5730}\u{5740}\u{548c}\u{641c}\u{7d22}\u{680f}"
+        ));
+        assert!(!known_address_bar_name("synthetic web form input"));
     }
 
     #[test]
