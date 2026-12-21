@@ -24,7 +24,10 @@ Issue #9 的只读 AI Agent 历史适配器。它把已获授权的 Codex、Clau
 argv，不经过 shell，不拼接命令；稳定会话 ID 不以 `-` 开头且不含控制字符，
 命令中不附带 prompt、消息、工具或分支参数。预览阶段不启动进程；确认执行前
 再次检查共享来源状态，撤权、禁用、来源身份不符或版本依据缺失都会在启动前
-拒绝。
+拒绝。Windows 使用 `CREATE_NEW_CONSOLE` 为原生交互式子进程建立独立可见控制台，
+不把标准输入/输出/错误接到 NUL 或调用方管道，因此 Codex/Claude Code 的 TUI
+拥有真实 TTY。启动后会观察一秒启动窗口；若进程已退出，则报告失败而不是
+“已打开”。进程保持独立运行直到用户退出；非 Windows 继承父交互终端。
 
 生产流程先使用 `thendock agents status|sync` 查看能力或把已显式配置来源的
 **无正文元数据**加密写入本地存储，再用现有 `search`、`preview-restore` 与
@@ -42,12 +45,12 @@ ID、来源、项目与显式版本关联，授权与降级、显式 provenance�
 本轮合成夹具版本：适配器 `0.1.0`；Codex/Claude 合成 JSONL；Cursor
 `thendock.cursor.sessions.v1`（`schema_version=1`）；ChatGPT 合成导出
 `mapping/create_time`。打开命令语法另于 2026-12-21 对照本机
-`codex-cli 0.172.0` 与 `Claude Code 2.1.138` 的 `--help` 核对，但没有启动
-真实会话。
+`codex-cli 0.179.0-alpha.5.1`（Codex Store 26.1215.5372.0）与
+`Claude Code 2.1.138` 的 `--help` 核对；自动测试没有启动真实会话。
 
 ## 未实测限制
 
 - 未读取本机真实 Codex、Claude Code、Cursor 或 ChatGPT 数据；真实安装版本、历史格式变化与导出权限需要在授权环境中逐项验证。
-- 受控打开器已接入，但自动测试使用注入的假 launcher；真实终端窗口、应用版本
-  兼容和逐应用定位仍须在获准的专用桌面环境验收。
+- 受控打开器已接入，但自动测试使用注入的假 launcher 和假启动观察器；真实
+  终端窗口、应用版本兼容和逐应用定位仍须在获准的专用桌面环境验收。
 - `ChatGptWebAdapter` 不访问网页、Cookies 或非公开接口；没有授权导出时明确返回未配置/不支持。

@@ -1,7 +1,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::Arc;
+use std::time::Duration;
 
 use thendock_core::{CoreError, CoreResult};
 
@@ -9,6 +10,17 @@ use crate::{AgentSession, AgentSessionOpener, AgentSource, SessionOpenRequest, S
 
 pub const CODEX_EXECUTABLE_ENV: &str = "THENDOCK_CODEX_EXECUTABLE";
 pub const CLAUDE_EXECUTABLE_ENV: &str = "THENDOCK_CLAUDE_EXECUTABLE";
+
+const STARTUP_OBSERVATION: Duration = Duration::from_secs(1);
+
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSessionTerminalMode {
+    InheritInteractive,
+    NewConsole,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct AgentSessionLaunchCommand {
@@ -28,6 +40,17 @@ impl AgentSessionLaunchCommand {
     pub fn args(&self) -> &[String] {
         &self.args
     }
+
+    pub const fn terminal_mode(&self) -> AgentSessionTerminalMode {
+        #[cfg(windows)]
+        {
+            AgentSessionTerminalMode::NewConsole
+        }
+        #[cfg(not(windows))]
+        {
+            AgentSessionTerminalMode::InheritInteractive
+        }
+    }
 }
 
 impl fmt::Debug for AgentSessionLaunchCommand {
@@ -41,22 +64,93 @@ impl fmt::Debug for AgentSessionLaunchCommand {
 }
 
 pub trait AgentSessionCommandLauncher: Send + Sync {
+    /// Returns success only after the interactive child is observed still
+    /// running beyond its startup-failure window.
     fn launch(&self, command: &AgentSessionLaunchCommand) -> CoreResult<()>;
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemAgentSessionCommandLauncher;
+#[derive(Debug, Clone, Copy)]
+pub struct SystemAgentSessionCommandLauncher {
+    startup_observation: Duration,
+}
+
+impl Default for SystemAgentSessionCommandLauncher {
+    fn default() -> Self {
+        Self {
+            startup_observation: STARTUP_OBSERVATION,
+        }
+    }
+}
 
 impl AgentSessionCommandLauncher for SystemAgentSessionCommandLauncher {
     fn launch(&self, command: &AgentSessionLaunchCommand) -> CoreResult<()> {
-        Command::new(&command.program)
-            .args(&command.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(CoreError::Io)
+        let mut process = Command::new(&command.program);
+        process.args(&command.args);
+        match command.terminal_mode() {
+            AgentSessionTerminalMode::NewConsole => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+
+                    // Leave stdio at the default so Windows initializes it to
+                    // the new console's TTY handles rather than parent pipes or NUL.
+                    process.creation_flags(CREATE_NEW_CONSOLE);
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(CoreError::Unavailable(
+                        "new_console_not_supported_on_this_platform".into(),
+                    ));
+                }
+            }
+            AgentSessionTerminalMode::InheritInteractive => {}
+        }
+        let mut child = process.spawn().map_err(|error| {
+            CoreError::Unavailable(format!(
+                "interactive_agent_terminal_unavailable:{}",
+                error.kind()
+            ))
+        })?;
+        observe_startup(&mut child, self.startup_observation)?;
+        release_running_child(child);
+        Ok(())
+    }
+}
+
+trait StartupProcess {
+    fn poll_exit_code(&mut self) -> std::io::Result<Option<i32>>;
+}
+
+impl StartupProcess for Child {
+    fn poll_exit_code(&mut self) -> std::io::Result<Option<i32>> {
+        self.try_wait()
+            .map(|status| status.map(|status| status.code().unwrap_or(-1)))
+    }
+}
+
+fn observe_startup(process: &mut impl StartupProcess, observation: Duration) -> CoreResult<()> {
+    if !observation.is_zero() {
+        std::thread::sleep(observation);
+    }
+    match process.poll_exit_code()? {
+        None => Ok(()),
+        Some(code) => Err(CoreError::Unavailable(format!(
+            "agent_session_exited_before_ready:code={code}"
+        ))),
+    }
+}
+
+fn release_running_child(child: Child) {
+    #[cfg(not(windows))]
+    {
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+    }
+    #[cfg(windows)]
+    {
+        drop(child);
     }
 }
 
@@ -78,7 +172,7 @@ impl SupportedAgentSessionOpener {
     }
 
     pub fn from_env() -> Self {
-        Self::new(Arc::new(SystemAgentSessionCommandLauncher))
+        Self::new(Arc::new(SystemAgentSessionCommandLauncher::default()))
             .with_program(
                 AgentSource::Codex,
                 executable_from_env(CODEX_EXECUTABLE_ENV),
@@ -195,6 +289,16 @@ mod tests {
         }
     }
 
+    struct FakeStartupProcess {
+        exit_code: Option<i32>,
+    }
+
+    impl StartupProcess for FakeStartupProcess {
+        fn poll_exit_code(&mut self) -> std::io::Result<Option<i32>> {
+            Ok(self.exit_code)
+        }
+    }
+
     fn session(source: AgentSource, id: &str, version: Option<&str>) -> AgentSession {
         AgentSession {
             id: id.into(),
@@ -254,8 +358,16 @@ mod tests {
             opener.open(&request(AgentSource::ClaudeCode, &claude_session.id)),
             SessionOpenResult::Opened
         );
+        let commands = launcher.commands.lock().unwrap();
+        let expected_mode = if cfg!(windows) {
+            AgentSessionTerminalMode::NewConsole
+        } else {
+            AgentSessionTerminalMode::InheritInteractive
+        };
+        assert_eq!(commands[0].terminal_mode(), expected_mode);
+        assert_eq!(commands[1].terminal_mode(), expected_mode);
         assert_eq!(
-            *launcher.commands.lock().unwrap(),
+            *commands,
             vec![
                 AgentSessionLaunchCommand::new(
                     codex,
@@ -307,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_failure_is_reported_without_retrying_or_claiming_success() {
+    fn launch_and_terminal_failures_are_reported_without_claiming_success() {
         let temp = tempdir().unwrap();
         let codex = temp.path().join("codex.exe");
         std::fs::write(&codex, b"synthetic").unwrap();
@@ -322,5 +434,31 @@ mod tests {
             SessionOpenResult::Failed
         );
         assert_eq!(launcher.commands.lock().unwrap().len(), 1);
+
+        let missing = temp.path().join("missing-terminal-program.exe");
+        let system = SystemAgentSessionCommandLauncher {
+            startup_observation: Duration::ZERO,
+        };
+        let error = system
+            .launch(&AgentSessionLaunchCommand::new(
+                missing,
+                vec!["resume".into(), "codex-synthetic-1".into()],
+            ))
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("interactive_agent_terminal_unavailable"));
+    }
+
+    #[test]
+    fn startup_verification_accepts_running_and_rejects_fast_exit() {
+        let mut running = FakeStartupProcess { exit_code: None };
+        assert!(observe_startup(&mut running, Duration::ZERO).is_ok());
+
+        let mut exited = FakeStartupProcess { exit_code: Some(1) };
+        let error = observe_startup(&mut exited, Duration::ZERO).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("agent_session_exited_before_ready:code=1"));
     }
 }
