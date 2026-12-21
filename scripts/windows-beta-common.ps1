@@ -139,6 +139,96 @@ function Get-SafeProcessName {
     return $base
 }
 
+function Get-OsHostExclusionName {
+    param([AllowNull()][string]$ProcessName)
+    if ([string]::IsNullOrWhiteSpace($ProcessName)) { return $null }
+    $base = [IO.Path]::GetFileName($ProcessName.Replace('/', '\')).Trim()
+    if ($base.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+        $base = $base.Substring(0, $base.Length - 4)
+    }
+    if ($base.Equals('conhost', [StringComparison]::OrdinalIgnoreCase)) {
+        return 'conhost.exe'
+    }
+    if ($base.Equals('OpenConsole', [StringComparison]::OrdinalIgnoreCase)) {
+        return 'OpenConsole.exe'
+    }
+    return $null
+}
+
+function Get-ProcessTreeAttribution {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Processes,
+        [Parameter(Mandatory)][AllowEmptyCollection()][int[]]$RootIds
+    )
+    $byId = @{}
+    $childrenByParent = @{}
+    foreach ($process in $Processes) {
+        $id = [int]$process.Id
+        $byId[$id] = $process
+        $parentId = [int]$process.ParentId
+        if (-not $childrenByParent.ContainsKey($parentId)) {
+            $childrenByParent[$parentId] = [Collections.Generic.List[int]]::new()
+        }
+        $childrenByParent[$parentId].Add($id)
+    }
+    $visited = [Collections.Generic.HashSet[int]]::new()
+    $queue = [Collections.Generic.Queue[int]]::new()
+    $includedIds = [Collections.Generic.List[int]]::new()
+    foreach ($rootId in $RootIds) {
+        if ($visited.Add([int]$rootId)) { $queue.Enqueue([int]$rootId) }
+    }
+    $excludedIds = [Collections.Generic.HashSet[int]]::new()
+    $excludedNames = [Collections.Generic.HashSet[string]]::new(
+        [StringComparer]::OrdinalIgnoreCase
+    )
+    while ($queue.Count -gt 0) {
+        $id = $queue.Dequeue()
+        $includedIds.Add($id)
+        if (-not $childrenByParent.ContainsKey($id)) { continue }
+        $parent = if ($byId.ContainsKey($id)) { $byId[$id] } else { $null }
+        $parentCreated = 0L
+        if ($null -ne $parent) {
+            $parentProperty = $parent.PSObject.Properties['CreatedFileTime']
+            if ($null -ne $parentProperty -and $null -ne $parentProperty.Value) {
+                $parentCreated = [long]$parentProperty.Value
+            }
+        }
+        foreach ($childId in $childrenByParent[$id]) {
+            $child = if ($byId.ContainsKey($childId)) { $byId[$childId] } else { $null }
+            if ($null -ne $parent -and $null -ne $child) {
+                $childProperty = $child.PSObject.Properties['CreatedFileTime']
+                $childCreated = 0L
+                if ($null -ne $childProperty -and $null -ne $childProperty.Value) {
+                    $childCreated = [long]$childProperty.Value
+                }
+                if ($parentCreated -gt 0 -and $childCreated -gt 0 -and
+                    $childCreated -lt $parentCreated) {
+                    continue
+                }
+            }
+            $childName = ''
+            if ($null -ne $child) {
+                $nameProperty = $child.PSObject.Properties['Name']
+                if ($null -ne $nameProperty -and $null -ne $nameProperty.Value) {
+                    $childName = [string]$nameProperty.Value
+                }
+            }
+            $hostExclusion = Get-OsHostExclusionName -ProcessName $childName
+            if (-not [string]::IsNullOrEmpty($hostExclusion)) {
+                [void]$excludedIds.Add($childId)
+                [void]$excludedNames.Add($hostExclusion)
+                continue
+            }
+            if ($visited.Add($childId)) { $queue.Enqueue($childId) }
+        }
+    }
+    return [pscustomobject]@{
+        IncludedIds = @($includedIds | Sort-Object)
+        ExcludedHostIds = @($excludedIds | Sort-Object)
+        ExcludedHostNames = @($excludedNames | Sort-Object)
+    }
+}
+
 function Get-SafeSystemText {
     param(
         [AllowNull()][object]$Value,

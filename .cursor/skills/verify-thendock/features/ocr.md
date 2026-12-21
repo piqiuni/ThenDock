@@ -8,7 +8,7 @@ must be synthetic, masked-capture fixtures or generated pixels.
 - `default-off`, `module-gate`, `masked-eligibility`, `english`, `chinese`,
   `missing-language`, `progress`, `cancel`, `restart`, `hit`, `miss`,
   `live-enqueue`, `delete-cascade`, `expiry-cascade`, `worker-release`,
-  `engine-unload`.
+  `engine-unload`, `worker-process`, `ipc-timeout`, `parent-crash-reap`.
 
 ## Preconditions
 
@@ -23,7 +23,12 @@ it never installs or downloads that language.
 ## Drive
 
 The production `thendock-app` runtime creates the local OCR provider and passes it
-to `UiService`. The default module configuration keeps `ocr` disabled.
+to `UiService`. The default module configuration keeps `ocr` disabled. Windows
+production runs the OCR engine inside a hidden `thendock.exe
+--thendock-internal-ocr-worker` child assigned to a
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object. The parent communicates only an
+evidence ID and masked PNG over private stdio pipes; the child receives a
+minimal environment without `THENDOCK_PASSPHRASE` or `THENDOCK_DATA_DIR`.
 
 1. Start an isolated UI with `--no-runtime`, a synthetic Manage grant, and a
    temporary data directory. Verify `/api/ocr` reports `disabled` and the public
@@ -31,7 +36,8 @@ to `UiService`. The default module configuration keeps `ocr` disabled.
 2. Enable through `POST /api/ocr {"action":"enable"}`. The same action persists
    the explicit module choice. Verify `/api/ocr` reports progress, the current
    evidence ID while indexing, `indexed_items`, and `pending_items`.
-   Enabling an empty store keeps one idle OCR worker ready. A later masked
+   Enabling an empty store keeps one idle OCR worker thread and one ready child
+   process. A later masked
    capture saved by `RuntimeEvidenceSink` is enqueued and wakes that same
    worker without a restart or an extra history scan.
 3. Cancel with `POST /api/ocr {"action":"cancel"}`. Verify the response is
@@ -42,7 +48,8 @@ to `UiService`. The default module configuration keeps `ocr` disabled.
    synthetic fixture rather than using personal history.
 5. Disable with `POST /api/ocr {"action":"disable"}`, or persist
    `thendock modules --disable ocr --json`. Verify the worker and cached
-   recognizer languages are released and activity/capture are unaffected.
+   recognizer languages are released, the parent waits for the child to exit,
+   no OCR child or IPC thread remains, and activity/capture are unaffected.
 6. Delete a synthetic evidence row and separately expire another using the
    controlled retention tests. Verify OCR text, eligibility/provenance rows,
    search hits, encrypted blob files and an in-memory restart all agree.
@@ -56,6 +63,7 @@ that original value; it is never reported as a successful recognition.
 ```powershell
 $env:CARGO_BUILD_JOBS = "2"
 cargo test --locked -p thendock-app --lib ocr::tests -- --test-threads=1
+cargo test --locked -p thendock-app --test ocr_worker -- --nocapture --test-threads=1
 cargo test --locked -p thendock-app --all-targets -- --test-threads=1
 pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
 ```
@@ -74,6 +82,9 @@ The `ocr::tests` suite covers:
   restart, queued-item resume, foreground-capture backpressure, external module
   disable during a blocked recognition call, service-drop cleanup, and
   worker/engine release;
+- real hidden-child recognition, one-child repeated enable/disable, request
+  timeout, in-flight cancellation, child crash fail-closed/recovery, runtime
+  drop, and Job Object cleanup after abrupt parent-process death;
 - empty-store enable followed by a later production-sink capture is processed
   without restart; a disabled or cancelled pass does not enqueue that capture,
   while re-enable reconciles and processes it once; concurrent enable/capture
@@ -92,9 +103,10 @@ The `ocr::tests` suite covers:
 | Chinese/English real Windows OCR | `PASS` | Synthetic generated PNGs on the current host with installed `en-US`/`zh-Hans-CN` packs |
 | Missing-pack and no-hit behavior | `PASS` | Synthetic missing tag and blank PNG |
 | Progress, cancel, partial restart, external disable, engine unload | `PASS` | Controlled injected engine plus real Windows OCR lifecycle |
+| Windows OCR worker subprocess boundary | `PASS` | Real child recognition, timeout/cancel/crash recovery, repeated cycles, and abrupt parent-death Job Object cleanup |
 | Prefilled text exclusion and clear/restore | `PASS` | Synthetic encrypted store |
 | Delete/expiry index and blob cascade | `PASS` | Temporary encrypted store with synthetic timestamps |
-| Worker resource delta | `PASS` | Peak one OCR worker/one recognition `1 -> 0`; cached language engine count `1 -> 0` after unload. No RSS claim |
+| Worker resource delta | `PASS` | Peak one OCR worker/one recognition `1 -> 0`; OCR child and parent IPC threads return to zero after disable; cached child language engine count `1 -> 0`. No RSS claim |
 | Real desktop capture, real multi-display OCR workload, eight-hour budget | `BLOCKED` | Requires separately authorized dedicated Windows desktop |
 
 Real Windows OCR recognition of synthetic pixels is not a substitute for the

@@ -6,6 +6,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $measureScript = Join-Path $PSScriptRoot 'measure-module-lifecycle.ps1'
+$measureWindowsScript = Join-Path $PSScriptRoot 'measure-windows-beta.ps1'
+$commonScript = Join-Path $PSScriptRoot 'windows-beta-common.ps1'
 $pwshPath = (Get-Process -Id $PID).Path
 $token = [guid]::NewGuid().ToString('N')
 $scratch = Join-Path $repoRoot "tmp\module-measure-selftest-$token"
@@ -15,15 +17,42 @@ $data = Join-Path $scratch 'data'
 [void][IO.Directory]::CreateDirectory($scratch)
 
 try {
-    $tokens = $null
-    $parseErrors = $null
-    [System.Management.Automation.Language.Parser]::ParseFile(
-        $measureScript,
-        [ref]$tokens,
-        [ref]$parseErrors
-    ) | Out-Null
-    if ($parseErrors.Count -ne 0) {
-        throw 'measure-module-lifecycle.ps1 has a PowerShell syntax error'
+    foreach ($scriptPath in @($measureScript, $measureWindowsScript, $commonScript)) {
+        $tokens = $null
+        $parseErrors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile(
+            $scriptPath,
+            [ref]$tokens,
+            [ref]$parseErrors
+        ) | Out-Null
+        if ($parseErrors.Count -ne 0) {
+            throw "$([IO.Path]::GetFileName($scriptPath)) has a PowerShell syntax error"
+        }
+    }
+
+    . $commonScript
+    $syntheticProcesses = @(
+        [pscustomobject]@{ Id = 10; ParentId = 1; Name = 'thendock.exe'; CreatedFileTime = 100L }
+        [pscustomobject]@{ Id = 11; ParentId = 10; Name = 'conhost.exe'; CreatedFileTime = 110L }
+        [pscustomobject]@{ Id = 12; ParentId = 10; Name = 'thendock.exe'; CreatedFileTime = 120L }
+        [pscustomobject]@{ Id = 13; ParentId = 12; Name = 'OpenConsole.exe'; CreatedFileTime = 130L }
+        [pscustomobject]@{ Id = 14; ParentId = 10; Name = 'stale.exe'; CreatedFileTime = 90L }
+        [pscustomobject]@{ Id = 15; ParentId = 12; Name = 'helper.exe'; CreatedFileTime = 140L }
+    )
+    $attribution = Get-ProcessTreeAttribution -Processes $syntheticProcesses -RootIds @(10)
+    if ((@($attribution.IncludedIds) -join ',') -ne '10,12,15') {
+        throw 'product process attribution did not preserve the product child and exclude OS hosts'
+    }
+    if ((@($attribution.ExcludedHostIds | Sort-Object) -join ',') -ne '11,13') {
+        throw 'OS console host exclusions were not recorded'
+    }
+    if ((@($attribution.ExcludedHostNames) -join ',') -ne 'conhost.exe,OpenConsole.exe') {
+        throw 'OS console host exclusion names were not recorded'
+    }
+    $explicitHostRoot = Get-ProcessTreeAttribution `
+        -Processes $syntheticProcesses -RootIds @(11)
+    if ((@($explicitHostRoot.IncludedIds) -join ',') -ne '11') {
+        throw 'explicitly selected root must remain included'
     }
 
     & $pwshPath -NoProfile -File $measureScript `
@@ -63,6 +92,8 @@ try {
         unauthorized_side_effects = $false
         invalid_target_exit = 2
         invalid_target_side_effects = $false
+        os_host_attribution_excluded = @($attribution.ExcludedHostNames)
+        os_host_attribution_preserved = @($attribution.IncludedIds)
     } | ConvertTo-Json
 } finally {
     $full = [IO.Path]::GetFullPath($scratch)

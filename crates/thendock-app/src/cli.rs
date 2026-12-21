@@ -13,6 +13,7 @@ use thendock_resource::{ModuleStateSnapshot, ResourceModule};
 use thendock_ui::ThemePreference;
 
 use crate::config::AppConfig;
+use crate::ocr::{handle_internal_worker_entry, prewarm_worker_runtime};
 use crate::runtime::AppRuntime;
 
 const HELP: &str = "\
@@ -62,6 +63,9 @@ Legacy --scene, --grant-file, --audit-file and in-memory stores are not accepted
 
 pub fn run_main_entry() -> ExitCode {
     let raw = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some(exit_code) = handle_internal_worker_entry(&raw) {
+        return exit_code;
+    }
     let json_errors = raw.iter().any(|arg| arg == "--json");
     let executable = std::env::args()
         .next()
@@ -82,6 +86,9 @@ pub fn run_main_entry() -> ExitCode {
 
 pub fn run_mcp_entry() -> ExitCode {
     let raw = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some(exit_code) = handle_internal_worker_entry(&raw) {
+        return exit_code;
+    }
     match run_mcp_binary(raw) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -544,6 +551,7 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: boo
     }
     let bind = config.ui_bind;
     let agent_id = config.ui_agent_id.clone();
+    prewarm_worker_runtime();
     let runtime = Arc::new(AppRuntime::open(config)?);
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -348,14 +348,9 @@ function Get-TargetTree {
             ErrorReason = $Snapshot.process_error_reason
             ActiveRootIds = @()
             TreeIds = @()
+            ExcludedHostIds = @()
+            ExcludedHostNames = @()
         }
-    }
-    $childrenByParent = @{}
-    foreach ($process in $Snapshot.processes) {
-        if (-not $childrenByParent.ContainsKey($process.ParentId)) {
-            $childrenByParent[$process.ParentId] = [Collections.Generic.List[int]]::new()
-        }
-        $childrenByParent[$process.ParentId].Add($process.Id)
     }
     $activeRoots = [Collections.Generic.HashSet[int]]::new()
     foreach ($entry in $PidRootIdentities.GetEnumerator()) {
@@ -376,32 +371,20 @@ function Get-TargetTree {
             ErrorReason = 'target_missing'
             ActiveRootIds = @()
             TreeIds = @()
+            ExcludedHostIds = @()
+            ExcludedHostNames = @()
         }
     }
-    $visited = [Collections.Generic.HashSet[int]]::new()
-    $queue = [Collections.Generic.Queue[int]]::new()
-    foreach ($rootId in ($activeRoots | Sort-Object)) {
-        if ($visited.Add($rootId)) { $queue.Enqueue($rootId) }
-    }
-    $treeIds = [Collections.Generic.List[int]]::new()
-    while ($queue.Count -gt 0) {
-        $id = $queue.Dequeue()
-        $treeIds.Add($id)
-        if (-not $childrenByParent.ContainsKey($id)) { continue }
-        foreach ($childId in $childrenByParent[$id]) {
-            $parent = $Snapshot.process_by_id[$id]
-            $child = $Snapshot.process_by_id[$childId]
-            if ($parent.CreatedFileTime -gt 0 -and $child.CreatedFileTime -gt 0 -and
-                $child.CreatedFileTime -lt $parent.CreatedFileTime) {
-                continue
-            }
-            if ($visited.Add($childId)) { $queue.Enqueue($childId) }
-        }
-    }
+    $rootIds = @($activeRoots | Sort-Object)
+    $attribution = Get-ProcessTreeAttribution `
+        -Processes @($Snapshot.processes) `
+        -RootIds $rootIds
     return [pscustomobject]@{
         ErrorReason = $null
-        ActiveRootIds = @($activeRoots | Sort-Object)
-        TreeIds = @($treeIds | Sort-Object)
+        ActiveRootIds = @($rootIds)
+        TreeIds = @($attribution.IncludedIds)
+        ExcludedHostIds = @($attribution.ExcludedHostIds)
+        ExcludedHostNames = @($attribution.ExcludedHostNames)
     }
 }
 
@@ -796,6 +779,7 @@ function New-MeasurementDocument {
             'GPU utilization is the matching GPU Engine utilization sum capped at 100%, not a dedicated adapter counter.'
             'UI jank is an unresponsive-sample proxy, not frame pacing or vsync jank.'
             'Disk writes are observed process-tree I/O deltas; short-lived processes between samples are excluded.'
+            'Windows console hosts (conhost.exe and OpenConsole.exe) are excluded from product attribution and named in target.excluded_os_host_process_names.'
             'Unknown metrics remain null with reason codes and are never replaced by zero.'
             'This harness does not certify clean Windows 11 installation or real ThenDock acceptance.'
         )
@@ -860,6 +844,8 @@ $targetInfo = [ordered]@{
     process_names = @($initialTarget.ProcessNames)
     initial_root_process_count = $initialTree.ActiveRootIds.Count
     observed_process_count_start = $initialTree.TreeIds.Count
+    excluded_os_host_process_count_start = $initialTree.ExcludedHostIds.Count
+    excluded_os_host_process_names = @($initialTree.ExcludedHostNames)
 }
 
 $samples = [Collections.Generic.List[object]]::new()

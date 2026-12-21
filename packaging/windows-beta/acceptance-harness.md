@@ -166,7 +166,10 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
 `repeat_cycle_closed`，最后在 `finally` 中恢复原配置。报告区分
 `activated_and_returned`、`returned_without_observable_resident_delta` 和
 `not_returned`；未回落项给出内存、线程、句柄、监听或缓冲的具体原因。脚本
-不授予同意，也不应指向个人数据目录。
+不授予同意，也不应指向个人数据目录。两个测量脚本共用同一进程树归属规则：
+显式排除并透明记录 Windows 控制台宿主 `conhost.exe` 与 `OpenConsole.exe`，
+保留 ThenDock 自身的 worker 子进程（例如 OCR worker）和显式选定的根进程；
+内存、线程、句柄阈值及关闭判定均不变。
 
 ## 原始 JSON 字段
 
@@ -189,6 +192,15 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
 
 `summary.metrics` 保存覆盖率和统计值，均值/峰值在无已知样本时为 `null`。`gpu_pct`、`ui_unresponsive_pct` 是可选指标；删去它们会生成报告中的 GPU/卡顿“未实测”告警，而不是 0。`on_demand_working_set_mb` 在数据集 schema 中可选，但本采集器未单独测按需任务峰值，不会伪造该值。
 
+`target` 另含 `excluded_os_host_process_count_start` 和
+`excluded_os_host_process_names`，用于说明从产品归属中排除了哪些系统控制台
+宿主；模块生命周期报告的每个观察项则以 `excluded_os_host_process_count` 与
+`excluded_os_host_processes` 记录同一归属信息。它们不是业务进程，也不降低任何
+资源阈值。Windows 首次创建进程/管道时懒加载的三个系统缓存句柄由 UI/tray
+启动时的无数据内部 prewarm 在模块基线前初始化；OCR 启停与重复循环仍按零线程、
+零句柄容差检查。即使在本地临时隔离探针中仍然观察到首个 `disabled` 阶段的
+瞬时句柄波动，因此不能用放宽阈值替代安静的专用 Windows 桌面复测。
+
 ## 未知、失败与未达标判定
 
 - 计数器失败、权限不足、进程退出、新进程跨采样间隙或样本不足时，字段保持 `null`，并附 `unknown:<reason>`；不得补 0。
@@ -200,7 +212,7 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
 
 ## 代理指标与限制
 
-- 内存、提交与 CPU 来自 `Win32_PerfRawData_PerfProc_Process` 与进程树快照；进程树变化时跨间隙无法精确归属的 CPU/写入 I/O 标为未知。
+- 内存、提交与 CPU 来自 `Win32_PerfRawData_PerfProc_Process` 与进程树快照；进程树变化时跨间隙无法精确归属的 CPU/写入 I/O 标为未知。`conhost.exe`/`OpenConsole.exe` 系统控制台宿主不计入产品树，并在目标或观察项字段中透明列出。
 - GPU 使用匹配进程树的 `Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine` 利用率合计并封顶 100%；更新或不可用时为未知，不是驱动级独占显存指标。
 - 卡顿字段是“交互主窗口未响应样本比例”代理，`sample_jitter_ms` 另记采集调度延迟；两者都不是帧同步或显示帧节奏测量。
 - 磁盘增量是采样瞬间可见进程树的写入 I/O 差值，采样间出现又消失的短命进程可能不可见；月增仍由报告工具按办公时长外推，必须人工审查适用性。

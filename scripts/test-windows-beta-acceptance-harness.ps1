@@ -126,6 +126,8 @@ try {
         'process-name target not resolved'
     Assert-True ($nameSelection.target.initial_root_process_count -ge 1) `
         'process-name roots missing'
+    Assert-True ($null -ne $nameSelection.target.PSObject.Properties['excluded_os_host_process_names']) `
+        'process-name measurement missing console host attribution'
     Assert-True (@($nameSelection.samples).Count -ge 2) `
         'process-name measurement did not sample'
     if ($nameSelectionExit -eq 3) {
@@ -153,6 +155,10 @@ try {
         Assert-True ($doc.measured_span_seconds -ge $DurationSeconds) `
             "$($item.Label) did not reach requested span"
         Assert-True ($null -eq $doc.error_reason) "$($item.Label) error_reason"
+        Assert-True ($null -ne $doc.target.PSObject.Properties['excluded_os_host_process_names']) `
+            "$($item.Label) console host attribution names missing"
+        Assert-True ($null -ne $doc.target.PSObject.Properties['excluded_os_host_process_count_start']) `
+            "$($item.Label) console host attribution count missing"
         $rawSamples = @($doc.samples)
         Assert-True ($rawSamples.Count -ge 2) "$($item.Label) sample count"
         $previousTimestamp = $null
