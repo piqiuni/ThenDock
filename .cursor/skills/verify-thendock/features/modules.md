@@ -118,4 +118,3 @@ must be exercised separately.
 Do not mark the real rows as PASS from synthetic unit tests. The measurement
 script validates inputs before toggling and must restore the prior configuration
 even after a failed phase.
-
