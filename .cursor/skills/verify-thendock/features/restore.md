@@ -14,7 +14,10 @@ targets in fresh temporary state.
   already-confirmed plan cannot be replayed.
 - `browser`: Chrome and Edge remain separate; matching browser/profile/window is
   required, existing tabs/windows are reused before launching, positions adapt
-  to current displays and an inspector failure never claims verification.
+  to current displays and an inspector failure never claims verification. A
+  recorded absolute `user_data_dir` may bind a launch to an isolated browser
+  profile root; relative/control-character paths are rejected and the path is
+  not repeated in the human-readable proposed action.
 - `vscode`: workspace, workspace file, files, profile and editor positions are
   preserved; matching windows/files are reused; missing or removed files are
   skipped and a later failure is verified before claiming success.
@@ -62,7 +65,8 @@ profile supplies explicit authorization and observed evidence.
 ## Recorded results
 
 - `PASS` (synthetic): browser and VS Code engine tests cover identity, reuse,
-  position, version changes, removed targets and confirmation replay.
+  position, version changes, removed targets, isolated browser profile roots
+  and confirmation replay.
 - `PASS` (synthetic): Office engine tests confirm Word/Excel/PowerPoint once,
   preserve position requests, reject replays and skip a target removed after
   preview.
