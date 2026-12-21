@@ -34,6 +34,9 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Local OCR](ocr.md): default-off Windows.Media.Ocr, masked evidence
   eligibility, English/Chinese synthetic fixtures, progress/cancel/restart,
   missing-language degradation and deletion/expiry cleanup.
+- [Alpha release gates](release-gates.md): candidate-bound five-scenario 8-hour
+  resource gate, classified monthly storage projection, clean Windows 11
+  evidence aggregation and synthetic-only negative fixture tests.
 
 Record PASS, FAIL, BLOCKED, SKIPPED or NOT_IMPLEMENTED per path. Missing required
 fixture data fails the journey; document it in Gotchas. A blocked environment

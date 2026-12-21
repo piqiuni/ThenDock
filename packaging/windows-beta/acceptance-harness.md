@@ -1,6 +1,6 @@
 # ThenDock Beta Windows 实测采集与验收工具
 
-状态日期：2026-12-20
+状态日期：2026-12-21
 
 本目录新增的 PowerShell 7 工具用于真实采集、脱敏转换与被动验收检查。工具存在和短时冒烟通过只证明脚本逻辑可运行；**真实 ThenDock 长时运行、连续 8 小时、真实多屏/办公与干净 Windows 11 安装均未在本轮实测，仍不得标记为达标**。
 
@@ -55,6 +55,89 @@ cargo run --locked -p thendock-resource --bin thendock-resource-report -- `
 
 转换器还支持 `-OfficeHoursPerDay`、`-WorkdaysPerMonth` 与安全 ASCII 标签 `-ReportTitle`，用于月增外推和报告元数据。
 
+## Alpha 五场景 8 小时发布门禁
+
+`scripts/check-windows-beta-release.ps1` 是严格候选门禁，不复用单文件转换器对
+`display_config` 相等的假设。它要求同一候选包的以下五份独立测量，每份都至少
+28800 秒：无采集关键基线（`Stage=Baseline`）、`single_screen`、`dual_screen`、
+`rapid_window_switch` 和 `eight_hour_office`。
+
+先构建并验证候选 ZIP；验证器输出可保存为门禁输入：
+
+```powershell
+$build = pwsh -NoProfile -File scripts/build-windows-beta.ps1 | ConvertFrom-Json
+$zip = $build.archive
+$candidateSha = $build.sha256
+$revision = $build.git_commit
+pwsh -NoProfile -File scripts/verify-windows-beta-package.ps1 `
+  -ZipPath $zip -ExpectedGitCommit $revision -ExpectedConfiguration Release |
+  Set-Content -LiteralPath dist\package-verification.json -Encoding utf8
+```
+
+为已批准专用环境生成一次安全标签的模块配置摘要并保存原始标准 JSON 的内部
+受控副本；只把 SHA-256 写入测量文件：
+
+```powershell
+$dataDir = '<isolated-temporary-data-dir>'
+$exe = '<built-or-extracted-thendock.exe>'
+& $exe --data-dir $dataDir modules --json |
+  Set-Content -LiteralPath dist\modules-unmeasured.json -Encoding utf8
+$moduleSha = (Get-FileHash -LiteralPath dist\modules-unmeasured.json -Algorithm SHA256).Hash.ToLowerInvariant()
+```
+
+每个 8 小时窗口共享相同 `-AuthorizedDedicatedEnvironment`、`-CampaignId`、
+`-CandidateSha256`、`-CandidateRevision`、`-DeviceAlias` 与
+`-ModuleConfigurationSha256`。例如连续办公阶段：
+
+```powershell
+pwsh -NoProfile -File scripts/measure-windows-beta.ps1 `
+  -Stage Collection -ProcessId 1234 -DurationSeconds 28800 `
+  -SampleIntervalSeconds 60 -ScenarioKind eight_hour_office `
+  -ScenarioName office_8h_continuous -Policy balanced `
+  -OutputPath dist\office-8h.json `
+  -AuthorizedDedicatedEnvironment `
+  -CampaignId alpha12-lab-01 -CandidateSha256 $candidateSha `
+  -CandidateRevision $revision -DeviceAlias approved-lab-device-01 `
+  -ModuleConfigurationSha256 $moduleSha
+```
+
+其余三次 Collection 把 `ScenarioKind`/`ScenarioName` 改为相应的
+`single_screen`、`dual_screen`、`rapid_window_switch`；无采集关键基线使用
+`-Stage Baseline -ScenarioKind idle -ScenarioName baseline_no_collection`。不得缩短
+任何一段，也不得把同一份数据改标签重复使用。
+
+连续办公窗口开始与结束前后，分别对隔离数据目录及已配置的备份目标做只读字节
+计数，把窗口内增量写入从
+`packaging/windows-beta/storage-accounting-template.json` 派生的文件。`images_bytes`
+来自加密 blob，`index_bytes`/`metadata_bytes` 来自 SQLite、WAL 与派生索引，
+`backup_bytes` 来自已配置备份目标，`other_bytes` 明示剩余项。文件中的起止时间
+必须与 office 测量首尾样本完全相同；`office_hours_per_day` 与
+`workdays_per_month` 是线性外推依据，模板默认 8 小时、22 个工作日。
+
+在已授权且五份完整测量与分类账齐备后运行：
+
+```powershell
+pwsh -NoProfile -File scripts/check-windows-beta-release.ps1 `
+  -CandidateZipPath $zip -CandidateVerificationPath dist\package-verification.json `
+  -BaselinePath dist\baseline-8h.json `
+  -RunPath @('dist\single-8h.json','dist\dual-8h.json','dist\rapid-8h.json','dist\office-8h.json') `
+  -StorageAccountingPath dist\storage-accounting.json `
+  -OutputPath dist\release-gate.json -MarkdownPath dist\release-gate.md `
+  -AuthorizedDedicatedEnvironment
+```
+
+门禁从原始样本重新计算内存峰值、归一化 CPU/GPU 均值、提交趋势与写盘，不信任
+摘要中的汇总值。后台进程树私有工作集峰值须 ≤200 MB；无采集基线 CPU 均值须
+≤0.1%，四个采集场景须 ≤1%；上下文的 GPU Engine 利用率代理均值须 ≤1%；分类
+月增合计须 ≤5,000,000,000 字节。没有 GPU 覆盖、未知必填指标、样本间隔超限、
+候选/设备/模块/策略不一致都失败。退出码：`0` 真正授权通过，`3` 证据失败，
+`4` 未授权而阻塞，`2` 输入无效。
+
+`scripts/test-windows-beta-release-gates.ps1` 只生成 `data_origin=synthetic_fixture`
+的短测量记录验证正反例，必须得到 `SYNTHETIC_PASS` 且
+`real_acceptance_claimed=false`；它不能作为候选包实测证据。真实模式没有
+`-AuthorizedDedicatedEnvironment` 时只写 `BLOCKED`，不会读取或汇总场景。
+
 短时冒烟只运行合成进程并调用现有报告 CLI：
 
 ```powershell
@@ -87,7 +170,7 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
 
 ## 原始 JSON 字段
 
-顶层包含 `schema_version`、`kind`、`data_origin: automated_harness`、`stage`、`scenario`、`policy`、`status`、`requested_duration_seconds`、`sample_interval_seconds`、`wall_duration_seconds`、`measured_span_seconds`、`timing_complete`、`max_sample_gap_seconds`、`max_sample_jitter_ms`、`target`、`environment`、`summary`、`samples`、`limitations`。
+顶层包含 `schema_version`、`kind`、`data_origin: automated_harness`、`authorized_dedicated_environment`、`campaign`、`stage`、`scenario`、`policy`、`status`、`requested_duration_seconds`、`sample_interval_seconds`、`wall_duration_seconds`、`measured_span_seconds`、`timing_complete`、`max_sample_gap_seconds`、`max_sample_jitter_ms`、`target`、`environment`、`summary`、`samples`、`limitations`。`campaign` 在使用发布门禁时包含同一 `authorization_campaign_id`、`candidate_sha256`、`candidate_revision`、`device_alias` 与 `module_configuration_sha256`；只提供部分字段或未带显式授权开关会在采集前被拒绝。
 
 每个样本字段：
 
@@ -153,3 +236,31 @@ pwsh -NoProfile -File scripts/check-windows11-beta-acceptance.ps1 `
 ```
 
 所有检查输出都固定 `clean_windows11_acceptance_claimed=false` 与 `manual_attestation_required=true`，未提供参数或不能验证时返回 `unmeasured`/`unknown`，不会把当前机器宣称为干净环境。退出码：`0` 自动检查通过；`3` 检查失败；`4` 未知或未实测；`2` 路径/输入无效。
+
+### 干净 Windows 11 最终门禁
+
+`scripts/check-windows11-clean-release.ps1`只被动校验证据，不运行安装器或卸载器。
+获准的专用环境先使用相同 campaign 参数调用现有 `check-windows11-beta-acceptance.ps1`，
+并把这些结果保存到同一证据目录：`preflight.json`、
+`installer-integrity.json`、`process-running.json`、`process-stopped.json` 和
+`post-uninstall.json`。每份必须带相同的 Campaign、候选 SHA/revision、设备别名
+和模块配置 SHA。
+
+人工按 `clean-windows11-acceptance-checklist.md` 完成安装、首次启动/授权、
+升级或迁移、真实应用选择性重开、正常退出、卸载、用户数据处置与残留检查后，
+从 `manual-clean-attestation-template.json` 派生
+`manual-attestation.json`。只记录脱敏布尔结果、PASS 状态、公开哈希和安全标签；
+不写用户名、主机名、机器标识、原始路径、屏幕、凭据或私有记录。
+
+```powershell
+pwsh -NoProfile -File scripts/check-windows11-clean-release.ps1 `
+  -CandidateZipPath $zip -CandidateVerificationPath dist\package-verification.json `
+  -EvidenceDirectory dist\clean-evidence -InstallerPath C:\isolated\ThenDock-Setup.exe `
+  -ExpectedInstallerSha256 '<approved-64-hex-sha256>' `
+  -OutputPath dist\clean-release-gate.json -MarkdownPath dist\clean-release-gate.md `
+  -AuthorizedDedicatedEnvironment
+```
+
+当前交付只有便携 ZIP，没有安装器；在获得真实安装器与专用干净镜像前，该门禁必须
+输出 `BLOCKED`（`installer_missing` 或未授权），退出码 `4`。便携 ZIP 可以按
+Beta README 解压使用，但不能替代安装、升级迁移、卸载和用户数据处置验收。

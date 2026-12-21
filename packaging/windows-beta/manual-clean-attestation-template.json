@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "kind": "thendock.windows11_manual_acceptance_attestation",
+  "data_origin": "UNMEASURED",
+  "campaign": {
+    "authorization_campaign_id": "UNMEASURED",
+    "candidate_sha256": "UNMEASURED",
+    "candidate_revision": "UNMEASURED",
+    "device_alias": "UNMEASURED",
+    "module_configuration_sha256": "UNMEASURED"
+  },
+  "installer_sha256": "UNMEASURED",
+  "pristine_windows11_image": false,
+  "installer_execution": "UNMEASURED",
+  "first_launch": "UNMEASURED",
+  "upgrade_migration": "UNMEASURED",
+  "selective_restore": "UNMEASURED",
+  "graceful_exit": "UNMEASURED",
+  "uninstall": "UNMEASURED",
+  "post_uninstall_residue": "UNMEASURED",
+  "user_data_disposition": {
+    "mode": "UNMEASURED",
+    "status": "UNMEASURED",
+    "verified": false
+  },
+  "evidence_complete": false,
+  "notes": "Template only. Fill only after a separately authorized clean Windows 11 run. Use safe evidence references or hashes, never usernames, hostnames, machine identifiers, raw paths, credentials or private records."
+}

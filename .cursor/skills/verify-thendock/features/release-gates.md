@@ -1,0 +1,71 @@
+# Alpha release gates
+
+Validate whether a Windows Beta candidate has enough evidence to enter release
+review. These gates never collect a desktop, run an installer, uninstall a
+product or delete user data.
+
+## Sub-features
+
+- `candidate-binding`, `five-eight-hour-scenarios`, `environment-identity`,
+  `memory-budget`, `cpu-budget`, `gpu-budget`, `monthly-storage-projection`.
+- `installer-required`, `clean-windows11-stage-evidence`,
+  `manual-attestation`, `user-data-disposition`.
+- `authorization-gate`, `synthetic-fixture-isolation`, `sanitized-report`.
+
+## Resource gate
+
+`scripts/check-windows-beta-release.ps1` requires one baseline and all four
+collection kinds: `single_screen`, `dual_screen`, `rapid_window_switch`,
+`eight_hour_office`. Every scenario must span at least 28800 measured seconds.
+The candidate ZIP hash, Git revision, campaign id, safe device alias and module
+configuration SHA-256 must match in every measurement.
+
+The gate reads raw samples and independently computes:
+
+- peak process-tree private working set <=200 MB;
+- normalized baseline CPU mean <=0.1% and collection CPU mean <=1%;
+- matching GPU Engine utilization-sum proxy mean <=1% with complete coverage;
+- classified monthly projection from the measured office span <=5,000,000,000
+  bytes, with image, index, metadata, backup and other categories.
+
+An authorized real run requires `-AuthorizedDedicatedEnvironment`. Without it,
+the script writes `BLOCKED` and exits 4. Missing/short/mismatched evidence or a
+budget failure writes `FAIL` and exits 3. Synthetic fixture tests can produce
+only `SYNTHETIC_PASS` with `real_acceptance_claimed=false`.
+
+## Clean Windows 11 gate
+
+`scripts/check-windows11-clean-release.ps1` requires a real installer hash and
+five passive stage documents plus a complete manual attestation for pristine
+image, installation, first launch, upgrade/migration, selective restore,
+graceful exit, uninstall, user-data disposition and residue checks.
+
+The current deliverable is a portable ZIP without an installer, and no
+authorized clean Windows 11 environment has been supplied. The real result is
+therefore `BLOCKED` (`installer_missing` or authorization required), not PASS.
+
+## Synthetic tests
+
+```powershell
+pwsh -NoProfile -File scripts/test-windows-beta-release-gates.ps1
+```
+
+All fixtures are written under a private temporary directory and carry
+`data_origin=synthetic_fixture`. The suite covers a positive contract case and
+negative cases for short/missing scenarios, candidate/device/module mismatch,
+memory and storage budget failures, unauthorized measurements, partial
+measurement context, missing installer, bad installer hash, clean-stage
+identity mismatch and invalid manual evidence.
+
+## Status
+
+| Path | Status | Scope |
+|---|---|---|
+| Five-scenario candidate-bound resource gate | `SYNTHETIC_PASS` | Temporary synthetic fixtures only; real 8-hour evidence absent |
+| 200 MB / CPU / GPU / classified monthly storage gate | `SYNTHETIC_PASS` | Raw-sample computation and negative fixtures; no hardware claim |
+| Clean Windows 11 aggregate gate | `SYNTHETIC_PASS` | Synthetic contract fixtures only; real clean-machine gate `BLOCKED` |
+| Real five-scenario campaign and clean Windows 11 run | `BLOCKED` | Requires explicit dedicated-environment authorization; not run by this task |
+
+Do not publish the temporary fixture reports as hardware or clean-machine
+evidence. A final report must contain only safe labels, hashes, aggregate
+metrics and explicitly preserved limitations.

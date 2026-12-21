@@ -10,7 +10,13 @@ param(
     [string]$ProcessName = '',
     [string]$ExecutablePath = '',
     [string]$InstallDirectory = '',
-    [string]$ProductDisplayName = ''
+    [string]$ProductDisplayName = '',
+    [switch]$AuthorizedDedicatedEnvironment,
+    [string]$CampaignId = '',
+    [string]$CandidateSha256 = '',
+    [string]$CandidateRevision = '',
+    [string]$DeviceAlias = '',
+    [string]$ModuleConfigurationSha256 = ''
 )
 
 Set-StrictMode -Version Latest
@@ -25,6 +31,18 @@ try {
 }
 if (-not $IsWindows) {
     [Console]::Error.WriteLine('error: Windows 11 acceptance checks require Windows.')
+    exit 2
+}
+try {
+    $campaignContext = New-WindowsBetaCampaignContext `
+        -CampaignId $CampaignId `
+        -CandidateSha256 $CandidateSha256 `
+        -CandidateRevision $CandidateRevision `
+        -DeviceAlias $DeviceAlias `
+        -ModuleConfigurationSha256 $ModuleConfigurationSha256 `
+        -AuthorizedDedicatedEnvironment:$AuthorizedDedicatedEnvironment
+} catch {
+    [Console]::Error.WriteLine("error: invalid campaign context: $($_.Exception.Message)")
     exit 2
 }
 
@@ -367,6 +385,8 @@ $document = [ordered]@{
     schema_version = 1
     kind = 'thendock.windows11_clean_acceptance_check'
     data_origin = 'automated_harness'
+    authorized_dedicated_environment = [bool]$AuthorizedDedicatedEnvironment
+    campaign = $campaignContext
     stage = $Stage
     status = $overallStatus
     observed_at_utc = [DateTime]::UtcNow.ToString('o')

@@ -23,3 +23,17 @@
 worker 线程退出、已加载语言引擎缓存清空（合成标签 1 → 0），以及避免在后台
 整机预算中计入这些峰值。该生命周期计数不是 RSS、CPU 或八小时场景的实测替代。
 入口见[本地 OCR 功能地图](.cursor/skills/verify-thendock/features/ocr.md)。
+
+## Alpha 候选包门禁
+
+`scripts/check-windows-beta-release.ps1` 只接受同一候选 ZIP SHA-256、Git revision、
+campaign、脱敏设备别名和模块配置 SHA-256 下的五份完整测量：无采集基线、单屏、
+双屏、快速切窗、连续办公。五份都必须有至少 28800 秒实测跨度、完整定时与必填
+指标，并共享相同 Windows 构建、硬件、资源策略、采样间隔和进程组。缺样、短跑、
+哈希或设备/模块不一致、CPU/内存/GPU 越界都会非零失败。
+
+月增预算按连续办公实测跨度线性外推，必须提供图像、索引、元数据、备份和其他字节
+分项及办公小时数/月工作日依据；报告同时保留外推公式输入。真实运行必须显式授权
+专用环境；合成夹具只能得到 `SYNTHETIC_PASS`，`real_acceptance_claimed` 永远为
+`false`。工具与证据格式见
+[`acceptance-harness.md`](../packaging/windows-beta/acceptance-harness.md)。
