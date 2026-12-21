@@ -12,7 +12,10 @@ use super::matchutil::{
     device_matches, in_time_range, intervals_overlap, normalize_filter_key,
     observation_matches_delete, snapshot_matches_delete, validate_time_range,
 };
-use super::{db_error, delete_record, get_record, scan_records};
+use super::{
+    db_error, delete_ocr_index_record, delete_record, get_record, ocr_index_is_eligible,
+    scan_records,
+};
 
 pub(super) fn delete(
     connection: &mut Connection,
@@ -63,8 +66,11 @@ pub(super) fn delete(
         report.snapshots += delete_record::<WorkspaceSnapshot>(&transaction, cipher, &id)?;
     }
     let mut removed_blobs = BTreeSet::new();
-    for (id, blob_id, has_derived_ocr) in visuals {
+    for (id, blob_id, has_derived_ocr, _eligible) in visuals {
         let deleted = delete_record::<VisualEvidence>(&transaction, cipher, &id)?;
+        if deleted > 0 {
+            delete_ocr_index_record(&transaction, cipher, &id)?;
+        }
         report.visual_evidence += deleted;
         if deleted > 0 {
             if has_derived_ocr {
@@ -127,7 +133,7 @@ fn select_visuals(
     filter: &DeleteFilter,
     app_key: Option<&str>,
     website_key: Option<&str>,
-) -> CoreResult<Vec<(String, String, bool)>> {
+) -> CoreResult<Vec<(String, String, bool, bool)>> {
     let mut selected = Vec::new();
     scan_records::<VisualEvidence, _>(connection, cipher, |evidence| {
         if !in_time_range(evidence.captured_at, filter.from, filter.to)
@@ -140,11 +146,32 @@ fn select_visuals(
                 .ocr_text
                 .as_deref()
                 .is_some_and(|text| !text.trim().is_empty());
-            selected.push((evidence.id, evidence.blob_id, has_derived_ocr));
+            let eligible = ocr_index_is_eligible(connection, cipher, &evidence.id)?;
+            selected.push((evidence.id, evidence.blob_id, has_derived_ocr, eligible));
         }
         Ok(true)
     })?;
     Ok(selected)
+}
+
+pub(super) fn matching_eligible_ocr_ids(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    filter: &DeleteFilter,
+) -> CoreResult<Vec<String>> {
+    validate_time_range(filter.from, filter.to)?;
+    let app_key = filter.app.as_deref().and_then(normalize_filter_key);
+    let website_key = filter.website.as_deref().and_then(normalize_filter_key);
+    Ok(select_visuals(
+        connection,
+        cipher,
+        filter,
+        app_key.as_deref(),
+        website_key.as_deref(),
+    )?
+    .into_iter()
+    .filter_map(|(id, _blob_id, _is_derived, eligible)| eligible.then_some(id))
+    .collect())
 }
 
 fn evidence_matches_delete(

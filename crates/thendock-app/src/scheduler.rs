@@ -254,6 +254,7 @@ impl ConsentSource for EncryptedRecordingConsentStore {
 pub type ActivityFactory =
     Arc<dyn Fn() -> Result<Box<dyn SchedulerActivity>, String> + Send + Sync>;
 pub type CaptureFactory = Arc<dyn Fn() -> Result<Box<dyn SchedulerCapture>, String> + Send + Sync>;
+pub type ModuleStateObserver = Arc<dyn Fn(&ModuleStateSnapshot) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RuntimeSchedulerHooks {
@@ -263,6 +264,7 @@ pub struct RuntimeSchedulerHooks {
     pub context: Arc<dyn CaptureContextProvider>,
     pub consent_source: Option<Arc<dyn ConsentSource>>,
     pub module_source: Option<Arc<dyn ModuleStateSource>>,
+    pub module_observer: Option<ModuleStateObserver>,
 }
 
 impl RuntimeSchedulerHooks {
@@ -279,6 +281,7 @@ impl RuntimeSchedulerHooks {
             context,
             consent_source: None,
             module_source: None,
+            module_observer: None,
         }
     }
 
@@ -289,6 +292,11 @@ impl RuntimeSchedulerHooks {
 
     pub fn with_module_source(mut self, module_source: Arc<dyn ModuleStateSource>) -> Self {
         self.module_source = Some(module_source);
+        self
+    }
+
+    pub fn with_module_observer(mut self, observer: ModuleStateObserver) -> Self {
+        self.module_observer = Some(observer);
         self
     }
 }
@@ -588,6 +596,12 @@ fn run_worker(
             .module_source
             .as_ref()
             .map(|source| source.snapshot());
+        if let (Some(state), Some(observer)) = (
+            module_state.as_ref(),
+            context.hooks.module_observer.as_ref(),
+        ) {
+            observer(state);
+        }
         let activity_enabled = module_enabled(module_state.as_ref(), ResourceModule::Activity);
         let capture_enabled = module_enabled(module_state.as_ref(), ResourceModule::ScreenCapture);
         sync_module_switches(&context, &mut live, activity_enabled, capture_enabled, now);
@@ -2062,6 +2076,16 @@ mod tests {
         let now = t0();
         let scene = retention_scene(now);
         runtime.store().import_scene(&scene).expect("import scene");
+        for evidence in &scene.visual_evidence {
+            runtime
+                .store()
+                .mark_ocr_eligible_for_test(&evidence.id)
+                .expect("mark synthetic captured evidence OCR eligible");
+            runtime
+                .store()
+                .ocr_write_text(&evidence.id, &format!("derived-{}", evidence.id))
+                .expect("write synthetic derived OCR");
+        }
         for blob_id in [
             "blob-old",
             "blob-old-thumb",

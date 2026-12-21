@@ -25,6 +25,7 @@ use crate::capture;
 use crate::config::AppConfig;
 use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::grants::EncryptedRunMarkerStore;
+use crate::ocr::ProductionOcrService;
 use crate::scheduler::{
     ActivityFactory, CaptureContextProvider, CaptureFactory, ConsentSource, RuntimeScheduler,
     RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks, SchedulerActivity,
@@ -306,13 +307,23 @@ impl SchedulerActivity for CollectedActivity {
 
 struct RuntimeCaptureTask {
     engine: Option<CaptureEngine>,
+    ocr: Arc<ProductionOcrService>,
 }
 
 impl RuntimeCaptureTask {
-    fn new(engine: CaptureEngine) -> Self {
+    fn new(engine: CaptureEngine, ocr: Arc<ProductionOcrService>) -> Self {
         Self {
             engine: Some(engine),
+            ocr,
         }
+    }
+}
+
+struct OcrForegroundGuard<'a>(&'a ProductionOcrService);
+
+impl Drop for OcrForegroundGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_foreground_busy(false);
     }
 }
 
@@ -327,6 +338,8 @@ impl SchedulerCapture for RuntimeCaptureTask {
     }
 
     fn tick(&mut self, context: &CaptureContext) -> Result<CaptureOutcome, String> {
+        self.ocr.set_foreground_busy(true);
+        let _guard = OcrForegroundGuard(&self.ocr);
         self.engine
             .as_mut()
             .ok_or_else(|| "capture engine is stopped".to_owned())?
@@ -497,6 +510,7 @@ pub(crate) struct ProductionRuntimeDependencies {
     pub recording: Arc<RecordingController>,
     pub consent_store: Arc<EncryptedRecordingConsentStore>,
     pub modules: Arc<crate::modules::ModuleController>,
+    pub ocr: Arc<ProductionOcrService>,
     pub policy: Arc<RwLock<ExclusionPolicy>>,
     pub lifecycle: Arc<LifecycleService>,
     pub markers: Arc<EncryptedRunMarkerStore>,
@@ -513,6 +527,7 @@ pub(crate) fn build_production_scheduler(
         recording,
         consent_store,
         modules,
+        ocr,
         policy,
         lifecycle,
         markers,
@@ -573,6 +588,7 @@ pub(crate) fn build_production_scheduler(
     let capture_blobs: Arc<dyn BlobStore> = blobs.clone();
     let capture_recording = recording.clone();
     let capture_policy = policy;
+    let capture_ocr = ocr.clone();
     let capture_factory: CaptureFactory = Arc::new(move || {
         let engine = capture::build_capture_engine(
             capture_device_id.clone(),
@@ -583,7 +599,10 @@ pub(crate) fn build_production_scheduler(
             capture_policy.clone(),
         )
         .map_err(|error| error.to_string())?;
-        Ok(Box::new(RuntimeCaptureTask::new(engine)) as Box<dyn SchedulerCapture>)
+        Ok(
+            Box::new(RuntimeCaptureTask::new(engine, capture_ocr.clone()))
+                as Box<dyn SchedulerCapture>,
+        )
     });
     let context = Arc::new(RuntimeCaptureContextProvider::new(
         inventory,
@@ -593,6 +612,10 @@ pub(crate) fn build_production_scheduler(
     let retention = Arc::new(StoreLifecycleRetention::new(store, blobs, lifecycle));
     let consent_source: Arc<dyn ConsentSource> = consent_store;
     let module_source: Arc<dyn ModuleStateSource> = modules;
+    let ocr_for_modules = ocr;
+    let module_observer: crate::scheduler::ModuleStateObserver = Arc::new(move |_state| {
+        let _ = ocr_for_modules.sync_module_availability();
+    });
     RuntimeScheduler::new(
         RuntimeSchedulerConfig {
             capture_tick_interval: Duration::from_secs(config.capture_tick_interval_secs),
@@ -603,7 +626,8 @@ pub(crate) fn build_production_scheduler(
         recording,
         RuntimeSchedulerHooks::new(activity_factory, capture_factory, retention, context)
             .with_consent_source(consent_source)
-            .with_module_source(module_source),
+            .with_module_source(module_source)
+            .with_module_observer(module_observer),
     )
 }
 

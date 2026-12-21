@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thendock_core::{
     BlobStore, ContextQuery, ContextResult, ContextStore, CoreError, CoreResult, DeleteFilter,
     DeleteReport, Gap, ImportReport, Observation, SearchQuery, SearchResult, StoreStats,
@@ -48,6 +48,19 @@ const V2_META_SCHEMA: &str = r#"CREATE TABLE encrypted_context_meta (
 
 const V2_KIND_INDEX_SCHEMA: &str =
     "CREATE INDEX encrypted_context_records_kind_idx ON encrypted_context_records(kind);";
+const OCR_INDEX_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS encrypted_ocr_index (
+    object_key BLOB PRIMARY KEY NOT NULL CHECK(length(object_key) = 32),
+    envelope BLOB NOT NULL
+) WITHOUT ROWID;"#;
+const OCR_INDEX_AAD_DOMAIN: &[u8] = b"thendock:ocr-index:v1:";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct OcrIndexRecord {
+    pub(super) evidence_id: String,
+    pub(super) content_hash: String,
+    pub(super) original_ocr_text: Option<String>,
+    pub(super) derived: bool,
+}
 
 pub struct EncryptedSqliteContextStore {
     path: PathBuf,
@@ -185,8 +198,20 @@ fn initialize_schema(
         &["kind", "object_key", "envelope"],
     )?;
     ensure_table_columns(connection, "encrypted_context_meta", &["name", "value"])?;
+    initialize_ocr_index_schema(connection)?;
     verify_key_check(connection, cipher)?;
     Ok(())
+}
+
+fn initialize_ocr_index_schema(connection: &Connection) -> CoreResult<()> {
+    connection
+        .execute_batch(OCR_INDEX_SCHEMA)
+        .map_err(db_error)?;
+    ensure_table_columns(
+        connection,
+        "encrypted_ocr_index",
+        &["object_key", "envelope"],
+    )
 }
 
 fn ensure_table_columns(connection: &Connection, table: &str, expected: &[&str]) -> CoreResult<()> {
@@ -344,6 +369,27 @@ fn cipher_for(keys: &dyn KeyProvider) -> CoreResult<FieldCipher> {
 }
 
 impl EncryptedSqliteContextStore {
+    pub fn insert_captured_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<bool> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let inserted = insert_record::<VisualEvidence>(&transaction, &cipher, evidence)?;
+        if inserted && evidence.duplicate_of.is_none() {
+            put_ocr_index_record(
+                &transaction,
+                &cipher,
+                &OcrIndexRecord {
+                    evidence_id: evidence.id.clone(),
+                    content_hash: evidence.content_hash.clone(),
+                    original_ocr_text: evidence.ocr_text.clone(),
+                    derived: false,
+                },
+            )?;
+        }
+        transaction.commit().map_err(db_error)?;
+        Ok(inserted)
+    }
+
     pub fn all_visual_evidence(&self) -> CoreResult<Vec<VisualEvidence>> {
         let cipher = self.cipher()?;
         let state = self.lock_state()?;
@@ -354,6 +400,200 @@ impl EncryptedSqliteContextStore {
         })?;
         evidence.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(evidence)
+    }
+
+    pub fn ocr_eligible_evidence(&self) -> CoreResult<Vec<VisualEvidence>> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let index = load_ocr_index(&state.connection, &cipher)?;
+        let mut evidence = Vec::new();
+        scan_records::<VisualEvidence, _>(&state.connection, &cipher, |item| {
+            if index
+                .get(&item.id)
+                .is_some_and(|record| record.content_hash == item.content_hash)
+            {
+                evidence.push(item);
+            }
+            Ok(true)
+        })?;
+        evidence.sort_by(|left, right| {
+            right
+                .captured_at
+                .cmp(&left.captured_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(evidence)
+    }
+
+    pub fn ocr_derived_ids(&self) -> CoreResult<Vec<String>> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let index = load_ocr_index(&state.connection, &cipher)?;
+        let mut derived = Vec::new();
+        scan_records::<VisualEvidence, _>(&state.connection, &cipher, |item| {
+            if index
+                .get(&item.id)
+                .is_some_and(|record| record.derived && record.content_hash == item.content_hash)
+            {
+                derived.push(item.id);
+            }
+            Ok(true)
+        })?;
+        derived.sort();
+        Ok(derived)
+    }
+
+    pub fn ocr_eligible_evidence_by_id(
+        &self,
+        evidence_id: &str,
+    ) -> CoreResult<Option<VisualEvidence>> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let Some(evidence) = get_record::<VisualEvidence>(&state.connection, &cipher, evidence_id)?
+        else {
+            return Ok(None);
+        };
+        let eligible = get_ocr_index_record(&state.connection, &cipher, evidence_id)?
+            .is_some_and(|record| record.content_hash == evidence.content_hash);
+        Ok(eligible.then_some(evidence))
+    }
+
+    pub fn ocr_read_image(&self, evidence_id: &str) -> CoreResult<Vec<u8>> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let evidence = get_record::<VisualEvidence>(&state.connection, &cipher, evidence_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("visual evidence `{evidence_id}`")))?;
+        let record = get_ocr_index_record(&state.connection, &cipher, evidence_id)?
+            .filter(|record| record.content_hash == evidence.content_hash)
+            .ok_or_else(|| {
+                CoreError::PermissionDenied(
+                    "visual evidence is not eligible for local OCR".to_owned(),
+                )
+            })?;
+        let _ = record;
+        let blobs = self.blobs.clone().ok_or_else(|| {
+            CoreError::Unavailable("encrypted blob store is not configured".into())
+        })?;
+        drop(state);
+        blobs.get(&evidence.blob_id)
+    }
+
+    pub fn ocr_write_text(&self, evidence_id: &str, text: &str) -> CoreResult<bool> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let Some(mut evidence) = get_record::<VisualEvidence>(&transaction, &cipher, evidence_id)?
+        else {
+            return Ok(false);
+        };
+        let Some(mut record) = get_ocr_index_record(&transaction, &cipher, evidence_id)? else {
+            return Ok(false);
+        };
+        if record.content_hash != evidence.content_hash {
+            return Ok(false);
+        }
+        if !record.derived {
+            record.original_ocr_text = evidence.ocr_text.clone();
+        }
+        evidence.ocr_text = Some(text.to_owned());
+        upsert_record(&transaction, &cipher, &evidence)?;
+        record.derived = true;
+        put_ocr_index_record(&transaction, &cipher, &record)?;
+        transaction.commit().map_err(db_error)?;
+        Ok(true)
+    }
+
+    pub fn ocr_clear_derived_text(&self, evidence_id: &str) -> CoreResult<bool> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let Some(mut record) = get_ocr_index_record(&transaction, &cipher, evidence_id)? else {
+            return Ok(false);
+        };
+        let cleared = record.derived;
+        if let Some(mut evidence) =
+            get_record::<VisualEvidence>(&transaction, &cipher, evidence_id)?
+        {
+            if record.content_hash == evidence.content_hash && record.derived {
+                evidence.ocr_text = record.original_ocr_text.clone();
+                upsert_record(&transaction, &cipher, &evidence)?;
+            }
+            record.derived = false;
+            put_ocr_index_record(&transaction, &cipher, &record)?;
+        } else {
+            delete_ocr_index_record(&transaction, &cipher, evidence_id)?;
+        }
+        transaction.commit().map_err(db_error)?;
+        Ok(cleared)
+    }
+
+    pub fn ocr_clear_all_derived_text(&self) -> CoreResult<usize> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let index = load_ocr_index(&transaction, &cipher)?;
+        let mut cleared = 0;
+        for (evidence_id, mut record) in index {
+            if !record.derived {
+                continue;
+            }
+            if let Some(mut evidence) =
+                get_record::<VisualEvidence>(&transaction, &cipher, &evidence_id)?
+            {
+                if record.content_hash == evidence.content_hash {
+                    evidence.ocr_text = record.original_ocr_text.clone();
+                    upsert_record(&transaction, &cipher, &evidence)?;
+                }
+                record.derived = false;
+                put_ocr_index_record(&transaction, &cipher, &record)?;
+            } else {
+                delete_ocr_index_record(&transaction, &cipher, &evidence_id)?;
+            }
+            cleared += 1;
+        }
+        transaction.commit().map_err(db_error)?;
+        Ok(cleared)
+    }
+
+    pub fn ocr_matching_eligible_ids(&self, filter: &DeleteFilter) -> CoreResult<Vec<String>> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        delete::matching_eligible_ocr_ids(&state.connection, &cipher, filter)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ocr_index_row_count(&self) -> CoreResult<usize> {
+        let state = self.lock_state()?;
+        let count: i64 = state
+            .connection
+            .query_row("SELECT COUNT(*) FROM encrypted_ocr_index", [], |row| {
+                row.get(0)
+            })
+            .map_err(db_error)?;
+        usize::try_from(count).map_err(|_| CoreError::Storage("invalid OCR index row count".into()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_ocr_eligible_for_test(&self, evidence_id: &str) -> CoreResult<()> {
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let evidence = get_record::<VisualEvidence>(&transaction, &cipher, evidence_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("visual evidence `{evidence_id}`")))?;
+        if get_ocr_index_record(&transaction, &cipher, evidence_id)?.is_none() {
+            put_ocr_index_record(
+                &transaction,
+                &cipher,
+                &OcrIndexRecord {
+                    evidence_id: evidence_id.to_owned(),
+                    content_hash: evidence.content_hash,
+                    original_ocr_text: evidence.ocr_text,
+                    derived: false,
+                },
+            )?;
+        }
+        transaction.commit().map_err(db_error)?;
+        Ok(())
     }
 
     pub fn upsert_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
@@ -369,9 +609,12 @@ impl EncryptedSqliteContextStore {
         else {
             return Ok(false);
         };
-        if delete_record::<VisualEvidence>(&state.connection, &cipher, evidence_id)? == 0 {
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        if delete_record::<VisualEvidence>(&transaction, &cipher, evidence_id)? == 0 {
             return Ok(false);
         }
+        delete_ocr_index_record(&transaction, &cipher, evidence_id)?;
+        transaction.commit().map_err(db_error)?;
         delete::cleanup_removed_blobs(
             &state.connection,
             &cipher,
@@ -386,6 +629,107 @@ impl EncryptedSqliteContextStore {
         let state = self.lock_state()?;
         upsert_record(&state.connection, &cipher, gap)
     }
+}
+
+fn ocr_object_key(cipher: &FieldCipher, evidence_id: &str) -> CoreResult<Vec<u8>> {
+    Ok(record_object_key(cipher, "ocr_index", evidence_id)?.to_vec())
+}
+
+fn ocr_aad(object_key: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(OCR_INDEX_AAD_DOMAIN.len() + object_key.len());
+    aad.extend_from_slice(OCR_INDEX_AAD_DOMAIN);
+    aad.extend_from_slice(object_key);
+    aad
+}
+
+fn get_ocr_index_record(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    evidence_id: &str,
+) -> CoreResult<Option<OcrIndexRecord>> {
+    let object_key = ocr_object_key(cipher, evidence_id)?;
+    let envelope: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT envelope FROM encrypted_ocr_index WHERE object_key = ?1",
+            [object_key.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(envelope) = envelope else {
+        return Ok(None);
+    };
+    let record: OcrIndexRecord = cipher.decrypt_json(&envelope, &ocr_aad(&object_key))?;
+    if record.evidence_id != evidence_id {
+        return Err(CoreError::Storage(
+            "OCR index record identity mismatch".into(),
+        ));
+    }
+    Ok(Some(record))
+}
+
+fn put_ocr_index_record(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    record: &OcrIndexRecord,
+) -> CoreResult<()> {
+    let object_key = ocr_object_key(cipher, &record.evidence_id)?;
+    let envelope = cipher.encrypt_json(record, &ocr_aad(&object_key))?;
+    connection
+        .execute(
+            "INSERT INTO encrypted_ocr_index (object_key, envelope) VALUES (?1, ?2)
+             ON CONFLICT(object_key) DO UPDATE SET envelope = excluded.envelope",
+            params![object_key.as_slice(), envelope.as_slice()],
+        )
+        .map_err(db_error)?;
+    Ok(())
+}
+
+fn delete_ocr_index_record(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    evidence_id: &str,
+) -> CoreResult<usize> {
+    let object_key = ocr_object_key(cipher, evidence_id)?;
+    connection
+        .execute(
+            "DELETE FROM encrypted_ocr_index WHERE object_key = ?1",
+            [object_key.as_slice()],
+        )
+        .map_err(db_error)
+}
+
+pub(super) fn ocr_index_is_eligible(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    evidence_id: &str,
+) -> CoreResult<bool> {
+    Ok(get_ocr_index_record(connection, cipher, evidence_id)?.is_some())
+}
+
+fn load_ocr_index(
+    connection: &Connection,
+    cipher: &FieldCipher,
+) -> CoreResult<std::collections::BTreeMap<String, OcrIndexRecord>> {
+    let mut statement = connection
+        .prepare("SELECT object_key, envelope FROM encrypted_ocr_index")
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(db_error)?;
+    let mut index = std::collections::BTreeMap::new();
+    for row in rows {
+        let (object_key, envelope) = row.map_err(db_error)?;
+        let record: OcrIndexRecord = cipher.decrypt_json(&envelope, &ocr_aad(&object_key))?;
+        let expected = ocr_object_key(cipher, &record.evidence_id)?;
+        if expected != object_key {
+            return Err(CoreError::Storage("OCR index record key mismatch".into()));
+        }
+        index.insert(record.evidence_id.clone(), record);
+    }
+    Ok(index)
 }
 
 fn is_record_kind(kind: &str) -> bool {

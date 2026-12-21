@@ -31,6 +31,9 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Module switches and resource release](modules.md): persisted independent
   switches, dependencies, cross-process stop/restart, OCR resource interface and
   the separately authorized Windows measurement procedure.
+- [Local OCR](ocr.md): default-off Windows.Media.Ocr, masked evidence
+  eligibility, English/Chinese synthetic fixtures, progress/cancel/restart,
+  missing-language degradation and deletion/expiry cleanup.
 
 Record PASS, FAIL, BLOCKED, SKIPPED or NOT_IMPLEMENTED per path. Missing required
 fixture data fails the journey; document it in Gotchas. A blocked environment
