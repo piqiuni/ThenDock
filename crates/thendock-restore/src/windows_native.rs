@@ -206,7 +206,7 @@ fn split_command_line(command_line: &str) -> Option<Vec<String>> {
     args
 }
 
-fn query_command_lines() -> Option<HashMap<u32, String>> {
+fn query_command_lines(process_names: &[&str]) -> Option<HashMap<u32, String>> {
     unsafe {
         let locator: IWbemLocator =
             CoCreateInstance(&WbemLocator, None::<&IUnknown>, CLSCTX_INPROC_SERVER).ok()?;
@@ -227,7 +227,7 @@ fn query_command_lines() -> Option<HashMap<u32, String>> {
         )
         .ok()?;
         let mut result = HashMap::new();
-        for name in ["chrome.exe", "msedge.exe", "Code.exe"] {
+        for name in process_names {
             let query =
                 format!("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = '{name}'");
             let enumerator = services
@@ -764,7 +764,7 @@ impl WindowsNativeOsBackend {
         if windows.is_empty() {
             return Ok(BrowserOsSnapshot::default());
         }
-        let command_lines = query_command_lines().unwrap_or_default();
+        let command_lines = query_command_lines(&[expected]).unwrap_or_default();
         let mut by_pid: HashMap<u32, usize> = HashMap::new();
         for window in &windows {
             *by_pid.entry(window.pid).or_default() += 1;
@@ -820,7 +820,7 @@ impl WindowsNativeOsBackend {
         if windows.is_empty() {
             return Ok(Vec::new());
         }
-        let command_lines = query_command_lines().unwrap_or_default();
+        let command_lines = query_command_lines(&["Code.exe"]).unwrap_or_default();
         let mut by_pid: HashMap<u32, usize> = HashMap::new();
         for window in &windows {
             *by_pid.entry(window.pid).or_default() += 1;

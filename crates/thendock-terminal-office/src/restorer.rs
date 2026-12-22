@@ -415,7 +415,7 @@ impl OfficeAutomationHost for WindowsPowerShellOfficeAutomation {
         use std::time::{Duration, Instant};
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const HELPER_TIMEOUT: Duration = Duration::from_secs(12);
+        const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 
         let powershell = windows_powershell_path().ok_or_else(|| {
             PositionRestoreError::Failed("Windows PowerShell is unavailable".into())
