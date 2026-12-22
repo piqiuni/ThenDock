@@ -13,9 +13,9 @@ use thendock_terminal_office::testing::{
     FakeAppProbe, FakeFileProbe, FakeOfficePositionRestorer, FakeProcessLauncher,
 };
 use thendock_terminal_office::{
-    build_office_observation, execute_confirmed, ExcelAdapter, FileMetadata, LaunchRequest,
-    OfficeApp, OfficeObservationSpec, OfficePosition, PowerPointAdapter, WordAdapter,
-    WordReadingPosition,
+    build_office_observation, execute_confirmed, AppInfo, ExcelAdapter, FileMetadata,
+    LaunchRequest, OfficeApp, OfficeObservationSpec, OfficePosition, OfficeSuite,
+    PowerPointAdapter, WordAdapter, WordReadingPosition,
 };
 
 struct Fixture {
@@ -95,11 +95,20 @@ fn run_engine_roundtrip(
     observation: Observation,
     expected_app: OfficeApp,
     expected_position: OfficePosition,
+    expected_suite: OfficeSuite,
+    expected_executable: PathBuf,
 ) {
     let engine = RestoreEngine::new(vec![adapter]);
-    let plan = engine.build_plan(&[observation]);
+    let plan = engine.build_plan(std::slice::from_ref(&observation));
     assert_eq!(plan.items[0].disposition, RestoreDisposition::Reopenable);
     assert!(plan.items[0].id.starts_with("restore-plan-"));
+    assert!(plan.items[0]
+        .current_state
+        .as_deref()
+        .is_some_and(|state| state.contains(expected_suite.display_name())));
+    assert!(plan.items[0]
+        .proposed_action
+        .contains(expected_suite.display_name()));
     assert_eq!(
         fixture.launcher.call_count(),
         0,
@@ -119,9 +128,17 @@ fn run_engine_roundtrip(
         "{report:?}"
     );
     assert_eq!(fixture.launcher.call_count(), 1);
+    let launches = fixture.launcher.requests();
+    assert_eq!(launches[0].program, expected_executable);
+    assert_eq!(
+        args(&launches[0]),
+        vec![expected_executable_document(&observation)]
+    );
     let requests = fixture.restorer.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].app, expected_app);
+    assert_eq!(requests[0].suite, expected_suite);
+    assert_eq!(requests[0].executable, expected_executable);
     assert_eq!(requests[0].position, expected_position);
 
     assert!(
@@ -130,6 +147,15 @@ fn run_engine_roundtrip(
     );
     assert_eq!(fixture.launcher.call_count(), 1);
     assert_eq!(fixture.restorer.requests().len(), 1);
+}
+
+fn expected_executable_document(observation: &Observation) -> String {
+    observation
+        .restore
+        .as_ref()
+        .expect("Office observation has restore target")
+        .value
+        .clone()
 }
 
 fn engine_confirmation(plan: &RestorePlan) -> RestoreConfirmation {
@@ -683,6 +709,8 @@ fn restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_i
         word_observation,
         OfficeApp::Word,
         word_position,
+        OfficeSuite::Microsoft,
+        PathBuf::from(r"C:\Fake\Office\WINWORD.EXE"),
     );
 
     let excel = Fixture::new();
@@ -722,6 +750,8 @@ fn restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_i
         excel_observation,
         OfficeApp::Excel,
         excel_position,
+        OfficeSuite::Microsoft,
+        PathBuf::from(r"C:\Fake\Office\EXCEL.EXE"),
     );
 
     let powerpoint = Fixture::new();
@@ -758,6 +788,8 @@ fn restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_i
         powerpoint_observation,
         OfficeApp::PowerPoint,
         powerpoint_position,
+        OfficeSuite::Microsoft,
+        PathBuf::from(r"C:\Fake\Office\POWERPNT.EXE"),
     );
 }
 
@@ -835,4 +867,331 @@ fn engine_cancel_and_changed_target_never_launch_after_preview() {
     assert_eq!(report.results[0].status, RestoreStatus::Skipped);
     assert_eq!(changed.launcher.call_count(), 0);
     assert!(changed.restorer.requests().is_empty());
+}
+
+#[test]
+fn wps_word_excel_and_powerpoint_launch_exact_executables_and_confirm_once() {
+    let word = Fixture::new();
+    let word_document = document_path("wps-report.docx");
+    let word_metadata = FileMetadata::file(1_024, Some(1_700_000_100_000));
+    let word_executable = PathBuf::from(r"C:\Synthetic\WPS Office\12.1.0.30323\office6\wps.exe");
+    word.files
+        .insert(word_document.clone(), word_metadata.clone());
+    word.apps.insert_installed_in_suite(
+        "word",
+        word_executable.clone(),
+        Some("12.1.0.30323"),
+        OfficeSuite::Wps,
+    );
+    word.restorer
+        .set_support(OfficeApp::Word, CapabilitySupport::Supported);
+    word.restorer.set_success(OfficeApp::Word, true);
+    let word_position = OfficePosition::Word(WordReadingPosition::page(5));
+    let word_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "wps-word",
+            "device-synthetic",
+            OfficeApp::Word,
+            word_document,
+            ts(),
+        )
+        .with_position(word_position.clone())
+        .with_file_metadata(word_metadata)
+        .with_app_version("12.1.0.30323"),
+    )
+    .unwrap();
+    run_engine_roundtrip(
+        &word,
+        Arc::new(word.word()),
+        word_observation,
+        OfficeApp::Word,
+        word_position,
+        OfficeSuite::Wps,
+        word_executable,
+    );
+
+    let excel = Fixture::new();
+    let excel_document = document_path("wps-budget.xlsx");
+    let excel_metadata = FileMetadata::file(2_048, Some(1_700_000_101_000));
+    let excel_executable = PathBuf::from(r"C:\Synthetic\WPS Office\12.1.0.30323\office6\et.exe");
+    excel
+        .files
+        .insert(excel_document.clone(), excel_metadata.clone());
+    excel.apps.insert_installed_in_suite(
+        "excel",
+        excel_executable.clone(),
+        Some("12.1.0.30323"),
+        OfficeSuite::Wps,
+    );
+    excel
+        .restorer
+        .set_support(OfficeApp::Excel, CapabilitySupport::Supported);
+    excel.restorer.set_success(OfficeApp::Excel, true);
+    let excel_position = OfficePosition::Excel {
+        sheet: "Plan".to_owned(),
+        cell: "D11".to_owned(),
+    };
+    let excel_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "wps-excel",
+            "device-synthetic",
+            OfficeApp::Excel,
+            excel_document,
+            ts(),
+        )
+        .with_position(excel_position.clone())
+        .with_file_metadata(excel_metadata)
+        .with_app_version("12.1.0.30323"),
+    )
+    .unwrap();
+    run_engine_roundtrip(
+        &excel,
+        Arc::new(excel.excel()),
+        excel_observation,
+        OfficeApp::Excel,
+        excel_position,
+        OfficeSuite::Wps,
+        excel_executable,
+    );
+
+    let powerpoint = Fixture::new();
+    let powerpoint_document = document_path("wps-deck.pptx");
+    let powerpoint_metadata = FileMetadata::file(3_072, Some(1_700_000_102_000));
+    let powerpoint_executable =
+        PathBuf::from(r"C:\Synthetic\WPS Office\12.1.0.30323\office6\wpp.exe");
+    powerpoint
+        .files
+        .insert(powerpoint_document.clone(), powerpoint_metadata.clone());
+    powerpoint.apps.insert_installed_in_suite(
+        "powerpoint",
+        powerpoint_executable.clone(),
+        Some("12.1.0.30323"),
+        OfficeSuite::Wps,
+    );
+    powerpoint
+        .restorer
+        .set_support(OfficeApp::PowerPoint, CapabilitySupport::Supported);
+    powerpoint.restorer.set_success(OfficeApp::PowerPoint, true);
+    let powerpoint_position = OfficePosition::PowerPoint { slide: 9 };
+    let powerpoint_observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "wps-powerpoint",
+            "device-synthetic",
+            OfficeApp::PowerPoint,
+            powerpoint_document,
+            ts(),
+        )
+        .with_position(powerpoint_position.clone())
+        .with_file_metadata(powerpoint_metadata)
+        .with_app_version("12.1.0.30323"),
+    )
+    .unwrap();
+    run_engine_roundtrip(
+        &powerpoint,
+        Arc::new(powerpoint.powerpoint()),
+        powerpoint_observation,
+        OfficeApp::PowerPoint,
+        powerpoint_position,
+        OfficeSuite::Wps,
+        powerpoint_executable,
+    );
+}
+
+#[test]
+fn wps_position_readback_is_required_before_claiming_location_success() {
+    let fixture = Fixture::new();
+    let document = document_path("wps-unverified.xlsx");
+    let metadata = FileMetadata::file(1_536, Some(1_700_000_110_000));
+    let executable = PathBuf::from(r"C:\Synthetic\WPS Office\12.1.0.30323\office6\et.exe");
+    fixture.files.insert(document.clone(), metadata.clone());
+    fixture.apps.insert_installed_in_suite(
+        "excel",
+        executable.clone(),
+        Some("12.1.0.30323"),
+        OfficeSuite::Wps,
+    );
+    fixture
+        .restorer
+        .set_support(OfficeApp::Excel, CapabilitySupport::Partial);
+    fixture.restorer.set_success(OfficeApp::Excel, false);
+    let position = OfficePosition::Excel {
+        sheet: "MissingSheet".to_owned(),
+        cell: "Z99".to_owned(),
+    };
+    let observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "wps-unverified",
+            "device-synthetic",
+            OfficeApp::Excel,
+            document,
+            ts(),
+        )
+        .with_position(position.clone())
+        .with_file_metadata(metadata)
+        .with_app_version("12.1.0.30323"),
+    )
+    .unwrap();
+    let engine = RestoreEngine::new(vec![Arc::new(fixture.excel())]);
+    let plan = engine.build_plan(&[observation]);
+    assert!(plan.items[0]
+        .current_state
+        .as_deref()
+        .unwrap()
+        .contains("Locate: Partial"));
+    let report = engine.confirm(&plan, engine_confirmation(&plan)).unwrap();
+    assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
+    assert!(!report.results[0].verified);
+    assert!(report.results[0]
+        .message
+        .contains("location was not independently verified"));
+    assert_eq!(fixture.launcher.requests()[0].program, executable);
+    let requests = fixture.restorer.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].suite, OfficeSuite::Wps);
+    assert_eq!(requests[0].position, position);
+}
+
+#[test]
+fn office_suite_identity_mismatch_and_post_preview_switch_never_launch() {
+    let mismatched = Fixture::new();
+    let document = document_path("suite-mismatch.docx");
+    let metadata = FileMetadata::file(512, Some(1_700_000_120_000));
+    mismatched.files.insert(document.clone(), metadata.clone());
+    mismatched.apps.insert_installed_in_suite(
+        "word",
+        r"C:\Fake\Office\WINWORD.EXE",
+        Some("16.0.1"),
+        OfficeSuite::Wps,
+    );
+    let observation = build_office_observation(
+        OfficeObservationSpec::new(
+            "suite-mismatch",
+            "device-synthetic",
+            OfficeApp::Word,
+            document.clone(),
+            ts(),
+        )
+        .with_file_metadata(metadata.clone())
+        .with_app_version("16.0.1"),
+    )
+    .unwrap();
+    let item = mismatched.word().preview(&observation).unwrap();
+    assert_eq!(item.disposition, RestoreDisposition::Unavailable);
+    assert!(item
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("does not match the declared Office suite"));
+    assert_eq!(mismatched.launcher.call_count(), 0);
+
+    let unknown = Fixture::new();
+    unknown.files.insert(document.clone(), metadata.clone());
+    unknown.apps.insert(
+        "word",
+        AppInfo::installed(
+            r"C:\Fake\Office\WINWORD.EXE",
+            Some("16.0.1".to_owned()),
+            Some("fake_probe".to_owned()),
+        ),
+    );
+    let item = unknown.word().preview(&observation).unwrap();
+    assert_eq!(item.disposition, RestoreDisposition::Unavailable);
+    assert!(item
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("suite identity is unknown"));
+    assert_eq!(unknown.launcher.call_count(), 0);
+
+    let invalid_environment = Fixture::new();
+    invalid_environment
+        .files
+        .insert(document.clone(), metadata.clone());
+    invalid_environment.apps.fail(
+        "word",
+        "invalid THENDOCK_OFFICE_SUITE; expected auto, microsoft or wps",
+    );
+    let item = invalid_environment.word().preview(&observation).unwrap();
+    assert_eq!(item.disposition, RestoreDisposition::Unavailable);
+    assert!(item
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("THENDOCK_OFFICE_SUITE"));
+    assert_eq!(invalid_environment.launcher.call_count(), 0);
+
+    let switched = Fixture::new();
+    switched.files.insert(document.clone(), metadata.clone());
+    switched
+        .apps
+        .insert_installed("word", r"C:\Fake\Office\WINWORD.EXE", Some("16.0.1"));
+    let adapter = switched.word();
+    let first = adapter.preview(&observation).unwrap();
+    assert_eq!(first.disposition, RestoreDisposition::Reopenable);
+    switched.apps.insert_installed_in_suite(
+        "word",
+        r"C:\Synthetic\WPS Office\12.1.0.30323\office6\wps.exe",
+        Some("12.1.0.30323"),
+        OfficeSuite::Wps,
+    );
+    let second = adapter.preview(&observation).unwrap();
+    assert_eq!(second.disposition, RestoreDisposition::Unavailable);
+    assert!(second
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("suite changed after preview"));
+    let result = adapter.execute(&first).unwrap();
+    assert_eq!(result.status, RestoreStatus::Skipped);
+    assert_eq!(switched.launcher.call_count(), 0);
+    assert!(switched.restorer.requests().is_empty());
+
+    let execute_switch = Fixture::new();
+    execute_switch
+        .files
+        .insert(document.clone(), metadata.clone());
+    execute_switch
+        .apps
+        .insert_installed("word", r"C:\Fake\Office\WINWORD.EXE", Some("16.0.1"));
+    let adapter = execute_switch.word();
+    let item = adapter.preview(&observation).unwrap();
+    assert_eq!(item.disposition, RestoreDisposition::Reopenable);
+    execute_switch.apps.insert_installed_in_suite(
+        "word",
+        r"C:\Synthetic\WPS Office\12.1.0.30323\office6\wps.exe",
+        Some("12.1.0.30323"),
+        OfficeSuite::Wps,
+    );
+    let result = adapter.execute(&item).unwrap();
+    assert_eq!(result.status, RestoreStatus::Skipped);
+    assert!(result
+        .message
+        .contains("identity changed or became unknown"));
+    assert_eq!(execute_switch.launcher.call_count(), 0);
+    assert!(execute_switch.restorer.requests().is_empty());
+
+    let version_changed = Fixture::new();
+    version_changed
+        .files
+        .insert(document.clone(), metadata.clone());
+    version_changed
+        .apps
+        .insert_installed("word", r"C:\Fake\Office\WINWORD.EXE", Some("16.0.1"));
+    let adapter = version_changed.word();
+    let first = adapter.preview(&observation).unwrap();
+    assert_eq!(first.disposition, RestoreDisposition::Reopenable);
+    version_changed
+        .apps
+        .insert_installed("word", r"C:\Fake\Office\WINWORD.EXE", Some("16.0.2"));
+    let second = adapter.preview(&observation).unwrap();
+    assert_eq!(second.disposition, RestoreDisposition::Unavailable);
+    assert!(second
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("executable or version changed after preview"));
+    let result = adapter.execute(&first).unwrap();
+    assert_eq!(result.status, RestoreStatus::Skipped);
+    assert_eq!(version_changed.launcher.call_count(), 0);
+    assert!(version_changed.restorer.requests().is_empty());
 }

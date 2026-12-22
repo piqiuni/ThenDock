@@ -14,6 +14,9 @@
   `cargo test --locked -p thendock-terminal-office -- --test-threads=1`，确认合成回归通过。
 - 记录授权后的进程、窗口、监听和临时文件基线。不得把已有个人窗口当作基线，也不得用
   浏览器按钮替代原生应用操作。
+- 在同时安装 Microsoft Office 与 WPS 的机器上分别以
+  `THENDOCK_OFFICE_SUITE=microsoft` 和 `THENDOCK_OFFICE_SUITE=wps` 启动独立进程；
+  每次改变 `auto|microsoft|wps` 后重启。另测非法值，预期探测失败且零启动。
 
 ## 逐项恢复
 
@@ -26,14 +29,23 @@
 3. **VS Code：** 使用专用 user-data-dir 打开合成 workspace 和文件。记录 workspace、
    文件、行列位置与版本；预览不启动进程。确认后验证 workspace 与文件位置，已存在窗口
    应复用，重复确认不得再次启动。文件缺失或配置身份不明时记录降级/跳过。
-4. **Word：** 使用合成 `.docx` 和预定页码。确认后核对同一文档只在单个 Word 实例中打开，
+4. **Microsoft Word / Excel / PowerPoint：** 强制
+   `THENDOCK_OFFICE_SUITE=microsoft`。使用合成 `.docx`、`.xlsx`、`.pptx`。确认后核对
+   同一文档只在对应 Microsoft 实例中打开，
    位置读回与页码一致；组合的 page/paragraph/scroll 位置若不能全部读回，记录
    `Succeeded, verified=false`，不得写成定位通过。
-5. **Excel：** 使用合成 `.xlsx`，分别指定存在的 sheet/cell 与不存在的 sheet/cell。
+   对 Excel 分别指定存在的 sheet/cell 与不存在的 sheet/cell；
    确认后核对工作簿只打开一次、活动 sheet 与 A1 地址准确；不存在目标应显示未验证/失败，
-   不能声称定位成功。
-6. **PowerPoint：** 使用合成 `.pptx` 和预定 slide。确认后核对同一演示文稿只打开一次、
+   不能声称定位成功。PowerPoint 核对同一演示文稿只打开一次、
    当前 slide 页码准确；越界页和受保护视图应降级为未验证或失败。
+5. **WPS Writer / Spreadsheets / Presentation：** 强制
+   `THENDOCK_OFFICE_SUITE=wps`。先确认预览显示 `WPS Office` 与
+   `wps.exe`/`et.exe`/`wpp.exe` 的版本，而不是 Microsoft Office。确认后分别核对
+   Writer 页码、Spreadsheets sheet/cell 和 Presentation slide；只有
+   `verified=true` 才记录定位通过。`KWPS/KET/KWPP` 无法读回、`Application.Path`
+   身份不匹配或受保护视图必须记录为未验证/降级，不能因为 WPS 窗口已打开而声称位置成功。
+6. **套件隔离：** 在 Microsoft 套件中预览同一合成文档，再改变套件选择或可执行身份并确认；
+   必须拒绝且不启动。不得让 WPS 与 Microsoft 同时持有同一文档并互相附着。
 7. **确认前变动：** 在每种应用中先预览，再删除、重命名或以合成新版本替换目标。确认时
    文件缺失/身份不明必须 `Skipped` 且零启动；仍存在但版本变化时只允许打开当前版本，
    `VersionDiff.changed=true`，不得覆盖或回滚历史内容。
@@ -50,9 +62,11 @@
 | Chrome | 待记录 | 独立配置 | 确认一次，再重放计划 | 匹配配置内一处定位，重放被拒绝 | 待执行 | `BLOCKED` | |
 | Edge | 待记录 | 独立配置 | 确认一次，再重放计划 | 匹配配置内一处定位，重放被拒绝 | 待执行 | `BLOCKED` | |
 | VS Code | 待记录 | 独立用户数据目录 | 确认 workspace/文件位置 | 复用或启动一次，位置准确 | 待执行 | `BLOCKED` | |
-| Word | 待记录 | 专用临时文档 | 恢复 page/paragraph/scroll | 只打开当前文档；仅完整读回时 verified | 待执行 | `BLOCKED` | |
-| Excel | 待记录 | 专用临时文档 | 恢复 sheet/cell 与不存在目标 | 正确目标精确读回；不存在目标不报成功 | 待执行 | `BLOCKED` | |
-| PowerPoint | 待记录 | 专用临时文档 | 恢复 slide 与越界页 | 正确页精确读回；越界页降级 | 待执行 | `BLOCKED` | |
+| Microsoft Word | 待记录 | 专用临时文档 + 显式 microsoft | 恢复 page/paragraph/scroll | 只打开当前 Microsoft 文档；仅完整读回时 verified | 待执行 | `BLOCKED` | |
+| Microsoft Excel | 待记录 | 专用临时文档 + 显式 microsoft | 恢复 sheet/cell 与不存在目标 | 正确目标精确读回；不存在目标不报成功 | 待执行 | `BLOCKED` | |
+| Microsoft PowerPoint | 待记录 | 专用临时文档 + 显式 microsoft | 恢复 slide 与越界页 | 正确页精确读回；越界页降级 | 待执行 | `BLOCKED` | |
+| WPS Writer / Spreadsheets / Presentation | 待记录 | 专用临时文档 + 显式 wps | 分别恢复页码/sheet-cell/slide | 只启动 wps/et/wpp；仅读回时 verified | 待执行 | `BLOCKED` | |
+| 套件身份切换 | 待记录 | 预览后切换 microsoft/wps | 使用旧计划确认 | 拒绝且零启动 | 待执行 | `BLOCKED` | |
 | 确认前变动 | 待记录 | 专用临时文档 | 预览后删除/改版 | 缺失零启动；改版只打开当前版本 | 待执行 | `BLOCKED` | |
 | 确认前撤权 | 待记录 | 隔离数据目录 | 预览后撤销 restore | 拒绝且零启动 | 待执行 | `BLOCKED` | |
 

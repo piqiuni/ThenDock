@@ -21,8 +21,8 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
   and external shutdown; native desktop checks remain authorization-gated.
 - [Privacy](privacy.md): explicit consent, pause controls and negative capture checks.
 - [Restore](restore.md): preview/cancel, permission and version revalidation,
-  Chrome/Edge/VS Code/Word/Excel/PowerPoint confirmation boundaries; no real
-  external launches.
+  Chrome/Edge/VS Code/Microsoft Office/WPS confirmation, suite identity and
+  position boundaries; no real external launches.
 - [AI agent sessions](agent-sessions.md): four-source synthetic metadata sync,
   per-source access, version evidence and preview-first reopen boundaries.
 - [Storage lifecycle](storage.md): synthetic migration, retention and blob cleanup.

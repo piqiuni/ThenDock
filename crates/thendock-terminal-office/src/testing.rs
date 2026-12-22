@@ -7,7 +7,7 @@ use thendock_core::CapabilitySupport;
 
 use crate::launcher::{LaunchError, LaunchOutcome, LaunchRequest, ProcessLauncher};
 use crate::office::OfficeApp;
-use crate::probe::{AppInfo, AppProbe, FileMetadata, FileProbe, ProbeError};
+use crate::probe::{AppInfo, AppProbe, FileMetadata, FileProbe, OfficeSuite, ProbeError};
 use crate::restorer::{
     OfficePositionRequest, OfficePositionRestorer, PositionRestoreError, PositionRestoreOutcome,
 };
@@ -172,12 +172,38 @@ impl FakeAppProbe {
         executable: impl Into<PathBuf>,
         version: Option<&str>,
     ) {
-        self.insert(
-            app_id,
-            AppInfo::installed(
+        let app_id = app_id.into();
+        let executable = executable.into();
+        let info = match office_suite_from_executable(&executable) {
+            Some(suite) => AppInfo::installed_in_suite(
                 executable,
                 version.map(str::to_owned),
                 version.map(|_| "fake_probe".to_owned()),
+                suite,
+            ),
+            None => AppInfo::installed(
+                executable,
+                version.map(str::to_owned),
+                version.map(|_| "fake_probe".to_owned()),
+            ),
+        };
+        self.insert(app_id, info);
+    }
+
+    pub fn insert_installed_in_suite(
+        &self,
+        app_id: impl Into<String>,
+        executable: impl Into<PathBuf>,
+        version: Option<&str>,
+        suite: OfficeSuite,
+    ) {
+        self.insert(
+            app_id,
+            AppInfo::installed_in_suite(
+                executable,
+                version.map(str::to_owned),
+                version.map(|_| "fake_probe".to_owned()),
+                suite,
             ),
         );
     }
@@ -214,6 +240,20 @@ impl AppProbe for FakeAppProbe {
 fn normalize_key(key: &str) -> String {
     let lowered = key.trim().to_ascii_lowercase();
     lowered.strip_suffix(".exe").unwrap_or(&lowered).to_owned()
+}
+
+fn office_suite_from_executable(path: &Path) -> Option<OfficeSuite> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())?
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "winword.exe" | "winword" | "excel.exe" | "excel" | "powerpnt.exe" | "powerpnt" => {
+            Some(OfficeSuite::Microsoft)
+        }
+        "wps.exe" | "wps" | "et.exe" | "et" | "wpp.exe" | "wpp" => Some(OfficeSuite::Wps),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Default)]

@@ -17,11 +17,18 @@
   只读；撤权、禁用、身份或版本不明均在启动前降级并取消待处理重开。Windows
   重开使用新建独立控制台而不是 NUL/管道标准句柄，并在报告已打开前确认子进程
   未在启动窗口内退出。
-- Office 位置恢复只在用户确认后附着到刚由 ThenDock 打开且完整路径匹配的现有
-  实例，不创建第二个 Office 进程、不重新打开文档、不修改正文。固定 Windows
-  PowerShell COM 辅助脚本仅从环境变量读取已验证的应用、路径和位置，只执行选择/
-  视图定位操作，并在无法独立读回页码、sheet/cell 或 slide 时报告未验证；
-  受保护视图、实例不可附着或版本不明时保守降级。
+- Microsoft Office 与 WPS 通过显式且 fail-closed 的套件身份隔离：
+  `THENDOCK_OFFICE_SUITE=auto|microsoft|wps`，默认 `auto` 优先 Microsoft，仅其缺失时
+  回退 WPS；非法值不进入恢复。首次预览绑定套件、可执行文件路径与版本，确认与执行前再次
+  核对，跨套件、未知身份或版本变化不会启动，避免同一文档被另一套件接管。WPS 版本不回退
+  Microsoft 注册表版本。
+- Office 位置恢复只在用户确认后附着到刚由 ThenDock 打开且套件目录、完整路径匹配的现有
+  实例，不创建第二个 Office/WPS 进程、不重新打开文档、不保存或修改正文。固定 Windows
+  PowerShell COM 辅助脚本仅从环境变量读取已验证的套件、可执行文件、应用、路径和位置，
+  对 Microsoft 使用 `Word/Excel/PowerPoint.Application`，对 WPS 使用
+  `KWPS.Application`/`KET.Application`/`KWPP.Application`，只在 `Application.Path`
+  匹配所选可执行文件目录后执行选择/视图定位，并在无法独立读回页码、sheet/cell 或 slide
+  时报告未验证；受保护视图、实例不可附着或身份不明时保守降级。
 
 ## 增量加密上下文存储（schema v2）
 

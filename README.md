@@ -23,6 +23,8 @@ ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust �
 
 `thendock.exe` 是主应用入口，`thendock-cli.exe` 与 `thendock-mcp.exe` 复用同一加密存储、授权与 `ApplicationService`。数据目录通过 `THENDOCK_DATA_DIR` 隔离；Windows 默认用 DPAPI 保护主密钥，也可用 `THENDOCK_PASSPHRASE` 口令模式。用法与边界见 [Windows Beta 打包与验证](packaging/windows-beta/README.md) 和[本地工作上下文](docs/LOCAL_CONTEXT.md)。
 
+Office 文档恢复默认使用 `THENDOCK_OFFICE_SUITE=auto`（优先 Microsoft，缺失时发现 WPS）；可在启动前设为 `microsoft` 或 `wps` 强制套件，非法值、未知身份和跨套件计划不会启动。
+
 自动化测试在临时目录运行，不读取真实的屏幕、浏览器历史、Agent 会话或本机工作记录，也不访问外网。Windows 活动监听与 GDI 截图后端已接入生产默认运行时，原生 Windows 托盘宿主也可由 `thendock tray` 启动；真实桌面图标与菜单交互、多屏、第三方应用会话检查与恢复执行仍未完成真实 Windows 验收。
 
 ## 持续运行与后台生命周期

@@ -5,12 +5,15 @@ use std::sync::Arc;
 use thendock_core::CapabilitySupport;
 use thiserror::Error;
 
-use crate::office::OfficeApp;
+use crate::office::{executable_matches_suite, OfficeApp};
 use crate::positions::OfficePosition;
+use crate::probe::OfficeSuite;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OfficePositionRequest {
     pub app: OfficeApp,
+    pub suite: OfficeSuite,
+    pub executable: PathBuf,
     pub document: PathBuf,
     pub position: OfficePosition,
     pub process_id: Option<u32>,
@@ -60,11 +63,13 @@ impl OfficePositionRestorer for NoOfficePositionRestorer {
     }
 }
 
-/// Production Office position adapter. On Windows it uses a fixed,
-/// non-interactive Windows PowerShell COM helper that attaches to the already
-/// open document, changes only its view/selection and reports whether the
-/// requested location could be read back. It never creates a new Office
-/// application, edits document contents or runs commands from historical data.
+/// Production Microsoft Office/WPS position adapter. On Windows it uses a
+/// fixed, non-interactive PowerShell COM helper with suite-specific ProgIDs.
+/// It verifies the attached application directory against the selected
+/// executable, attaches to the already open document, changes only its
+/// view/selection and reports whether the requested location could be read
+/// back. It never creates another suite/application, opens a document, edits
+/// contents or runs commands from historical data.
 pub struct SystemOfficePositionRestorer {
     #[cfg(windows)]
     host: Arc<dyn OfficeAutomationHost>,
@@ -123,6 +128,16 @@ impl OfficePositionRestorer for SystemOfficePositionRestorer {
                     "position does not match the Office application".into(),
                 ));
             }
+            if !executable_matches_suite(request.app, request.suite, &request.executable) {
+                return Err(PositionRestoreError::Failed(
+                    "executable does not match the selected Office suite".into(),
+                ));
+            }
+            if !request.executable.is_absolute() {
+                return Err(PositionRestoreError::Failed(
+                    "Office position restore requires an absolute executable path".into(),
+                ));
+            }
             if !request.document.is_absolute() {
                 return Err(PositionRestoreError::Failed(
                     "Office position restore requires an absolute document path".into(),
@@ -152,6 +167,10 @@ fn position_matches_app(position: &OfficePosition, app: OfficeApp) -> bool {
 #[cfg(windows)]
 const AUTOMATION_APP_ENV: &str = "THENDOCK_OFFICE_RESTORE_APP";
 #[cfg(windows)]
+const AUTOMATION_SUITE_ENV: &str = "THENDOCK_OFFICE_RESTORE_SUITE";
+#[cfg(windows)]
+const AUTOMATION_EXECUTABLE_ENV: &str = "THENDOCK_OFFICE_RESTORE_EXECUTABLE";
+#[cfg(windows)]
 const AUTOMATION_DOCUMENT_ENV: &str = "THENDOCK_OFFICE_RESTORE_DOCUMENT";
 #[cfg(windows)]
 const AUTOMATION_POSITION_ENV: &str = "THENDOCK_OFFICE_RESTORE_POSITION";
@@ -175,14 +194,30 @@ function Test-SamePath([string]$left, [string]$right) {
         return $false
     }
 }
+function Test-ApplicationDirectory([string]$attached, [string]$wantedDirectory) {
+    try {
+        $attachedFull = [IO.Path]::GetFullPath($attached).TrimEnd([char[]]@('\', '/'))
+        $wantedFull = [IO.Path]::GetFullPath($wantedDirectory).TrimEnd([char[]]@('\', '/'))
+        return ([string]::Equals($attachedFull, $wantedFull, [StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($attachedFull, [IO.Path]::GetDirectoryName($wantedFull), [StringComparison]::OrdinalIgnoreCase))
+    } catch {
+        return $false
+    }
+}
 try {
     $app = [string]$env:THENDOCK_OFFICE_RESTORE_APP
+    $suite = [string]$env:THENDOCK_OFFICE_RESTORE_SUITE
+    $wantedExecutable = [IO.Path]::GetFullPath([string]$env:THENDOCK_OFFICE_RESTORE_EXECUTABLE)
+    $wantedDirectory = [IO.Path]::GetDirectoryName($wantedExecutable)
     $wantedDocument = [IO.Path]::GetFullPath([string]$env:THENDOCK_OFFICE_RESTORE_DOCUMENT)
     $wantedPosition = ([string]$env:THENDOCK_OFFICE_RESTORE_POSITION) | ConvertFrom-Json
-    $progId = switch ($app) {
-        'word' { 'Word.Application' }
-        'excel' { 'Excel.Application' }
-        'powerpoint' { 'PowerPoint.Application' }
+    $progId = switch ("$suite|$app") {
+        'microsoft|word' { 'Word.Application' }
+        'microsoft|excel' { 'Excel.Application' }
+        'microsoft|powerpoint' { 'PowerPoint.Application' }
+        'wps|word' { 'KWPS.Application' }
+        'wps|excel' { 'KET.Application' }
+        'wps|powerpoint' { 'KWPP.Application' }
         default { '' }
     }
     if ([string]::IsNullOrWhiteSpace($progId)) {
@@ -201,6 +236,25 @@ try {
     }
     if ($null -eq $application) {
         Write-RestoreResult $false 'active_application_unavailable'
+    }
+    $attachedDirectory = $null
+    try {
+        $attachedDirectory = [string]$application.Path
+    } catch {
+        $attachedDirectory = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($attachedDirectory)) {
+        try {
+            $attachedDirectory = [string]$application.Application.Path
+        } catch {
+            $attachedDirectory = $null
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($attachedDirectory)) {
+        Write-RestoreResult $false 'application_identity_unavailable'
+    }
+    if (-not (Test-ApplicationDirectory $attachedDirectory $wantedDirectory)) {
+        Write-RestoreResult $false 'application_identity_mismatch'
     }
 
     if ($app -eq 'word') {
@@ -378,6 +432,8 @@ impl OfficeAutomationHost for WindowsPowerShellOfficeAutomation {
                 OFFICE_AUTOMATION_SCRIPT,
             ])
             .env(AUTOMATION_APP_ENV, request.app.adapter_id())
+            .env(AUTOMATION_SUITE_ENV, request.suite.as_str())
+            .env(AUTOMATION_EXECUTABLE_ENV, &request.executable)
             .env(AUTOMATION_DOCUMENT_ENV, &request.document)
             .env(AUTOMATION_POSITION_ENV, position)
             .stdin(Stdio::null())
@@ -482,6 +538,8 @@ mod system_restorer_tests {
         let restorer = SystemOfficePositionRestorer::new();
         let mismatch = OfficePositionRequest {
             app: OfficeApp::Word,
+            suite: OfficeSuite::Microsoft,
+            executable: PathBuf::from(r"C:\Synthetic\WINWORD.EXE"),
             document: PathBuf::from(r"C:\Synthetic\document.docx"),
             position: OfficePosition::PowerPoint { slide: 1 },
             process_id: None,
@@ -494,6 +552,8 @@ mod system_restorer_tests {
 
         let relative = OfficePositionRequest {
             app: OfficeApp::Excel,
+            suite: OfficeSuite::Microsoft,
+            executable: PathBuf::from(r"C:\Synthetic\EXCEL.EXE"),
             document: PathBuf::from("relative.xlsx"),
             position: OfficePosition::Excel {
                 sheet: "Sheet1".to_owned(),
@@ -512,6 +572,21 @@ mod system_restorer_tests {
             restorer.restore_position(&relative),
             Err(PositionRestoreError::Unsupported(_))
         ));
+
+        let wrong_suite = OfficePositionRequest {
+            app: OfficeApp::Word,
+            suite: OfficeSuite::Wps,
+            executable: PathBuf::from(r"C:\Synthetic\WINWORD.EXE"),
+            document: PathBuf::from(r"C:\Synthetic\document.docx"),
+            position: OfficePosition::Word(WordReadingPosition::page(1)),
+            process_id: None,
+        };
+        #[cfg(windows)]
+        assert!(matches!(
+            restorer.restore_position(&wrong_suite),
+            Err(PositionRestoreError::Failed(message))
+                if message.contains("selected Office suite")
+        ));
     }
 
     #[cfg(windows)]
@@ -521,13 +596,27 @@ mod system_restorer_tests {
             OFFICE_AUTOMATION_SCRIPT.contains("[Runtime.InteropServices.Marshal]::GetActiveObject")
         );
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_APP"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_SUITE"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_EXECUTABLE"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_DOCUMENT"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_POSITION"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("'Word.Application'"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("'Excel.Application'"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("'PowerPoint.Application'"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("'KWPS.Application'"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("'KET.Application'"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("'KWPP.Application'"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Test-ApplicationDirectory"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("'application_identity_mismatch'"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("New-Object -ComObject"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("Workbooks.Open"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("Documents.Open"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("Presentations.Open"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("Invoke-Expression"));
+        assert!(!OFFICE_AUTOMATION_SCRIPT.contains(".Save"));
+        assert!(!OFFICE_AUTOMATION_SCRIPT.contains(".TypeText"));
+        assert!(!OFFICE_AUTOMATION_SCRIPT.contains(".Paste"));
+        assert!(!OFFICE_AUTOMATION_SCRIPT.contains(".Delete"));
     }
 
     #[cfg(windows)]
@@ -552,6 +641,7 @@ mod system_restorer_tests {
                 request: &OfficePositionRequest,
             ) -> Result<PositionRestoreOutcome, PositionRestoreError> {
                 assert_eq!(request.app, OfficeApp::Word);
+                assert_eq!(request.suite, OfficeSuite::Wps);
                 assert_eq!(
                     request.position,
                     OfficePosition::Word(WordReadingPosition::page(3))
@@ -566,6 +656,8 @@ mod system_restorer_tests {
         let restorer = SystemOfficePositionRestorer::with_host(Arc::new(StubHost));
         let request = OfficePositionRequest {
             app: OfficeApp::Word,
+            suite: OfficeSuite::Wps,
+            executable: PathBuf::from(r"C:\Synthetic\wps.exe"),
             document: PathBuf::from(r"C:\Synthetic\document.docx"),
             position: OfficePosition::Word(WordReadingPosition::page(3)),
             process_id: None,
