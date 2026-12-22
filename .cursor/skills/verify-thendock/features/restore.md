@@ -77,8 +77,9 @@ The separately authorized Windows procedure and report template are in
 [`docs/RESTORE_WINDOWS_ACCEPTANCE.md`](../../../../docs/RESTORE_WINDOWS_ACCEPTANCE.md).
 Do not run it on a personal configuration. Chrome, Edge, VS Code, Microsoft
 Word/Excel/PowerPoint, and WPS Writer/Spreadsheets/Presentation real launches
-and position readback remain separate evidence. They are `BLOCKED` here until
-an explicitly authorized dedicated profile supplies observed results.
+and position readback require separate evidence from an explicitly authorized
+dedicated profile. Observed results are recorded below; unverified positions
+remain `BLOCKED`.
 
 ## Recorded results
 
@@ -100,6 +101,35 @@ an explicitly authorized dedicated profile supplies observed results.
   all three and rejected plan replay. Position requests were reported as not
   independently verified for all three, so no location PASS is claimed. The
   virtual desktop was restored and run-owned WPS processes were removed.
+- `PASS` (real Windows, Edge 159.0.4402.78): after restricting WMI command-line
+  discovery to the target executable, the isolated profile again passed
+  side-effect-free preview, verified reuse, replay rejection and single
+  window/tab counts. Two additional unopened targets verified that revocation
+  and MCP cancellation both block confirmation without adding a window, tab or
+  browser root process.
+- `PASS` (real Windows, Google Chrome 159.0.8154.113): an isolated
+  `--user-data-dir` and unique profile passed the same preview, verified reuse,
+  replay, revocation and cancellation checks with one window/tab and no
+  run-owned process left.
+- `PASS` (real Windows launch/reuse, VS Code 1.151.1 Portable): a dedicated
+  portable `data` directory and synthetic workspace opened exactly one native
+  window whose title confirmed both `synthetic-workspace` and `sample.txt`.
+  Preview had no process/window side effects and replay returned `not_found`
+  without a new PID. The line/column request remained `verified=false`; the
+  product conservatively reported that the window might still be starting and
+  did not claim location success.
+- `PASS` (real Windows launch, WPS Office 12.1.0.30323): with the bounded
+  position-helper wait raised to 30 seconds for initial WPS startup, all three
+  synthetic documents again returned `succeeded`; replay, revocation and
+  cancellation were rejected without new run-owned processes. All three
+  positions remained explicitly `verified=false`.
+- `PASS` (real Windows launch, Microsoft Office 16.0.19127.20154): explicit
+  `THENDOCK_OFFICE_SUITE=microsoft` bound Word, Excel and PowerPoint (not WPS).
+  After first-run initialization, all three synthetic documents returned
+  `succeeded`; replay, revocation and cancellation were rejected and run-owned
+  processes were removed. Position readback remained `0/3 verified`; the first
+  cold run reported Excel/PowerPoint execution `unknown` on timeout, so the
+  suite is not marked position-complete or closed.
 - `PASS` (synthetic): Office engine tests confirm Word/Excel/PowerPoint once,
   preserve position requests, reject replays and skip a target removed after
   preview.
@@ -115,10 +145,10 @@ an explicitly authorized dedicated profile supplies observed results.
   command evaluation.
 - `PASS`: permission revocation/cancellation through the shared MCP service is
   covered by the existing production-oriented `restore_permissions` tests.
-- `BLOCKED`: verified WPS Writer/Spreadsheets/Presentation position readback,
-  plus Chrome, VS Code and real Microsoft Office launch/readback. Edge and WPS
-  launch evidence above does not substitute for verified Office positions or
-  those other applications.
+- `BLOCKED`: verified WPS Writer/Spreadsheets/Presentation, Microsoft
+  Word/Excel/PowerPoint and VS Code line/column position readback. Browser
+  launch/reuse is covered for Edge and Chrome; opening a document is not a
+  substitute for verified Office or editor positions.
 
 ## Gotchas
 
