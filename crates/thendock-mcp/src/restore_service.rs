@@ -33,6 +33,17 @@ pub struct RestoreConfirmationResult {
     pub items: Vec<RestoreItemResult>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CancelRestoreRequest {
+    pub plan_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoreCancellation {
+    pub plan_id: String,
+    pub cancelled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DeleteHistoryRequest {
     #[serde(default)]

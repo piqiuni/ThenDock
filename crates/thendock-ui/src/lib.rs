@@ -9,6 +9,7 @@ pub mod demo;
 pub mod hotkey;
 pub mod lifecycle;
 pub mod ocr;
+mod restore;
 pub mod server;
 pub mod settings;
 pub mod timeline;

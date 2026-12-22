@@ -7,11 +7,17 @@ targets in fresh temporary state.
 
 ## Sub-features
 
-- `permission`: preview and confirm require the shared `restore` grant; a
-  confirmation rechecks the current grant, cancels on external revocation and
-  never calls the restore backend after denial.
-- `cancel`: preview and explicit cancellation perform no launch. A cancelled or
-  already-confirmed plan cannot be replayed.
+- `permission`: preview requires the shared `search_metadata` grant; confirm
+  requires `restore`. Confirmation rechecks the current grant, cancels on
+  external revocation and never calls the restore backend after denial.
+- `cancel`: an owner may explicitly cancel a pending plan with a current
+  `search_metadata` grant. Preview and cancellation perform no launch. A
+  cancelled or already-confirmed plan cannot be replayed.
+- `ui-api`: the authenticated management service exposes preview, selective
+  one-time confirmation and cancellation at `/api/restore/preview`,
+  `/api/restore/confirm` and `/api/restore/cancel`. It forwards to the shared
+  `ApplicationService`, returns `VersionDiff` warnings unchanged and preserves
+  per-item `succeeded`/`failed`/`skipped`/`unknown` results.
 - `browser`: Chrome and Edge remain separate; matching browser/profile/window is
   required, existing tabs/windows are reused before launching, positions adapt
   to current displays and an inspector failure never claims verification. A
@@ -66,6 +72,8 @@ Key regression names:
 - `restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_ids`
 - `engine_cancel_and_changed_target_never_launch_after_preview`
 - `restore_is_previewed_owned_and_confirmed`
+- `cancel_restore_is_owner_checked_audited_and_cannot_be_replayed`
+- `restore_http_flow_is_preview_first_selective_revocable_and_non_replayable`
 - `automatic_discovery_prefers_microsoft_and_explicit_suites_never_fall_back`
 - `office_suite_identity_mismatch_and_post_preview_switch_never_launch`
 - `wps_word_excel_and_powerpoint_launch_exact_executables_and_confirm_once`

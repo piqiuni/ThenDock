@@ -40,7 +40,7 @@ pub use memory_store::{MemoryBlobStore, MemoryContextStore};
 pub use pending::{PendingHandle, PendingKind, PendingRegistry};
 pub use query_service::{ContextCatalog, EvidenceAccess, EvidencePayload, QueryService};
 pub use restore_service::{
-    ConfirmRestoreRequest, DeleteHistoryRequest, PreviewRestoreRequest, RestoreBackend,
-    RestoreConfirmationResult, RestorePreview,
+    CancelRestoreRequest, ConfirmRestoreRequest, DeleteHistoryRequest, PreviewRestoreRequest,
+    RestoreBackend, RestoreCancellation, RestoreConfirmationResult, RestorePreview,
 };
 pub use time::FixedClock;
