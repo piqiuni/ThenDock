@@ -27,6 +27,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-beta-common.ps1')
+$LifecycleModuleNames = @(
+    'activity', 'screen_capture', 'ocr', 'indexing', 'compression',
+    'agent_adapters', 'restore_adapters', 'mcp'
+)
+$healthClient = $null
 
 if (-not $AuthorizedDedicatedEnvironment) {
     [Console]::Error.WriteLine(
@@ -81,13 +86,28 @@ function Set-ModuleEnabled {
 
 function Restore-ModuleConfiguration {
     param([string[]]$OriginalModules)
-    $safeModules = @(
-        'activity', 'screen_capture', 'ocr', 'indexing', 'compression',
-        'agent_adapters', 'restore_adapters', 'mcp'
-    )
-    foreach ($name in $safeModules) {
+    foreach ($name in $LifecycleModuleNames) {
         $enabled = $OriginalModules -contains $name
         [void](Set-ModuleEnabled -Name $name -Enabled $enabled)
+    }
+}
+
+function Set-IsolatedModuleTopology {
+    param([string]$Target)
+
+    $required = @()
+    if ($Target -eq 'screen_capture') {
+        $required = @('activity')
+    }
+
+    foreach ($name in $LifecycleModuleNames) {
+        if ($name -eq $Target) { continue }
+        $enabled = $required -contains $name
+        [void](Set-ModuleEnabled -Name $name -Enabled $enabled)
+    }
+    foreach ($name in $LifecycleModuleNames) {
+        if ($name -eq $Target) { continue }
+        Wait-RuntimeModuleState -Name $name -Effective ($required -contains $name)
     }
 }
 
@@ -160,8 +180,16 @@ function Get-RuntimeSupplement {
         $threads += $process.Threads.Count
         $handles += $process.HandleCount
     }
-    $health = Invoke-RestMethod -Uri "$($readyUrl.GetLeftPart([UriPartial]::Authority))/healthz" `
-        -Headers @{ Connection = 'close' } -TimeoutSec 10 -ErrorAction Stop
+    if ($null -eq $script:healthClient) {
+        $handler = [System.Net.Http.SocketsHttpHandler]::new()
+        $handler.PooledConnectionLifetime = [TimeSpan]::FromMinutes(10)
+        $script:healthClient = [System.Net.Http.HttpClient]::new($handler)
+        $script:healthClient.Timeout = [TimeSpan]::FromSeconds(10)
+    }
+    $healthText = $script:healthClient.GetStringAsync(
+        "$($readyUrl.GetLeftPart([UriPartial]::Authority))/healthz"
+    ).GetAwaiter().GetResult()
+    $health = $healthText | ConvertFrom-Json -Depth 32
     $buffer = $null
     $bufferStatus = 'unknown:capture_status_unavailable'
     $captureProperty = $health.runtime.PSObject.Properties['capture_status']
@@ -367,6 +395,7 @@ $failed = $false
 try {
     foreach ($name in $Module) {
         $observations = [Collections.Generic.List[object]]::new()
+        Set-IsolatedModuleTopology -Target $name
         [void](Set-ModuleEnabled -Name $name -Enabled $false)
         Wait-RuntimeModuleState -Name $name -Effective $false
         Start-Sleep -Seconds $SettleSeconds
@@ -403,11 +432,6 @@ try {
             $observations.Add((Measure-Phase -ModuleName $name -Phase 'repeat_cycle_closed' `
                 -DurationSeconds $BaselineSeconds -Cycle $cycle))
         }
-        $restoreEnabled = $originalModules -contains $name
-        [void](Set-ModuleEnabled -Name $name -Enabled $restoreEnabled)
-        Wait-RuntimeModuleState -Name $name -Effective $restoreEnabled
-        Start-Sleep -Seconds $SettleSeconds
-
         $closed = @($observations | Where-Object {
             $_.phase -in @('closed_baseline', 'disabled', 'repeat_cycle_closed')
         })
@@ -438,6 +462,8 @@ try {
             verdict = $verdict
             resources_returned = $returned
             activation_observed = $activated -gt 0
+            isolated_module_under_test = $true
+            prerequisite_modules = if ($name -eq 'screen_capture') { @('activity') } else { @() }
             unreturned_reason = if ($returned) { $null } else { @($unreturned) }
             observations = @($observations)
         })
@@ -479,10 +505,15 @@ $report = [ordered]@{
     limitations = @(
         'Each phase is measured by scripts/measure-windows-beta.ps1 and supplemented with thread, handle, listener and buffered-frame counters.'
         'Windows console hosts (conhost.exe and OpenConsole.exe) are excluded from product resource attribution and listed per observation; thresholds are unchanged.'
-        'Windows one-time process/pipe caches are prewarmed before module baselines, but HTTP/OS transient handles still require a quiet dedicated desktop and strict zero-tolerance retest rather than looser thresholds.'
+        'Unrelated modules are disabled while one module is measured; screen_capture retains only its required activity prerequisite.'
+        'The isolated measurement client reuses one loopback HTTP connection so its own connection churn is not attributed to the product process; return checks still apply zero tolerance.'
         'A zero resident delta only describes the resident process; on-demand work must be exercised separately.'
         'This script never grants consent and must only run on a separately authorized isolated Windows desktop.'
     )
+}
+if ($null -ne $script:healthClient) {
+    $script:healthClient.Dispose()
+    $script:healthClient = $null
 }
 $reportPath = Join-Path $output 'module-lifecycle-report.json'
 Write-SafeJson -ResolvedPath $reportPath -Value $report

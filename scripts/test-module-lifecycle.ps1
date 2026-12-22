@@ -29,6 +29,20 @@ try {
             throw "$([IO.Path]::GetFileName($scriptPath)) has a PowerShell syntax error"
         }
     }
+    $measureSource = [IO.File]::ReadAllText($measureScript)
+    foreach ($requiredSnippet in @(
+        'Set-IsolatedModuleTopology',
+        'SocketsHttpHandler',
+        'PooledConnectionLifetime',
+        'return checks still apply zero tolerance'
+    )) {
+        if (-not $measureSource.Contains($requiredSnippet, [StringComparison]::Ordinal)) {
+            throw "module lifecycle measurement lost required harness behavior: $requiredSnippet"
+        }
+    }
+    if ($measureSource.Contains("Connection = 'close'", [StringComparison]::Ordinal)) {
+        throw 'module lifecycle measurement still opens per-request health connections'
+    }
 
     . $commonScript
     $syntheticProcesses = @(
@@ -94,6 +108,8 @@ try {
         invalid_target_side_effects = $false
         os_host_attribution_excluded = @($attribution.ExcludedHostNames)
         os_host_attribution_preserved = @($attribution.IncludedIds)
+        persistent_health_connection = $true
+        isolated_module_topology = $true
     } | ConvertTo-Json
 } finally {
     $full = [IO.Path]::GetFullPath($scratch)
