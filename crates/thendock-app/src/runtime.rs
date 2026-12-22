@@ -27,12 +27,14 @@ use thendock_resource::{
 };
 use thendock_ui::{
     OcrStatusProvider, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
-    UiServerConfig, UiServerOptions, UiService, UiSettingsStore, WindowClosePolicy,
+    UiServerConfig, UiServerOptions, UiService, UiSessionSecret, UiSettingsStore,
+    WindowClosePolicy,
 };
 
 use crate::adapters::{self, AdapterAssembly};
 use crate::capture;
 use crate::config::{ensure_directory, AppConfig};
+use crate::diagnostic_browser::{DiagnosticBrowser, DiagnosticBrowserLauncher};
 use crate::doctor::{
     AgentSourceReport, AuditReport, BackendReport, DoctorReport, GrantReport, MetadataReport,
     PrivacyReport, RestoreReport,
@@ -48,7 +50,11 @@ use crate::runtime_support::{
 use crate::scheduler::{RuntimeScheduler, RuntimeSchedulerError, RuntimeSchedulerStatus};
 use crate::tray::{
     NativeTrayController, NativeTrayDriver, RecordingTrayControl, TrayDriver, TrayInstanceGuard,
-    DEFAULT_TIMED_PAUSE,
+    TrayUiEntry, DEFAULT_TIMED_PAUSE,
+};
+use crate::ui_host::{
+    OnDemandUiHost, UiChildLauncher, UiProcessChildLauncher, UiServiceFactory,
+    UnavailableUiChildLauncher,
 };
 use crate::ui_preferences::EncryptedUiSettings;
 
@@ -687,39 +693,77 @@ impl AppRuntime {
         ready_file: Option<PathBuf>,
         options: UiRunOptions,
     ) -> Result<RuntimeSchedulerStatus> {
-        self.serve_ui_with_shutdown(
+        let session =
+            UiSessionSecret::generate().context("failed to generate UI session credentials")?;
+        self.serve_ui_with_optional_theme_and_session(
             bind,
             ui_agent_id,
             requested_theme,
             ready_file,
             options,
-            async {
-                let _ = tokio::signal::ctrl_c().await;
-            },
+            session,
         )
         .await
     }
 
-    async fn serve_ui_with_shutdown<F>(
+    pub async fn serve_ui_with_optional_theme_and_session(
         self: Arc<Self>,
         bind: SocketAddr,
         ui_agent_id: String,
         requested_theme: Option<ThemePreference>,
         ready_file: Option<PathBuf>,
         options: UiRunOptions,
+        session: UiSessionSecret,
+    ) -> Result<RuntimeSchedulerStatus> {
+        let request = UiRunRequest {
+            bind,
+            ui_agent_id,
+            requested_theme,
+            ready_file,
+            options,
+        };
+        self.serve_ui_with_shutdown(request, session, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+    }
+
+    async fn serve_ui_with_shutdown<F>(
+        self: Arc<Self>,
+        request: UiRunRequest,
+        session: UiSessionSecret,
         external_shutdown: F,
     ) -> Result<RuntimeSchedulerStatus>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        let UiRunRequest {
+            bind,
+            ui_agent_id,
+            requested_theme,
+            ready_file,
+            options,
+        } = request;
         let (server, _) = self
             .prepare_ui_server(
                 bind,
                 ui_agent_id,
                 requested_theme,
                 WindowClosePolicy::StopServer,
+                session,
             )
             .await?;
+        let diagnostic_browser = if options.diagnostic_browser {
+            let launch = server
+                .session_launch()
+                .context("failed to describe the diagnostic UI session")?;
+            Some(Arc::new(tokio::sync::Mutex::new(
+                DiagnosticBrowser::launch(&launch, false)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+            )))
+        } else {
+            None
+        };
         let mut guard = options
             .runtime_enabled
             .then(|| SchedulerGuard::new(self.runtime_scheduler.as_ref()));
@@ -746,13 +790,18 @@ impl AppRuntime {
                 .with_context(|| format!("failed to write UI readiness file {}", path.display()))?;
         }
         let duration = options.duration;
+        let browser_shutdown = diagnostic_browser.clone();
         let shutdown = async move {
             tokio::select! {
                 _ = external_shutdown => {}
                 _ = wait_for_duration(duration) => {}
+                _ = wait_for_diagnostic_browser(browser_shutdown) => {}
             }
         };
         let server_result = server.run_with_shutdown(shutdown).await;
+        if let Some(browser) = diagnostic_browser.as_ref() {
+            browser.lock().await.terminate();
+        }
         let final_status = if let Some(guard) = guard.as_mut() {
             let status = self
                 .runtime_scheduler
@@ -779,48 +828,55 @@ impl AppRuntime {
         ready_file: Option<PathBuf>,
         options: UiRunOptions,
     ) -> Result<()> {
-        self.serve_native_tray_with_driver(
+        let launcher: Arc<dyn UiChildLauncher> = if options.diagnostic_browser {
+            Arc::new(DiagnosticBrowserLauncher)
+        } else {
+            UiProcessChildLauncher::system()
+                .map(|launcher| Arc::new(launcher) as Arc<dyn UiChildLauncher>)
+                .unwrap_or_else(|| Arc::new(UnavailableUiChildLauncher))
+        };
+        let request = UiRunRequest {
             bind,
             ui_agent_id,
             requested_theme,
             ready_file,
             options,
-            &NativeTrayDriver,
-        )
-        .await
+        };
+        self.serve_native_tray_with_driver(request, &NativeTrayDriver, launcher)
+            .await
     }
 
     async fn serve_native_tray_with_driver<D: TrayDriver + ?Sized>(
         self: Arc<Self>,
-        bind: SocketAddr,
-        ui_agent_id: String,
-        requested_theme: Option<ThemePreference>,
-        ready_file: Option<PathBuf>,
-        options: UiRunOptions,
+        request: UiRunRequest,
         driver: &D,
+        launcher: Arc<dyn UiChildLauncher>,
     ) -> Result<()> {
+        let UiRunRequest {
+            bind,
+            ui_agent_id,
+            requested_theme,
+            ready_file,
+            options,
+        } = request;
         if !options.runtime_enabled {
             bail!("native tray requires the production runtime");
         }
+        if ready_file.is_some() {
+            bail!("native tray does not expose a resident UI URL, so --ready-file is unsupported");
+        }
         let _instance_guard = TrayInstanceGuard::acquire(&self.config.data_dir)
             .context("a native tray is already running for this data directory")?;
-        let (server, tray_control) = self
-            .prepare_ui_server(
-                bind,
-                ui_agent_id,
-                requested_theme,
-                WindowClosePolicy::KeepServerRunning,
-            )
-            .await?;
-        let address = server
-            .local_addr()
-            .context("failed to read native tray UI address")?;
-        let url = format!("http://{address}");
-        println!("ThenDock UI: {url}");
-        if let Some(path) = &ready_file {
-            write_ready_file(path, &url)
-                .with_context(|| format!("failed to write UI readiness file {}", path.display()))?;
-        }
+        let tray_control = Arc::new(RecordingTrayControl::new(
+            self.recording.clone(),
+            self.consent_store.clone(),
+        ));
+        let factory = Arc::new(RuntimeUiServiceFactory {
+            runtime: self.clone(),
+            ui_agent_id,
+            requested_theme,
+        });
+        let session_host = Arc::new(OnDemandUiHost::new(bind, factory, launcher));
 
         let mut guard = SchedulerGuard::new(self.runtime_scheduler.as_ref());
         let start_status = self
@@ -835,13 +891,17 @@ impl AppRuntime {
         }
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let host = driver.make_host(url, shutdown_tx.clone());
+        let ui_entry: Arc<dyn TrayUiEntry> = Arc::new(ScheduledUiEntry {
+            host: session_host.clone(),
+            handle: tokio::runtime::Handle::current(),
+        });
+        let host = driver.make_host(ui_entry, shutdown_tx.clone());
         let controller = Arc::new(NativeTrayController::new(
             tray_control,
             host,
             DEFAULT_TIMED_PAUSE,
         ));
-        let tray_session = match driver.spawn(controller, shutdown_tx) {
+        let tray_session = match driver.spawn(controller, shutdown_tx.clone()) {
             Ok(session) => session,
             Err(error) => {
                 let _ = self.runtime_scheduler.stop();
@@ -850,19 +910,14 @@ impl AppRuntime {
                 bail!("failed to start native Windows tray: {error}");
             }
         };
+        let monitor = tokio::spawn(session_host.clone().monitor(shutdown_rx.clone()));
 
         let duration = options.duration;
-        let server_result = server
-            .run_with_shutdown(async move {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = wait_for_duration(duration) => {}
-                    _ = async move {
-                        let _ = shutdown_rx.wait_for(|shutdown| *shutdown).await;
-                    } => {}
-                }
-            })
-            .await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = wait_for_duration(duration) => {}
+            _ = shutdown_rx.wait_for(|shutdown| *shutdown) => {}
+        }
         tray_session.request_exit();
         let tray_result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -877,7 +932,9 @@ impl AppRuntime {
             guard.disarm();
         }
         let _ = self.application.shutdown();
-        server_result.context("native tray UI server failed")?;
+        let _ = shutdown_tx.send_replace(true);
+        let _ = monitor.await;
+        session_host.shutdown().await;
         match tray_result {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(error))) => bail!("native Windows tray stopped with an error: {error}"),
@@ -897,10 +954,26 @@ impl AppRuntime {
         ui_agent_id: String,
         requested_theme: Option<ThemePreference>,
         window_close_policy: WindowClosePolicy,
+        session: UiSessionSecret,
     ) -> Result<(UiServer, Arc<RecordingTrayControl>)> {
         if !bind.ip().is_loopback() {
             bail!("local UI must bind to a loopback address, got {bind}");
         }
+        let (service, tray_control) =
+            self.build_ui_service(ui_agent_id, requested_theme, window_close_policy)?;
+        let theme = service.theme();
+        let server = UiServer::bind_with_session(service, UiServerConfig { bind, theme }, session)
+            .await
+            .context("failed to bind ThenDock UI server")?;
+        Ok((server, tray_control))
+    }
+
+    fn build_ui_service(
+        self: &Arc<Self>,
+        ui_agent_id: String,
+        requested_theme: Option<ThemePreference>,
+        window_close_policy: WindowClosePolicy,
+    ) -> Result<(UiService, Arc<RecordingTrayControl>)> {
         let grant = self.ensure_grant(&ui_agent_id)?;
         let principal = Principal {
             id: ui_agent_id,
@@ -931,10 +1004,7 @@ impl AppRuntime {
         .with_settings_store(self.ui_preferences.clone())
         .with_application(self.application.clone(), principal)
         .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>);
-        let server = UiServer::bind(service, UiServerConfig { bind, theme })
-            .await
-            .context("failed to bind ThenDock UI server")?;
-        Ok((server, tray_control))
+        Ok((service, tray_control))
     }
 
     pub fn serve_mcp(
@@ -973,6 +1043,44 @@ impl AppRuntime {
     }
 }
 
+struct RuntimeUiServiceFactory {
+    runtime: Arc<AppRuntime>,
+    ui_agent_id: String,
+    requested_theme: Option<ThemePreference>,
+}
+
+impl UiServiceFactory for RuntimeUiServiceFactory {
+    fn create(&self) -> CoreResult<UiService> {
+        let (service, _) = self
+            .runtime
+            .build_ui_service(
+                self.ui_agent_id.clone(),
+                self.requested_theme,
+                WindowClosePolicy::StopServer,
+            )
+            .map_err(|_| CoreError::Unavailable("ui_service_unavailable".into()))?;
+        Ok(service)
+    }
+}
+
+struct ScheduledUiEntry {
+    host: Arc<OnDemandUiHost>,
+    handle: tokio::runtime::Handle,
+}
+
+impl TrayUiEntry for ScheduledUiEntry {
+    fn open(&self) -> CoreResult<()> {
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        let host = self.host.clone();
+        self.handle.spawn(async move {
+            let _ = reply.send(host.open().await.map(|_| ()));
+        });
+        response
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| CoreError::Unavailable("ui_session_open_timed_out".into()))?
+    }
+}
+
 struct RuntimeMcpGate {
     modules: Arc<ModuleController>,
 }
@@ -988,6 +1096,15 @@ pub struct UiRunOptions {
     pub duration: Option<Duration>,
     pub runtime_enabled: bool,
     pub json_status: bool,
+    pub diagnostic_browser: bool,
+}
+
+struct UiRunRequest {
+    bind: SocketAddr,
+    ui_agent_id: String,
+    requested_theme: Option<ThemePreference>,
+    ready_file: Option<PathBuf>,
+    options: UiRunOptions,
 }
 
 impl Default for UiRunOptions {
@@ -996,6 +1113,7 @@ impl Default for UiRunOptions {
             duration: None,
             runtime_enabled: true,
             json_status: false,
+            diagnostic_browser: false,
         }
     }
 }
@@ -1036,6 +1154,13 @@ impl Drop for SchedulerGuard<'_> {
 async fn wait_for_duration(duration: Option<Duration>) {
     match duration {
         Some(duration) => tokio::time::sleep(duration).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn wait_for_diagnostic_browser(browser: Option<Arc<tokio::sync::Mutex<DiagnosticBrowser>>>) {
+    match browser {
+        Some(browser) => browser.lock().await.wait_for_exit().await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -1136,6 +1261,7 @@ mod tests {
         RuntimeSchedulerHooks, SchedulerActivity, SchedulerCapture, SchedulerRetention,
     };
     use crate::tray::{NativeTrayCommand, TrayDriver, TrayHostActions, TraySession};
+    use crate::ui_host::{UiChildHandle, UiChildLauncher};
 
     #[derive(Default)]
     struct Counts {
@@ -1300,14 +1426,19 @@ mod tests {
     struct ScriptedTrayHost {
         opens: AtomicUsize,
         exits: AtomicUsize,
-        ui_url: Mutex<Option<String>>,
+        ui_entry: Mutex<Option<Arc<dyn TrayUiEntry>>>,
         shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     }
 
     impl TrayHostActions for ScriptedTrayHost {
         fn open_ui(&self) -> CoreResult<()> {
             self.opens.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            self.ui_entry
+                .lock()
+                .expect("entry lock")
+                .clone()
+                .ok_or_else(|| CoreError::Unavailable("scripted_ui_entry_unavailable".into()))?
+                .open()
         }
 
         fn request_exit(&self) -> CoreResult<()> {
@@ -1327,10 +1458,10 @@ mod tests {
     impl TrayDriver for ScriptedTrayDriver {
         fn make_host(
             &self,
-            ui_url: String,
+            ui_entry: Arc<dyn TrayUiEntry>,
             shutdown: tokio::sync::watch::Sender<bool>,
         ) -> Arc<dyn TrayHostActions> {
-            *self.host.ui_url.lock().expect("url lock") = Some(ui_url);
+            *self.host.ui_entry.lock().expect("entry lock") = Some(ui_entry);
             *self.host.shutdown.lock().expect("shutdown lock") = Some(shutdown);
             self.host.clone()
         }
@@ -1374,11 +1505,70 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct ScriptedUiState {
+        launches: AtomicUsize,
+        focuses: AtomicUsize,
+        running: AtomicBool,
+        endpoints: Mutex<Vec<String>>,
+    }
+
+    struct ScriptedUiLauncher {
+        state: Arc<ScriptedUiState>,
+    }
+
+    struct ScriptedUiChild {
+        state: Arc<ScriptedUiState>,
+    }
+
+    impl UiChildHandle for ScriptedUiChild {
+        fn is_running(&mut self) -> bool {
+            self.state.running.load(Ordering::SeqCst)
+        }
+
+        fn focus(&mut self) -> CoreResult<()> {
+            self.state.focuses.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn terminate(&mut self) {
+            self.state.running.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl UiChildLauncher for ScriptedUiLauncher {
+        fn launch(
+            &self,
+            session: &thendock_ui::UiSessionLaunch,
+        ) -> CoreResult<Box<dyn UiChildHandle>> {
+            let mut wire = Vec::new();
+            session
+                .write_stdin(&mut wire)
+                .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+            let json: serde_json::Value = serde_json::from_slice(&wire)
+                .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+            assert!(json["bearer_token"]
+                .as_str()
+                .is_some_and(|token| token.len() == 64));
+            self.state
+                .endpoints
+                .lock()
+                .expect("endpoint lock")
+                .push(json["endpoint"].as_str().expect("endpoint").to_owned());
+            self.state.launches.fetch_add(1, Ordering::SeqCst);
+            self.state.running.store(true, Ordering::SeqCst);
+            Ok(Box::new(ScriptedUiChild {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_tray_host_starts_one_scheduler_reuses_open_and_releases_listener() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let (runtime, counts) = test_runtime(&temp);
         let host = Arc::new(ScriptedTrayHost::default());
+        let ui_state = Arc::new(ScriptedUiState::default());
         let driver = ScriptedTrayDriver {
             host: host.clone(),
             commands: vec![
@@ -1389,16 +1579,22 @@ mod tests {
         };
         Arc::new(runtime)
             .serve_native_tray_with_driver(
-                "127.0.0.1:0".parse().expect("loopback"),
-                "local-user".to_owned(),
-                None,
-                None,
-                UiRunOptions {
-                    duration: None,
-                    runtime_enabled: true,
-                    json_status: false,
+                UiRunRequest {
+                    bind: "127.0.0.1:0".parse().expect("loopback"),
+                    ui_agent_id: "local-user".to_owned(),
+                    requested_theme: None,
+                    ready_file: None,
+                    options: UiRunOptions {
+                        duration: None,
+                        runtime_enabled: true,
+                        json_status: false,
+                        diagnostic_browser: false,
+                    },
                 },
                 &driver,
+                Arc::new(ScriptedUiLauncher {
+                    state: ui_state.clone(),
+                }),
             )
             .await
             .expect("scripted native tray host");
@@ -1409,13 +1605,16 @@ mod tests {
         assert_eq!(counts.capture_creates.load(Ordering::SeqCst), 1);
         assert_eq!(counts.activity_stops.load(Ordering::SeqCst), 1);
         assert_eq!(counts.capture_stops.load(Ordering::SeqCst), 1);
-        let url = host
-            .ui_url
+        assert_eq!(ui_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(ui_state.focuses.load(Ordering::SeqCst), 1);
+        let endpoint = ui_state
+            .endpoints
             .lock()
-            .expect("url lock")
-            .clone()
-            .expect("captured UI URL");
-        let address = url
+            .expect("endpoint lock")
+            .first()
+            .expect("captured UI endpoint")
+            .clone();
+        let address = endpoint
             .strip_prefix("http://")
             .expect("loopback URL")
             .parse::<SocketAddr>()
@@ -2017,30 +2216,60 @@ mod tests {
         }
     }
 
+    fn session_client(session: &UiSessionSecret, origin: &str) -> reqwest::Client {
+        let mut wire = Vec::new();
+        session.write_stdin(&mut wire).expect("session JSON");
+        let value: serde_json::Value = serde_json::from_slice(&wire).expect("session value");
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", value["bearer_token"].as_str().expect("bearer"))
+                .parse()
+                .expect("authorization header"),
+        );
+        headers.insert(
+            "x-thendock-csrf",
+            value["csrf_token"]
+                .as_str()
+                .expect("csrf")
+                .parse()
+                .expect("csrf header"),
+        );
+        headers.insert(
+            reqwest::header::ORIGIN,
+            origin.parse().expect("origin header"),
+        );
+        reqwest::Client::builder()
+            .no_proxy()
+            .default_headers(headers)
+            .build()
+            .expect("authenticated test client")
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ui_close_request_stops_runtime_listener_and_capture() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let (runtime, counts) = test_runtime(&temp);
         let runtime = Arc::new(runtime);
         let ready_path = temp.path().join("ui-ready.txt");
+        let session = UiSessionSecret::generate().expect("session");
+        let child_session = session.clone();
         let task_runtime = runtime.clone();
         let ready_clone = ready_path.clone();
         let join = tokio::spawn(async move {
             task_runtime
-                .serve_ui_with_options(
+                .serve_ui_with_optional_theme_and_session(
                     "127.0.0.1:0".parse().expect("loopback"),
                     "local-user".to_owned(),
-                    ThemePreference::System,
+                    Some(ThemePreference::System),
                     Some(ready_clone),
                     UiRunOptions::default(),
+                    child_session,
                 )
                 .await
         });
         let base = wait_for_ready(&runtime, &ready_path).await;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("http client");
+        let client = session_client(&session, &base);
         let closing: serde_json::Value = client
             .post(format!("{base}/api/window/close"))
             .json(&serde_json::json!({}))
@@ -2073,20 +2302,23 @@ mod tests {
         let runtime = Arc::new(runtime);
 
         let ready_path = temp.path().join("duration-ready.txt");
+        let duration_session = UiSessionSecret::generate().expect("duration session");
         let task_runtime = runtime.clone();
         let ready_clone = ready_path.clone();
         let join = tokio::spawn(async move {
             task_runtime
-                .serve_ui_with_options(
+                .serve_ui_with_optional_theme_and_session(
                     "127.0.0.1:0".parse().expect("loopback"),
                     "local-user".to_owned(),
-                    ThemePreference::System,
+                    Some(ThemePreference::System),
                     Some(ready_clone),
                     UiRunOptions {
                         duration: Some(Duration::from_millis(120)),
                         runtime_enabled: true,
                         json_status: false,
+                        diagnostic_browser: false,
                     },
+                    duration_session,
                 )
                 .await
         });
@@ -2101,17 +2333,21 @@ mod tests {
         assert_eq!(counts.capture_stops.load(Ordering::SeqCst), 1);
 
         let ready_path = temp.path().join("shutdown-ready.txt");
+        let shutdown_session = UiSessionSecret::generate().expect("shutdown session");
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let task_runtime = runtime.clone();
         let ready_clone = ready_path.clone();
         let join = tokio::spawn(async move {
             task_runtime
                 .serve_ui_with_shutdown(
-                    "127.0.0.1:0".parse().expect("loopback"),
-                    "local-user".to_owned(),
-                    Some(ThemePreference::System),
-                    Some(ready_clone),
-                    UiRunOptions::default(),
+                    UiRunRequest {
+                        bind: "127.0.0.1:0".parse().expect("loopback"),
+                        ui_agent_id: "local-user".to_owned(),
+                        requested_theme: Some(ThemePreference::System),
+                        ready_file: Some(ready_clone),
+                        options: UiRunOptions::default(),
+                    },
+                    shutdown_session,
                     async move {
                         let _ = shutdown_rx.await;
                     },

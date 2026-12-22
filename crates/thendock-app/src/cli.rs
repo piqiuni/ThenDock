@@ -10,7 +10,7 @@ use serde_json::json;
 use thendock_core::{ContextStore, CoreError, SyntheticScene};
 use thendock_mcp::{CliAction, McpServerConfig, ServiceError};
 use thendock_resource::{ModuleStateSnapshot, ResourceModule};
-use thendock_ui::ThemePreference;
+use thendock_ui::{ThemePreference, UiSessionSecret};
 
 use crate::config::AppConfig;
 use crate::ocr::{handle_internal_worker_entry, prewarm_worker_runtime};
@@ -28,9 +28,9 @@ Usage:
   thendock [--data-dir DIR] modules [--enable A,B] [--disable A,B] [--reset-defaults] [--json]
   thendock [--data-dir DIR] agents status [--json]
   thendock [--data-dir DIR] agents sync [--device-id ID] [--json]
-  thendock [--data-dir DIR] run [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
-  thendock [--data-dir DIR] ui [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--json]
-  thendock [--data-dir DIR] tray [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--json]
+  thendock [--data-dir DIR] run --session-stdin [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--diagnostic-browser] [--json]
+  thendock [--data-dir DIR] ui --session-stdin [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--diagnostic-browser] [--json]
+  thendock [--data-dir DIR] tray [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--diagnostic-browser] [--json]
   thendock [--data-dir DIR] mcp --agent-id ID [--allow-tool-agent-id]
   thendock [--data-dir DIR] grant --bootstrap-admin --agent-id ID --permission manage,search_metadata [--json]
   thendock [--data-dir DIR] <search|context|gaps|evidence|preview-restore|confirm-restore|delete-history|ask|grant|revoke|audit|list-grants> ...
@@ -484,6 +484,8 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: boo
     let mut duration = None;
     let mut runtime_enabled = true;
     let mut json_status = false;
+    let mut session_from_stdin = false;
+    let mut diagnostic_browser = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -491,7 +493,10 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: boo
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
             _ => (arg, None),
         };
-        if matches!(name, "--no-runtime" | "--json") {
+        if matches!(
+            name,
+            "--no-runtime" | "--json" | "--session-stdin" | "--diagnostic-browser"
+        ) {
             if inline.is_some() {
                 bail!("{name} does not accept a value");
             }
@@ -500,8 +505,15 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: boo
                     bail!("tray requires the production runtime and does not accept --no-runtime");
                 }
                 runtime_enabled = false;
-            } else {
+            } else if name == "--json" {
                 json_status = true;
+            } else if name == "--diagnostic-browser" {
+                diagnostic_browser = true;
+            } else {
+                if native_tray {
+                    bail!("tray manages its own on-demand UI session and does not accept --session-stdin");
+                }
+                session_from_stdin = true;
             }
             index += 1;
             continue;
@@ -552,6 +564,18 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: boo
     }
     let bind = config.ui_bind;
     let agent_id = config.ui_agent_id.clone();
+    let session = if native_tray {
+        None
+    } else if session_from_stdin {
+        Some(
+            UiSessionSecret::read_stdin(&mut io::stdin().lock())
+                .context("failed to read UI session credentials from stdin")?,
+        )
+    } else {
+        bail!(
+            "run/ui requires --session-stdin; the trusted parent supplies the per-launch UI session over stdin"
+        );
+    };
     prewarm_worker_runtime();
     let runtime = Arc::new(AppRuntime::open(config)?);
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
@@ -562,6 +586,7 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: boo
         duration,
         runtime_enabled,
         json_status,
+        diagnostic_browser,
     };
     if native_tray {
         tokio_runtime.block_on(
@@ -570,9 +595,14 @@ fn run_ui_command(data_dir: Option<PathBuf>, args: Vec<String>, native_tray: boo
         )
     } else {
         tokio_runtime
-            .block_on(
-                runtime.serve_ui_with_optional_theme(bind, agent_id, theme, ready_file, options),
-            )
+            .block_on(runtime.serve_ui_with_optional_theme_and_session(
+                bind,
+                agent_id,
+                theme,
+                ready_file,
+                options,
+                session.expect("validated non-tray session credential"),
+            ))
             .map(|_| ())
     }
 }

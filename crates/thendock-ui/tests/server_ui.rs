@@ -13,6 +13,38 @@ use thendock_ui::{
     APP_JS, INDEX_HTML, STYLES_CSS,
 };
 
+fn authenticated_client(server: &UiServer) -> reqwest::Client {
+    let launch = server.session_launch().expect("session launch");
+    let mut bytes = Vec::new();
+    launch.write_stdin(&mut bytes).expect("serialize session");
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).expect("session JSON");
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", wire["bearer_token"].as_str().expect("bearer"))
+            .parse()
+            .expect("bearer header"),
+    );
+    headers.insert(
+        "x-thendock-csrf",
+        wire["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .parse()
+            .expect("csrf header"),
+    );
+    headers.insert(
+        reqwest::header::ORIGIN,
+        launch.endpoint().parse().expect("origin header"),
+    );
+    reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .default_headers(headers)
+        .build()
+        .expect("authenticated http client")
+}
+
 #[derive(Default)]
 struct MemorySettingsStore {
     theme: Mutex<Option<ThemePreference>>,
@@ -114,12 +146,9 @@ async fn closing_window_exits_ui_server_while_tray_runtime_continues() {
     )
     .await
     .expect("bind server");
+    let client = authenticated_client(&server);
     let base = format!("http://{}", server.local_addr().expect("local address"));
     let join = tokio::spawn(server.run());
-    let client = reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .build()
-        .expect("http client");
     let session: SessionSnapshot = client
         .get(format!("{base}/api/session"))
         .send()
@@ -184,13 +213,9 @@ async fn detached_window_close_keeps_background_server_and_controller_alive() {
     let server = UiServer::bind(service, UiServerConfig::default())
         .await
         .expect("bind detached server");
+    let client = authenticated_client(&server);
     let base = format!("http://{}", server.local_addr().expect("local address"));
     let join = tokio::spawn(server.run());
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .pool_max_idle_per_host(0)
-        .build()
-        .expect("http client");
 
     let closing: serde_json::Value = client
         .post(format!("{base}/api/window/close"))
@@ -260,15 +285,12 @@ async fn theme_api_requires_manage_and_persists_through_the_settings_store() {
     )
     .await
     .expect("bind denied theme server");
+    let client = authenticated_client(&denied_server);
     let denied_base = format!(
         "http://{}",
         denied_server.local_addr().expect("denied local address")
     );
     let denied_join = tokio::spawn(denied_server.run());
-    let client = reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .build()
-        .expect("denied theme client");
     let denied = client
         .post(format!("{denied_base}/api/theme"))
         .json(&serde_json::json!({"theme": "dark"}))
@@ -304,6 +326,7 @@ async fn theme_api_requires_manage_and_persists_through_the_settings_store() {
     let server = UiServer::bind(service, UiServerConfig::default())
         .await
         .expect("bind theme server");
+    let client = authenticated_client(&server);
     let base = format!("http://{}", server.local_addr().expect("local address"));
     let join = tokio::spawn(server.run());
     let updated: serde_json::Value = client
@@ -358,6 +381,7 @@ async fn theme_api_requires_manage_and_persists_through_the_settings_store() {
     )
     .await
     .expect("bind restarted theme server");
+    let restarted_client = authenticated_client(&restarted_server);
     let restarted_base = format!(
         "http://{}",
         restarted_server
@@ -365,7 +389,7 @@ async fn theme_api_requires_manage_and_persists_through_the_settings_store() {
             .expect("restarted local address")
     );
     let restarted_join = tokio::spawn(restarted_server.run());
-    let restarted_session: SessionSnapshot = client
+    let restarted_session: SessionSnapshot = restarted_client
         .get(format!("{restarted_base}/api/session"))
         .send()
         .await
@@ -391,12 +415,9 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
     let server = UiServer::bind(service, UiServerConfig::default())
         .await
         .expect("bind server");
+    let client = authenticated_client(&server);
     let base = format!("http://{}", server.local_addr().expect("local address"));
     let join = tokio::spawn(server.run());
-    let client = reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .build()
-        .expect("http client");
 
     let html = client
         .get(format!("{base}/"))
@@ -662,12 +683,9 @@ async fn tray_control_reads_and_updates_shared_recording_state() {
     let server = UiServer::bind(service, UiServerConfig::default())
         .await
         .expect("bind server");
+    let client = authenticated_client(&server);
     let base = format!("http://{}", server.local_addr().expect("local address"));
     let join = tokio::spawn(server.run());
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("http client");
 
     let paused: serde_json::Value = client
         .post(format!("{base}/api/tray"))

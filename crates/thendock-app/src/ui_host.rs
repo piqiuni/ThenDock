@@ -1,0 +1,485 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use thendock_core::{CoreError, CoreResult};
+use thendock_ui::{
+    UiServer, UiServerConfig, UiServerError, UiService, UiSessionLaunch, UiSessionSecret,
+};
+use tokio::sync::{watch, Mutex};
+
+const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) enum UiSessionOpen {
+    Started,
+    Focused,
+}
+
+pub(crate) trait UiChildHandle: Send {
+    fn is_running(&mut self) -> bool;
+    fn focus(&mut self) -> CoreResult<()>;
+    fn terminate(&mut self);
+}
+
+pub(crate) trait UiChildLauncher: Send + Sync {
+    fn launch(&self, session: &UiSessionLaunch) -> CoreResult<Box<dyn UiChildHandle>>;
+}
+
+pub(crate) trait UiServiceFactory: Send + Sync {
+    fn create(&self) -> CoreResult<UiService>;
+}
+
+struct ActiveUiSession {
+    child: Box<dyn UiChildHandle>,
+    stop: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<Result<(), UiServerError>>,
+}
+
+pub(crate) struct OnDemandUiHost {
+    bind: SocketAddr,
+    factory: Arc<dyn UiServiceFactory>,
+    launcher: Arc<dyn UiChildLauncher>,
+    active: Mutex<Option<ActiveUiSession>>,
+}
+
+impl OnDemandUiHost {
+    pub(crate) fn new(
+        bind: SocketAddr,
+        factory: Arc<dyn UiServiceFactory>,
+        launcher: Arc<dyn UiChildLauncher>,
+    ) -> Self {
+        Self {
+            bind,
+            factory,
+            launcher,
+            active: Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn open(&self) -> CoreResult<UiSessionOpen> {
+        let mut active = self.active.lock().await;
+        if let Some(session) = active.as_mut() {
+            if !session.join.is_finished() && session.child.is_running() {
+                session.child.focus()?;
+                return Ok(UiSessionOpen::Focused);
+            }
+            if let Some(expired) = active.take() {
+                stop_session(expired).await;
+            }
+        }
+
+        let secret = UiSessionSecret::generate().map_err(|error| {
+            CoreError::Unavailable(format!("ui_session_credentials_unavailable: {error}"))
+        })?;
+        let service = self.factory.create()?;
+        let theme = service.theme();
+        let server = UiServer::bind_with_session(
+            service,
+            UiServerConfig {
+                bind: self.bind,
+                theme,
+            },
+            secret,
+        )
+        .await
+        .map_err(|error| CoreError::Unavailable(format!("ui_session_bind_failed: {error}")))?;
+        let launch = server.session_launch().map_err(|error| {
+            CoreError::Unavailable(format!("ui_session_launch_unavailable: {error}"))
+        })?;
+        let (stop, mut stop_rx) = watch::channel(false);
+        let join = tokio::spawn(async move {
+            server
+                .run_with_shutdown(async move {
+                    let _ = stop_rx.wait_for(|stop| *stop).await;
+                })
+                .await
+        });
+        let child = match self.launcher.launch(&launch) {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = stop.send(true);
+                let _ = tokio::time::timeout(SESSION_STOP_TIMEOUT, join).await;
+                return Err(error);
+            }
+        };
+        *active = Some(ActiveUiSession { child, stop, join });
+        Ok(UiSessionOpen::Started)
+    }
+
+    pub(crate) async fn reap_exited(&self) {
+        let mut active = self.active.lock().await;
+        let expired = active
+            .as_mut()
+            .is_some_and(|session| session.join.is_finished() || !session.child.is_running());
+        if expired {
+            if let Some(session) = active.take() {
+                stop_session(session).await;
+            }
+        }
+    }
+
+    pub(crate) async fn monitor(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    self.reap_exited().await;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        if let Some(session) = self.active.lock().await.take() {
+            stop_session(session).await;
+        }
+    }
+}
+
+async fn stop_session(mut session: ActiveUiSession) {
+    let _ = session.stop.send(true);
+    session.child.terminate();
+    let _ = tokio::time::timeout(SESSION_STOP_TIMEOUT, &mut session.join).await;
+}
+
+pub(crate) struct UiProcessChildLauncher {
+    program: PathBuf,
+}
+
+pub(crate) struct UnavailableUiChildLauncher;
+
+impl UiChildLauncher for UnavailableUiChildLauncher {
+    fn launch(&self, _session: &UiSessionLaunch) -> CoreResult<Box<dyn UiChildHandle>> {
+        Err(CoreError::Unavailable(
+            "ui_child_executable_unavailable".into(),
+        ))
+    }
+}
+
+impl UiProcessChildLauncher {
+    pub(crate) fn system() -> Option<Self> {
+        let executable = std::env::current_exe().ok()?;
+        let directory = executable.parent()?;
+        [
+            "thendock-ui-gpui.exe",
+            "thendock-ui.exe",
+            "thendock-ui-gpui",
+            "thendock-ui",
+        ]
+        .into_iter()
+        .map(|name| directory.join(name))
+        .find(|candidate| candidate.is_file())
+        .map(|program| Self { program })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+}
+
+struct ProcessUiChild {
+    child: Child,
+}
+
+impl UiChildHandle for ProcessUiChild {
+    fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn focus(&mut self) -> CoreResult<()> {
+        focus_process_window(self.child.id())
+    }
+
+    fn terminate(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl UiChildLauncher for UiProcessChildLauncher {
+    fn launch(&self, session: &UiSessionLaunch) -> CoreResult<Box<dyn UiChildHandle>> {
+        let mut child = self
+            .command()
+            .spawn()
+            .map_err(|error| CoreError::Unavailable(format!("ui_child_launch_failed: {error}")))?;
+        let write_result = child
+            .stdin
+            .take()
+            .ok_or_else(|| CoreError::Unavailable("ui_child_stdin_unavailable".into()))
+            .and_then(|mut stdin| {
+                session
+                    .write_stdin(&mut stdin)
+                    .map_err(|_| CoreError::Unavailable("ui_child_credential_write_failed".into()))
+            });
+        if let Err(error) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(Box::new(ProcessUiChild { child }))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn focus_process_window(process_id: u32) -> CoreResult<()> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+        SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_TOOLWINDOW,
+    };
+
+    struct Search {
+        process_id: u32,
+        matches: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn find_owner(hwnd: HWND, parameter: LPARAM) -> BOOL {
+        if parameter == 0 || hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let search = &mut *(parameter as *mut Search);
+        if !GetWindow(hwnd, GW_OWNER).is_null()
+            || (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0
+        {
+            return 1;
+        }
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if owner != search.process_id {
+            return 1;
+        }
+        if search.matches.len() < 2 {
+            search.matches.push(hwnd);
+        }
+        1
+    }
+
+    let mut search = Search {
+        process_id,
+        matches: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(find_owner), (&mut search as *mut Search) as LPARAM);
+    }
+    let hwnd = match search.matches.as_slice() {
+        [hwnd] => *hwnd,
+        [] => return Err(CoreError::Unavailable("ui_child_window_unavailable".into())),
+        _ => return Err(CoreError::Unavailable("ui_child_window_ambiguous".into())),
+    };
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        if SetForegroundWindow(hwnd) == 0 {
+            return Err(CoreError::Unavailable("ui_child_focus_failed".into()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn focus_process_window(_process_id: u32) -> CoreResult<()> {
+    Err(CoreError::Unavailable("ui_child_focus_unavailable".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    use serde_json::Value;
+
+    struct DemoServiceFactory;
+
+    impl UiServiceFactory for DemoServiceFactory {
+        fn create(&self) -> CoreResult<UiService> {
+            Ok(UiService::demo())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        launches: AtomicUsize,
+        focuses: AtomicUsize,
+        running: AtomicBool,
+        launch_json: StdMutex<Vec<Value>>,
+    }
+
+    struct FakeLauncher {
+        state: Arc<FakeState>,
+        fail: bool,
+    }
+
+    struct FakeChild {
+        state: Arc<FakeState>,
+    }
+
+    impl UiChildHandle for FakeChild {
+        fn is_running(&mut self) -> bool {
+            self.state.running.load(Ordering::SeqCst)
+        }
+
+        fn focus(&mut self) -> CoreResult<()> {
+            self.state.focuses.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn terminate(&mut self) {
+            self.state.running.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl UiChildLauncher for FakeLauncher {
+        fn launch(&self, session: &UiSessionLaunch) -> CoreResult<Box<dyn UiChildHandle>> {
+            let mut wire = Vec::new();
+            session
+                .write_stdin(&mut wire)
+                .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+            let value: Value = serde_json::from_slice(&wire)
+                .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+            self.state.launches.fetch_add(1, Ordering::SeqCst);
+            self.state
+                .launch_json
+                .lock()
+                .expect("json lock")
+                .push(value);
+            if self.fail {
+                return Err(CoreError::Unavailable("synthetic_launch_failure".into()));
+            }
+            self.state.running.store(true, Ordering::SeqCst);
+            Ok(Box::new(FakeChild {
+                state: Arc::clone(&self.state),
+            }))
+        }
+    }
+
+    fn unused_loopback_port() -> SocketAddr {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("temporary listener");
+        listener.local_addr().expect("temporary address")
+    }
+
+    async fn assert_port_closed(address: SocketAddr) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if tokio::net::TcpStream::connect(address).await.is_err() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "listener {address} remained open"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_open_reuses_one_session_and_child_exit_closes_listener() {
+        let state = Arc::new(FakeState::default());
+        let host = Arc::new(OnDemandUiHost::new(
+            "127.0.0.1:0".parse().expect("loopback"),
+            Arc::new(DemoServiceFactory),
+            Arc::new(FakeLauncher {
+                state: Arc::clone(&state),
+                fail: false,
+            }),
+        ));
+
+        assert!(matches!(
+            host.open().await.expect("first open"),
+            UiSessionOpen::Started
+        ));
+        assert!(matches!(
+            host.open().await.expect("second open"),
+            UiSessionOpen::Focused
+        ));
+        assert_eq!(state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(state.focuses.load(Ordering::SeqCst), 1);
+        let first = state.launch_json.lock().expect("json lock")[0].clone();
+        let endpoint = first["endpoint"].as_str().expect("endpoint");
+        let bearer = first["bearer_token"].as_str().expect("bearer");
+        assert_eq!(bearer.len(), 64);
+        assert!(!endpoint.contains(bearer));
+        let address: SocketAddr = endpoint
+            .strip_prefix("http://")
+            .expect("http endpoint")
+            .parse()
+            .expect("socket address");
+
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(format!("{endpoint}/api/session"))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .expect("session response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        state.running.store(false, Ordering::SeqCst);
+        host.reap_exited().await;
+        assert_port_closed(address).await;
+
+        assert!(matches!(
+            host.open().await.expect("third open"),
+            UiSessionOpen::Started
+        ));
+        assert_eq!(state.launches.load(Ordering::SeqCst), 2);
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_child_launch_releases_the_new_listener() {
+        let state = Arc::new(FakeState::default());
+        let host = OnDemandUiHost::new(
+            "127.0.0.1:0".parse().expect("loopback"),
+            Arc::new(DemoServiceFactory),
+            Arc::new(FakeLauncher {
+                state: Arc::clone(&state),
+                fail: true,
+            }),
+        );
+        assert!(matches!(
+            host.open().await,
+            Err(CoreError::Unavailable(message)) if message == "synthetic_launch_failure"
+        ));
+        let launch = state.launch_json.lock().expect("json lock")[0].clone();
+        let address: SocketAddr = launch["endpoint"]
+            .as_str()
+            .expect("endpoint")
+            .strip_prefix("http://")
+            .expect("http endpoint")
+            .parse()
+            .expect("socket address");
+        assert_port_closed(address).await;
+        assert!(host.active.lock().await.is_none());
+    }
+
+    #[test]
+    fn unused_port_helper_stays_loopback_only() {
+        let address = unused_loopback_port();
+        assert!(address.ip().is_loopback());
+    }
+
+    #[test]
+    fn production_child_command_never_places_credentials_in_argv() {
+        let launcher = UiProcessChildLauncher {
+            program: PathBuf::from("synthetic-ui-child.exe"),
+        };
+        let command = launcher.command();
+        assert_eq!(command.get_args().count(), 0);
+    }
+}

@@ -18,6 +18,38 @@ use thendock_ui::{DisabledOcr, TrayRuntime, UiLifecycle, UiServer, UiServerConfi
 
 const PRINCIPAL_ID: &str = "local-user";
 
+fn authenticated_client(server: &UiServer) -> reqwest::Client {
+    let launch = server.session_launch().expect("session launch");
+    let mut bytes = Vec::new();
+    launch.write_stdin(&mut bytes).expect("serialize session");
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).expect("session JSON");
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", wire["bearer_token"].as_str().expect("bearer"))
+            .parse()
+            .expect("authorization header"),
+    );
+    headers.insert(
+        "x-thendock-csrf",
+        wire["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .parse()
+            .expect("csrf header"),
+    );
+    headers.insert(
+        reqwest::header::ORIGIN,
+        launch.endpoint().parse().expect("origin header"),
+    );
+    reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .default_headers(headers)
+        .build()
+        .expect("authenticated HTTP client")
+}
+
 struct FakeRestoreBackend {
     preview_calls: AtomicUsize,
     execute_calls: AtomicUsize,
@@ -258,13 +290,24 @@ async fn restore_http_flow_is_preview_first_selective_revocable_and_non_replayab
     let server = UiServer::bind(fixture.service.clone(), UiServerConfig::default())
         .await
         .expect("bind restore UI server");
+    let client = authenticated_client(&server);
     let base = format!("http://{}", server.local_addr().expect("local address"));
     let join = tokio::spawn(server.run());
-    let client = reqwest::Client::builder()
+    let unauthenticated = reqwest::Client::builder()
         .no_proxy()
-        .pool_max_idle_per_host(0)
         .build()
-        .expect("HTTP client");
+        .expect("unauthenticated HTTP client");
+    let denied = unauthenticated
+        .post(format!("{base}/api/restore/preview"))
+        .json(&serde_json::json!({
+            "observation_ids": ["obs-browser-review"],
+            "overwrite": false
+        }))
+        .send()
+        .await
+        .expect("unauthenticated restore response");
+    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(fixture.backend.preview_calls.load(Ordering::SeqCst), 0);
 
     let preview: serde_json::Value = client
         .post(format!("{base}/api/restore/preview"))

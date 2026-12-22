@@ -8,6 +8,7 @@ pub mod adapters;
 mod capture;
 pub mod cli;
 pub mod config;
+mod diagnostic_browser;
 pub mod doctor;
 pub mod encrypted_store;
 pub mod grants;
@@ -18,6 +19,7 @@ pub mod runtime;
 mod runtime_support;
 pub mod scheduler;
 mod tray;
+mod ui_host;
 mod ui_preferences;
 
 pub use config::{AppConfig, KeySource};

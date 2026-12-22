@@ -13,7 +13,7 @@ use thendock_core::{
     Timestamp, VisualEvidence,
 };
 use thendock_mcp::base64_encode;
-use thendock_ui::{canonical_evidence_path, EvidenceDetail, EvidenceValidity};
+use thendock_ui::{canonical_evidence_path, EvidenceDetail, EvidenceValidity, UiSessionSecret};
 
 const PASSPHRASE: &str = "synthetic-test-passphrase";
 const BODY_SECRET: &str = "SYNTH_BODY_SECRET_7F31";
@@ -683,25 +683,65 @@ impl Drop for UiChild {
     }
 }
 
+fn write_ui_session(child: &mut Child, session: &UiSessionSecret) {
+    let mut stdin = child.stdin.take().expect("UI session stdin");
+    session
+        .write_stdin(&mut stdin)
+        .expect("write UI session credential");
+}
+
+fn ui_session_client(session: &UiSessionSecret, base_url: &str) -> reqwest::Client {
+    let mut wire = Vec::new();
+    session.write_stdin(&mut wire).expect("session JSON");
+    let value: Value = serde_json::from_slice(&wire).expect("session value");
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", value["bearer_token"].as_str().expect("bearer"))
+            .parse()
+            .expect("authorization header"),
+    );
+    headers.insert(
+        "x-thendock-csrf",
+        value["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .parse()
+            .expect("csrf header"),
+    );
+    headers.insert(
+        reqwest::header::ORIGIN,
+        base_url.parse().expect("origin header"),
+    );
+    reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .build()
+        .expect("UI HTTP client")
+}
+
 async fn start_ui(
     data_dir: &Path,
     agent_id: &str,
     ready_path: &Path,
 ) -> (UiChild, String, reqwest::Client) {
+    let session = UiSessionSecret::generate().expect("generate UI session");
     let mut child = test_command(env!("CARGO_BIN_EXE_thendock"), data_dir)
         .args([
             "ui",
+            "--session-stdin",
             "--agent-id",
             agent_id,
             "--ready-file",
             ready_path.to_str().expect("ready path UTF-8"),
             "--no-runtime",
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn production UI");
+    write_ui_session(&mut child, &session);
     let deadline = Instant::now() + Duration::from_secs(15);
     let base_url = loop {
         if let Ok(contents) = fs::read_to_string(ready_path) {
@@ -730,10 +770,7 @@ async fn start_ui(
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
     let child = UiChild(Some(child));
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("UI HTTP client");
+    let client = ui_session_client(&session, &base_url);
     let health = client
         .get(format!("{base_url}/healthz"))
         .send()
@@ -923,20 +960,23 @@ async fn production_binaries_share_encrypted_state_and_authorization() {
     assert_eq!(mcp_full, cli_full);
 
     let ready_path = temp.path().join("ui-ready.txt");
+    let ui_session = UiSessionSecret::generate().expect("generate UI session");
     let mut ui_child = test_command(env!("CARGO_BIN_EXE_thendock"), &data_dir)
         .args([
             "ui",
+            "--session-stdin",
             "--agent-id",
             "agent-full",
             "--ready-file",
             ready_path.to_str().unwrap(),
             "--no-runtime",
         ])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn production UI");
+    write_ui_session(&mut ui_child, &ui_session);
     let deadline = Instant::now() + Duration::from_secs(15);
     let base_url = loop {
         if let Ok(contents) = fs::read_to_string(&ready_path) {
@@ -964,10 +1004,7 @@ async fn production_binaries_share_encrypted_state_and_authorization() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("HTTP client");
+    let client = ui_session_client(&ui_session, &base_url);
     let health_response = client
         .get(format!("{base_url}/healthz"))
         .send()
@@ -1076,9 +1113,11 @@ fn run_command_accepts_finite_duration_and_reports_stopped_status() {
     assert_success(&grant, "bootstrap local UI grant");
 
     let ready_path = temp.path().join("run-ready.txt");
-    let output = test_command(env!("CARGO_BIN_EXE_thendock"), &data_dir)
+    let session = UiSessionSecret::generate().expect("generate run session");
+    let mut child = test_command(env!("CARGO_BIN_EXE_thendock"), &data_dir)
         .args([
             "run",
+            "--session-stdin",
             "--duration",
             "1",
             "--no-runtime",
@@ -1088,8 +1127,13 @@ fn run_command_accepts_finite_duration_and_reports_stopped_status() {
             ready_path.to_str().unwrap(),
             "--json",
         ])
-        .output()
-        .expect("run finite duration");
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn finite duration run");
+    write_ui_session(&mut child, &session);
+    let output = child.wait_with_output().expect("run finite duration");
     assert!(
         output.status.success(),
         "run failed\nstdout: {}\nstderr: {}",
