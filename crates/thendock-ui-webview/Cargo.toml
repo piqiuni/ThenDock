@@ -1,0 +1,15 @@
+[package]
+name = "thendock-ui-webview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.90"
+description = "ThenDock minimal wry/WebView2 independent-shell fallback prototype"
+
+[dependencies]
+tao = { version = "=0.37.3", default-features = false, features = ["rwh_06"] }
+wry = { version = "=0.57.4", default-features = false }
+
+[[bin]]
+name = "thendock-ui-webview"
+path = "src/main.rs"
