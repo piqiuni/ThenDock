@@ -813,16 +813,22 @@ impl OfficeAdapter {
                             ),
                             verified: true,
                         },
-                        Ok(_) => RestoreItemResult {
-                            item_id: item.id.clone(),
-                            status: RestoreStatus::Succeeded,
-                            message: format!(
-                                "Opened the current document in {} and requested {}; location was not independently verified.",
-                                application_label,
-                                description
-                            ),
-                            verified: false,
-                        },
+                        Ok(position_outcome) => {
+                            let readback_status = position_readback_status(
+                                position_outcome.detail.as_deref(),
+                            )
+                            .map(|detail| format!(" (readback status: {detail})"))
+                            .unwrap_or_default();
+                            RestoreItemResult {
+                                item_id: item.id.clone(),
+                                status: RestoreStatus::Succeeded,
+                                message: format!(
+                                    "Opened the current document in {} and requested {}; location was not independently verified{}.",
+                                    application_label, description, readback_status
+                                ),
+                                verified: false,
+                            }
+                        }
                         Err(error) => RestoreItemResult {
                             item_id: item.id.clone(),
                             status: RestoreStatus::Failed,
@@ -994,6 +1000,16 @@ fn position_candidate(value: &Value) -> Option<Value> {
     }
 }
 
+fn position_readback_status(detail: Option<&str>) -> Option<&str> {
+    let detail = detail?.trim();
+    (!detail.is_empty()
+        && detail.len() <= 80
+        && detail
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+    .then_some(detail)
+}
+
 pub struct WordAdapter {
     inner: OfficeAdapter,
 }
@@ -1153,6 +1169,17 @@ impl RestoreAdapter for PowerPointAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn position_readback_status_accepts_only_fixed_safe_tokens() {
+        assert_eq!(
+            position_readback_status(Some("word_combined_position_unverified")),
+            Some("word_combined_position_unverified")
+        );
+        assert_eq!(position_readback_status(Some(" C:/private/path ")), None);
+        assert_eq!(position_readback_status(Some("two words")), None);
+        assert_eq!(position_readback_status(None), None);
+    }
 
     #[test]
     fn system_adapters_use_the_platform_office_position_restorer() {
