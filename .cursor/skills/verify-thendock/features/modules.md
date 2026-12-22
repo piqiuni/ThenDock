@@ -134,7 +134,7 @@ must be exercised separately.
 | Cross-process live stop/restart for activity and capture | `PASS` | Injected scheduler hooks; no desktop access |
 | Adapter/MCP gating and idle MCP cancellation | `PASS` | Synthetic API calls and blocked stub reader |
 | Battery/load recovery preserving user-disabled modules | `PASS` | Deterministic clock and resource signals |
-| Real per-module process-tree measurement | `BLOCKED` | Requires separate authorization and dedicated Windows desktop |
+| Real per-module process-tree measurement | `FAIL` | Authorized Windows 11 isolated virtual desktop, candidate `3f40bcd`: 6 modules, 48/48 raw phases complete; `screen_capture` returned, five modules retain 1-4 transient thread/handle delta under strict zero tolerance; listeners 1 and buffer 0 throughout |
 | Real OCR worker start/cancel/release | `PASS` (synthetic pixels) | Windows.Media.Ocr with installed local packs; real desktop capture remains `BLOCKED` |
 
 Do not mark the real rows as PASS from synthetic unit tests. The measurement
