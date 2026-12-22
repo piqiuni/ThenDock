@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
-const { randomUUID } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -278,6 +278,12 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
   let browserPage;
   let origin;
   const allowedOrigins = new Set();
+  let currentSession;
+
+  const credentialHeaders = () => ({
+    Authorization: `Bearer ${currentSession.bearer_token}`,
+    'x-thendock-csrf': currentSession.csrf_token
+  });
 
   const scratchFile = name => {
     if (typeof name !== 'string' || !name || path.isAbsolute(name)) {
@@ -418,6 +424,7 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     }
     const response = await fetch(`${url.origin}/healthz`, {
       redirect: 'error',
+      headers: credentialHeaders(),
       signal: AbortSignal.timeout(5000)
     });
     if (!response.ok) {
@@ -452,7 +459,8 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
       const launched = await playwright.chromium.launchPersistentContext(profile, {
         channel: 'msedge',
         headless: true,
-        timezoneId: browserTimezone
+        timezoneId: browserTimezone,
+        extraHTTPHeaders: credentialHeaders()
       });
       recordStep('browser.launch', 'PASS', {
         engine: 'msedge',
@@ -484,20 +492,27 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     if (fs.existsSync(ready)) {
       await fs.promises.rm(ready, { force: true });
     }
-    const uiArgs = ['ui', '--agent-id', 'verify', '--no-runtime', '--bind', '127.0.0.1:0',
+    const uiArgs = ['ui', '--session-stdin', '--agent-id', 'verify', '--no-runtime', '--bind', '127.0.0.1:0',
       '--ready-file', ready, '--duration', '90'];
     if (options.simulateStartupFailure) {
       uiArgs.push('--verification-simulated-startup-failure');
     }
+    currentSession = {
+      schema_version: 1,
+      bearer_token: randomBytes(32).toString('hex'),
+      csrf_token: randomBytes(32).toString('hex')
+    };
     childLaunchError = undefined;
     const startedChild = spawn(executable, uiArgs, {
       cwd: repoRoot,
       env: childEnv,
       windowsHide: true,
-      stdio: 'ignore'
+      stdio: ['pipe', 'ignore', 'ignore']
     });
     child = startedChild;
     startedChild.on('error', error => { childLaunchError = error; });
+    startedChild.stdin.on('error', () => {});
+    startedChild.stdin.end(`${JSON.stringify(currentSession)}\n`, 'utf8');
     try {
       await once(startedChild, 'spawn');
     } catch {
@@ -506,6 +521,9 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     const nextOrigin = await doctor();
     origin = nextOrigin;
     allowedOrigins.add(nextOrigin);
+    if (browserContext) {
+      await browserContext.setExtraHTTPHeaders(credentialHeaders());
+    }
     return nextOrigin;
   }
 

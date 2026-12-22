@@ -1,9 +1,6 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
@@ -16,6 +13,7 @@ use thendock_core::{
 };
 use thendock_mcp::GrantStore;
 use thendock_privacy::RecordingConsentState;
+use thendock_ui::UiSessionSecret;
 
 const PASSPHRASE: &str = "synthetic-alpha-privacy-passphrase";
 const HISTORY_SECRET: &str = "SYNTH_ALPHA_PRIVACY_HISTORY_5E7A";
@@ -81,6 +79,35 @@ fn prepare_data_dir(temp: &TempDir) -> PathBuf {
         .expect("grant isolated UI principal");
     drop(runtime);
     data_dir
+}
+
+fn run_ui_with_session(binary: &str, data_dir: &Path, mode: &str, no_runtime: bool) -> Output {
+    let session = UiSessionSecret::generate().expect("generate UI session");
+    let mut command = command(binary, data_dir);
+    command.args([
+        mode,
+        "--session-stdin",
+        "--duration",
+        "1",
+        "--agent-id",
+        "local-user",
+    ]);
+    if no_runtime {
+        command.arg("--no-runtime");
+    }
+    command.arg("--json");
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("start {mode}: {error}"));
+    let mut stdin = child.stdin.take().expect("UI session stdin");
+    session
+        .write_stdin(&mut stdin)
+        .expect("write UI session credential");
+    drop(stdin);
+    child.wait_with_output().expect("wait for UI child")
 }
 
 fn command(binary: &str, data_dir: &Path) -> Command {
@@ -210,17 +237,7 @@ fn startup_modes_do_not_start_collection_without_consent() {
     let binary = env!("CARGO_BIN_EXE_thendock");
 
     for mode in ["run", "ui"] {
-        let output = command(binary, &data_dir)
-            .args([
-                mode,
-                "--duration",
-                "1",
-                "--agent-id",
-                "local-user",
-                "--json",
-            ])
-            .output()
-            .unwrap_or_else(|error| panic!("start {mode}: {error}"));
+        let output = run_ui_with_session(binary, &data_dir, mode, false);
         assert_success(&output, mode);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let events: Vec<Value> = stdout
@@ -239,18 +256,7 @@ fn startup_modes_do_not_start_collection_without_consent() {
     }
 
     for mode in ["run", "ui"] {
-        let output = command(binary, &data_dir)
-            .args([
-                mode,
-                "--duration",
-                "1",
-                "--agent-id",
-                "local-user",
-                "--no-runtime",
-                "--json",
-            ])
-            .output()
-            .unwrap_or_else(|error| panic!("start {mode} --no-runtime: {error}"));
+        let output = run_ui_with_session(binary, &data_dir, mode, true);
         assert_success(&output, mode);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let event: Value = stdout
@@ -329,25 +335,68 @@ impl Drop for ChildGuard {
     }
 }
 
-fn spawn_no_runtime_ui(data_dir: &Path, ready_path: &Path) -> ChildGuard {
-    let child = command(env!("CARGO_BIN_EXE_thendock"), data_dir)
-        .args([
-            "ui",
-            "--duration",
-            "30",
-            "--agent-id",
-            "local-user",
-            "--no-runtime",
-            "--ready-file",
-            ready_path.to_str().unwrap(),
-            "--json",
-        ])
-        .stdin(Stdio::null())
+fn spawn_isolated_ui(
+    data_dir: &Path,
+    ready_path: &Path,
+    no_runtime: bool,
+) -> (ChildGuard, UiSessionSecret) {
+    let session = UiSessionSecret::generate().expect("generate UI session");
+    let mut command = command(env!("CARGO_BIN_EXE_thendock"), data_dir);
+    command.args([
+        "ui",
+        "--session-stdin",
+        "--duration",
+        "30",
+        "--agent-id",
+        "local-user",
+        "--ready-file",
+        ready_path.to_str().unwrap(),
+        "--json",
+    ]);
+    if no_runtime {
+        command.arg("--no-runtime");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn isolated UI");
-    ChildGuard::new(child)
+    let mut stdin = child.stdin.take().expect("UI session stdin");
+    session
+        .write_stdin(&mut stdin)
+        .expect("write UI session credential");
+    (ChildGuard::new(child), session)
+}
+
+fn session_client(session: &UiSessionSecret, base_url: &str) -> reqwest::Client {
+    let mut wire = Vec::new();
+    session.write_stdin(&mut wire).expect("session JSON");
+    let value: Value = serde_json::from_slice(&wire).expect("session value");
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        format!("Bearer {}", value["bearer_token"].as_str().expect("bearer"))
+            .parse()
+            .expect("authorization header"),
+    );
+    headers.insert(
+        "x-thendock-csrf",
+        value["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .parse()
+            .expect("csrf header"),
+    );
+    headers.insert(
+        reqwest::header::ORIGIN,
+        base_url.parse().expect("origin header"),
+    );
+    reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .build()
+        .expect("isolated HTTP client")
 }
 
 async fn wait_for_ready_url(child: &mut ChildGuard, ready_path: &Path) -> String {
@@ -403,34 +452,10 @@ async fn close_and_wait(mut guard: ChildGuard, client: &reqwest::Client, base_ur
 async fn no_argument_ui_stays_paused_and_explicit_grant_requires_no_runtime_mode() {
     let temp = TempDir::new().unwrap();
     let data_dir = prepare_data_dir(&temp);
-    let binary = env!("CARGO_BIN_EXE_thendock");
-
-    let no_args_child = command(binary, &data_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn no-argument application");
-    let mut no_args = ChildGuard::new(no_args_child);
-    let stdout = no_args.get_mut().stdout.take().expect("no-argument stdout");
-    let (url_tx, url_rx) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            if let Some(url) = line.trim().strip_prefix("ThenDock UI: ") {
-                let _ = url_tx.send(url.to_owned());
-            }
-            line.clear();
-        }
-    });
-    let base_url = url_rx
-        .recv_timeout(Duration::from_secs(20))
-        .expect("no-argument UI URL");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("isolated HTTP client");
+    let ready_path = temp.path().join("ui-paused-ready.txt");
+    let (mut no_args, no_args_session) = spawn_isolated_ui(&data_dir, &ready_path, false);
+    let base_url = wait_for_ready_url(&mut no_args, &ready_path).await;
+    let client = session_client(&no_args_session, &base_url);
     let health: Value = client
         .get(format!("{base_url}/healthz"))
         .send()
@@ -448,11 +473,11 @@ async fn no_argument_ui_stays_paused_and_explicit_grant_requires_no_runtime_mode
     assert_eq!(health["runtime"]["capture"]["runs"], 0);
     assert_eq!(health["metadata"]["records"]["observations"], 1);
     close_and_wait(no_args, &client, &base_url).await;
-    reader.join().expect("stdout reader");
 
     let ready_path = temp.path().join("ui-no-runtime-ready.txt");
-    let mut ui = spawn_no_runtime_ui(&data_dir, &ready_path);
+    let (mut ui, ui_session) = spawn_isolated_ui(&data_dir, &ready_path, true);
     let base_url = wait_for_ready_url(&mut ui, &ready_path).await;
+    let client = session_client(&ui_session, &base_url);
     let session: Value = client
         .get(format!("{base_url}/api/session"))
         .send()

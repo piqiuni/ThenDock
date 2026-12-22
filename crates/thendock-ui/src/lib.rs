@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod ocr;
 mod restore;
 pub mod server;
+pub mod session;
 pub mod settings;
 pub mod timeline;
 
@@ -32,6 +33,7 @@ pub use server::{
     canonical_evidence_path, EvidenceDetail, SessionSnapshot, UiHealthProvider, UiServer,
     UiServerConfig, UiServerError, UiServerOptions, UiService,
 };
+pub use session::{UiSessionLaunch, UiSessionSecret};
 pub use settings::UiSettingsStore;
 pub use timeline::{
     build_timeline, EvidenceValidity, SourceLane, SourceState, TimelineBucket, TimelineGranularity,

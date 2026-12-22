@@ -7,8 +7,9 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
-    http::{header, StatusCode},
+    extract::{Extension, Path, Query, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -28,6 +29,7 @@ use crate::{
     demo::{MemoryBlobStore, MemoryContextStore},
     lifecycle::{ThemePreference, TrayStatus, UiLifecycle},
     ocr::{OcrAction, OcrService, OcrStatus, OcrStatusProvider, SyntheticOcrEngine},
+    session::{constant_time_eq, UiSessionLaunch, UiSessionSecret},
     settings::UiSettingsStore,
     timeline::{
         build_timeline, EvidenceValidity, TimelineItemKind, TimelineRequest, TimelineResult,
@@ -851,13 +853,27 @@ async fn close_window(State(state): State<AppState>) -> ApiResult<Json<serde_jso
 pub struct UiServer {
     listener: tokio::net::TcpListener,
     service: UiService,
+    session: UiSessionSecret,
 }
 
 impl UiServer {
     pub async fn bind(service: UiService, config: UiServerConfig) -> Result<Self, UiServerError> {
+        let session = UiSessionSecret::generate()?;
+        Self::bind_with_session(service, config, session).await
+    }
+
+    pub async fn bind_with_session(
+        service: UiService,
+        config: UiServerConfig,
+        session: UiSessionSecret,
+    ) -> Result<Self, UiServerError> {
         service.replace_theme(config.theme);
         let listener = tokio::net::TcpListener::bind(config.bind).await?;
-        Ok(Self { listener, service })
+        Ok(Self {
+            listener,
+            service,
+            session,
+        })
     }
 
     pub async fn new(service: UiService, config: UiServerConfig) -> Result<Self, UiServerError> {
@@ -869,7 +885,21 @@ impl UiServer {
     }
 
     pub fn router(&self) -> Router {
-        build_router(self.service.clone())
+        build_router(
+            self.service.clone(),
+            self.session.clone(),
+            self.listener
+                .local_addr()
+                .expect("bound UI listener has a local address"),
+        )
+    }
+
+    pub fn session_launch(&self) -> Result<UiSessionLaunch, UiServerError> {
+        let address = self.listener.local_addr()?;
+        Ok(UiSessionLaunch::new(
+            format!("http://{address}"),
+            self.session.clone(),
+        ))
     }
 
     pub async fn run(self) -> Result<(), UiServerError> {
@@ -887,7 +917,11 @@ impl UiServer {
                 _ = extra_shutdown => lifecycle.request_close(),
             }
         };
-        let router = build_router(self.service);
+        let address = self
+            .listener
+            .local_addr()
+            .expect("bound UI listener has a local address");
+        let router = build_router(self.service, self.session, address);
         axum::serve(self.listener, router)
             .with_graceful_shutdown(shutdown)
             .await?;
@@ -895,11 +929,113 @@ impl UiServer {
     }
 }
 
-fn build_router(service: UiService) -> Router {
-    Router::new()
+#[derive(Clone)]
+struct SessionGate {
+    session: Arc<UiSessionSecret>,
+    authority: String,
+    origin: String,
+}
+
+impl SessionGate {
+    fn new(session: UiSessionSecret, address: SocketAddr) -> Self {
+        let authority = address.to_string();
+        Self {
+            session: Arc::new(session),
+            origin: format!("http://{authority}"),
+            authority,
+        }
+    }
+}
+
+async fn require_ui_session(
+    Extension(gate): Extension<Arc<SessionGate>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let host_matches = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == gate.authority);
+    if !host_matches {
+        return session_rejection(StatusCode::FORBIDDEN, "host_rejected");
+    }
+
+    let bearer_matches = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            constant_time_eq(token.as_bytes(), gate.session.bearer_token().as_bytes())
+        });
+    if !bearer_matches {
+        return session_rejection(StatusCode::UNAUTHORIZED, "session_required");
+    }
+
+    let origin_matches = match request.headers().get(header::ORIGIN) {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .is_some_and(|value| value == gate.origin),
+        None => request.method() == Method::GET || request.method() == Method::HEAD,
+    };
+    if !origin_matches {
+        return session_rejection(StatusCode::FORBIDDEN, "origin_rejected");
+    }
+
+    if !matches!(request.method(), &Method::GET | &Method::HEAD) {
+        let csrf_matches = request
+            .headers()
+            .get("x-thendock-csrf")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|token| {
+                constant_time_eq(token.as_bytes(), gate.session.csrf_token().as_bytes())
+            });
+        if !csrf_matches {
+            return session_rejection(StatusCode::FORBIDDEN, "csrf_rejected");
+        }
+    }
+    next.run(request).await
+}
+
+fn session_rejection(status: StatusCode, code: &'static str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"code": code, "message": "UI session request was rejected"}})),
+    )
+        .into_response()
+}
+
+async fn apply_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+        ),
+    );
+    response
+}
+
+fn build_router(
+    service: UiService,
+    session_secret: UiSessionSecret,
+    address: SocketAddr,
+) -> Router {
+    let public = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
-        .route("/styles.css", get(styles_css))
+        .route("/styles.css", get(styles_css));
+    let protected = Router::new()
         .route("/healthz", get(health))
         .route("/api/session", get(session))
         .route("/api/theme", post(update_theme))
@@ -915,6 +1051,14 @@ fn build_router(service: UiService) -> Router {
         .route("/api/consent", post(consent_control))
         .route("/api/window/close", post(close_window))
         .merge(crate::restore::router())
+        .route_layer(middleware::from_fn(require_ui_session))
+        .layer(Extension(Arc::new(SessionGate::new(
+            session_secret,
+            address,
+        ))));
+    public
+        .merge(protected)
+        .layer(middleware::from_fn(apply_security_headers))
         .with_state(AppState { service })
 }
 

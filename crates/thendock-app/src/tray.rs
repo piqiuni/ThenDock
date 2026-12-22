@@ -110,12 +110,20 @@ pub(crate) trait TraySession: Send {
 }
 
 pub(crate) trait TrayDriver: Send + Sync {
-    fn make_host(&self, ui_url: String, shutdown: watch::Sender<bool>) -> Arc<dyn TrayHostActions>;
+    fn make_host(
+        &self,
+        ui_entry: Arc<dyn TrayUiEntry>,
+        shutdown: watch::Sender<bool>,
+    ) -> Arc<dyn TrayHostActions>;
     fn spawn(
         &self,
         controller: Arc<NativeTrayController>,
         shutdown: watch::Sender<bool>,
     ) -> Result<Box<dyn TraySession>, String>;
+}
+
+pub(crate) trait TrayUiEntry: Send + Sync {
+    fn open(&self) -> CoreResult<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,8 +310,12 @@ pub(crate) fn native_tray_command(id: u16, timed_pause: Duration) -> Option<Nati
 pub(crate) struct NativeTrayDriver;
 
 impl TrayDriver for NativeTrayDriver {
-    fn make_host(&self, ui_url: String, shutdown: watch::Sender<bool>) -> Arc<dyn TrayHostActions> {
-        Arc::new(platform::NativeTrayHost::new(ui_url, shutdown))
+    fn make_host(
+        &self,
+        ui_entry: Arc<dyn TrayUiEntry>,
+        shutdown: watch::Sender<bool>,
+    ) -> Arc<dyn TrayHostActions> {
+        Arc::new(platform::NativeTrayHost::new(ui_entry, shutdown))
     }
 
     fn spawn(

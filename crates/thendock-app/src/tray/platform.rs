@@ -7,14 +7,14 @@ use thendock_core::{CoreError, CoreResult};
 use tokio::sync::watch;
 
 #[cfg(not(windows))]
-use super::{NativeTrayController, TrayHostActions, TraySession};
+use super::{NativeTrayController, TrayHostActions, TraySession, TrayUiEntry};
 
 #[cfg(not(windows))]
 pub(crate) struct NativeTrayHost;
 
 #[cfg(not(windows))]
 impl NativeTrayHost {
-    pub(crate) fn new(_ui_url: String, _shutdown: watch::Sender<bool>) -> Self {
+    pub(crate) fn new(_ui_entry: Arc<dyn TrayUiEntry>, _shutdown: watch::Sender<bool>) -> Self {
         Self
     }
 }
@@ -77,7 +77,6 @@ mod windows {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use thendock_core::CoreError;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
@@ -93,14 +92,14 @@ mod windows {
         LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
         SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenuEx, TranslateMessage,
         UnregisterClassW, GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR,
-        MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
-        WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use crate::tray::{
         native_tray_command, native_tray_menu, NativeTrayCommand, NativeTrayController,
-        NativeTrayMenuItem, TrayHostActions, TraySession,
+        NativeTrayMenuItem, TrayHostActions, TraySession, TrayUiEntry,
     };
 
     const TRAY_ICON_ID: u32 = 1;
@@ -109,19 +108,22 @@ mod windows {
     const TRAY_TIMER_INTERVAL_MS: u32 = 1_000;
 
     pub(crate) struct NativeTrayHost {
-        ui_url: String,
+        ui_entry: Arc<dyn TrayUiEntry>,
         shutdown: tokio::sync::watch::Sender<bool>,
     }
 
     impl NativeTrayHost {
-        pub(crate) fn new(ui_url: String, shutdown: tokio::sync::watch::Sender<bool>) -> Self {
-            Self { ui_url, shutdown }
+        pub(crate) fn new(
+            ui_entry: Arc<dyn TrayUiEntry>,
+            shutdown: tokio::sync::watch::Sender<bool>,
+        ) -> Self {
+            Self { ui_entry, shutdown }
         }
     }
 
     impl TrayHostActions for NativeTrayHost {
         fn open_ui(&self) -> thendock_core::CoreResult<()> {
-            open_url(&self.ui_url)
+            self.ui_entry.open()
         }
 
         fn request_exit(&self) -> thendock_core::CoreResult<()> {
@@ -311,29 +313,6 @@ mod windows {
         copy_wide(&mut data.szInfo, text);
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
-    }
-
-    fn open_url(url: &str) -> thendock_core::CoreResult<()> {
-        let operation = wide("open");
-        let target = wide(url);
-        let result = unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
-                null_mut(),
-                operation.as_ptr(),
-                target.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if (result as isize) <= 32 {
-            Err(CoreError::Unavailable(format!(
-                "native_ui_open_failed_{}",
-                result as isize
-            )))
-        } else {
-            Ok(())
         }
     }
 

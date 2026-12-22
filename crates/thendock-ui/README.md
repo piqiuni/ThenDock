@@ -1,6 +1,11 @@
 # `thendock-ui`
 
-Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权查询与静态 UI，默认仅绑定 `127.0.0.1:0`。生产 UI 入口是 `thendock.exe ui`（由 `thendock-app` 装配加密存储、共享授权与 `ApplicationService`）；本 crate 的 `UiService::demo()` 只供合成测试。
+Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权查询与静态 UI，默认仅绑定
+`127.0.0.1:0`，每次绑定生成新的 256-bit Bearer 与 CSRF 凭据。`/api/*`（含恢复 API）和
+`/healthz` 强制 Bearer、精确 Host/Origin、写请求 CSRF 与严格 CSP；静态壳本身不包含记录数据。
+生产 `thendock.exe ui --session-stdin` 从受信任父进程的 stdin 读取会话，`tray` 只在该 UI
+子进程存在时创建监听。`--diagnostic-browser` 使用隔离 Chromium 配置并通过本机调试通道向真实
+页面注入认证头，不把令牌写入 URL 或命令行。本 crate 的 `UiService::demo()` 只供合成测试。
 
 ## 功能
 
@@ -9,7 +14,12 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 - 并排查看证据画面、结构化对象与采样校验；快捷搜索、CLI、管理视图复用同一授权过滤。
 - 受控 `/api/restore/*` 接口复用共享 `ApplicationService`，支持无副作用预览、选择性一次性确认和显式取消；版本变更提示与逐项结果不丢失。
 - OCR 默认关闭，启用后仅在空闲时处理并显示进度；关闭、删除证据或清除派生结果会停止 worker 并同步清理。
-- 支持浅色、深色、跟随系统；生产装配把主题作为加密的应用偏好按数据目录保存，浏览器 `localStorage` 只作同源绘制缓存，因此选择可跨端口重启保留。生产 UI 的托盘暂停/恢复和 15 分钟定时暂停通过 `TrayControl` 驱动同一个 `RecordingController`。普通 `run/ui` 关闭窗口会退出 UI server 与运行时；原生 `tray` 模式下关闭按钮只显示“界面已关闭”，并由 `WindowClosePolicy::KeepServerRunning` 保持 server、controller 和 scheduler，直到托盘宿主退出。本 crate 的 demo 生命周期仍保留内存中的托盘状态供合成测试。
+- 支持浅色、深色、跟随系统；生产装配把主题作为加密的应用偏好按数据目录保存，浏览器
+  `localStorage` 只作同源绘制缓存，因此选择可跨端口重启保留。生产 UI 的托盘暂停/恢复和
+  15 分钟定时暂停通过 `TrayControl` 驱动同一个 `RecordingController`。普通 `run/ui` 关闭窗口或
+  诊断浏览器退出会退出 UI server 与运行时；原生 `tray` 只在按需 UI 会话存活时监听，关闭 UI
+  或子进程退出会撤销该监听，后台 controller 和 scheduler 继续运行。本 crate 的 demo 生命周期
+  仍保留内存中的托盘状态供合成测试。
 
 ## 验证
 
