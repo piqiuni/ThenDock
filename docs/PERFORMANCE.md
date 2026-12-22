@@ -30,9 +30,16 @@
 prewarm 入口初始化它们，因此后续 OCR 启停循环仍按零线程/句柄容差判定，不能把
 一次性 OS 缓存误记成 OCR 资源，也不放宽阈值。本机临时隔离探针中
 `repeat_cycle_closed` 回到含预热的 closed baseline，但首个 `disabled` 阶段仍见
-1 个瞬时句柄；因此严格零容差结论仍须在安静的专用 Windows 桌面复测，不能用
-调高容差掩盖。该生命周期计数不是 RSS、CPU 或八小时场景的实测替代。
+1 个瞬时句柄；因此保留严格零容差，并由安静的专用 Windows 桌面给出最终结论，
+不能用调高容差掩盖。该生命周期计数不是 RSS、CPU 或八小时场景的实测替代。
 入口见[本地 OCR 功能地图](.cursor/skills/verify-thendock/features/ocr.md)。
+
+2026-12-22 的授权 Windows 11 隔离虚拟桌面完整运行（候选 `3f40bcd`）已完成 6 个
+模块、48/48 原始阶段 JSON 均为 `dataset_ready=true` 且无采样缺口。`screen_capture`
+回到基线；`activity`、`ocr`、`agent_adapters`、`restore_adapters`、`mcp` 仍出现
+1–4 个线程/句柄瞬时差，严格零容差门禁判为 `FAIL`，因此 #31 保持开放。该轮所有
+阶段监听数保持 1、捕获缓冲保持 0，所有关闭阶段的私有工作集均未超过各自基线的
+4 MB 容差。
 
 ## Alpha 候选包门禁
 
