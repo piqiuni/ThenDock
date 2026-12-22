@@ -212,7 +212,7 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
 
 ## 代理指标与限制
 
-- 内存、提交与 CPU 来自 `Win32_PerfRawData_PerfProc_Process` 与进程树快照；进程树变化时跨间隙无法精确归属的 CPU/写入 I/O 标为未知。`conhost.exe`/`OpenConsole.exe` 系统控制台宿主不计入产品树，并在目标或观察项字段中透明列出。
+- 进程树由 Win32 Toolhelp 原生快照及其父子关系构建；内存、提交与 CPU 来自按当前目标树 PID 过滤的 `Win32_PerfRawData_PerfProc_Process`（首次选择目标时使用全量查询，随后仍发现匹配名称的根与全部新子进程）。过滤只读取实现测量所需行，不改变样本间隔、完整性门限或任何预算阈值。进程树变化时跨间隙无法精确归属的 CPU/写入 I/O 标为未知。`conhost.exe`/`OpenConsole.exe` 系统控制台宿主不计入产品树，并在目标或观察项字段中透明列出。
 - GPU 使用匹配进程树的 `Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine` 利用率合计并封顶 100%；更新或不可用时为未知，不是驱动级独占显存指标。
 - 卡顿字段是“交互主窗口未响应样本比例”代理，`sample_jitter_ms` 另记采集调度延迟；两者都不是帧同步或显示帧节奏测量。
 - 磁盘增量是采样瞬间可见进程树的写入 I/O 差值，采样间出现又消失的短命进程可能不可见；月增仍由报告工具按办公时长外推，必须人工审查适用性。
