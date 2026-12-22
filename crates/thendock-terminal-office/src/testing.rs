@@ -276,6 +276,10 @@ impl FakeOfficePositionRestorer {
     }
 
     pub fn set_success(&self, app: OfficeApp, verified: bool) {
+        self.set_outcome(app, verified, None);
+    }
+
+    pub fn set_outcome(&self, app: OfficeApp, verified: bool, detail: Option<&str>) {
         self.outcomes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -283,7 +287,7 @@ impl FakeOfficePositionRestorer {
                 app,
                 Ok(PositionRestoreOutcome {
                     verified,
-                    detail: None,
+                    detail: detail.map(str::to_owned),
                 }),
             );
     }

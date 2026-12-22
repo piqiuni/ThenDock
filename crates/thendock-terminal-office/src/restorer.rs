@@ -204,6 +204,66 @@ function Test-ApplicationDirectory([string]$attached, [string]$wantedDirectory) 
         return $false
     }
 }
+function Get-AttachedApplication([string]$progId, [DateTime]$deadline) {
+    $application = $null
+    do {
+        try {
+            $application = [Runtime.InteropServices.Marshal]::GetActiveObject($progId)
+        } catch {
+            $application = $null
+        }
+        if ($null -eq $application -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
+    } while ($null -eq $application -and [DateTime]::UtcNow -lt $deadline)
+    return $application
+}
+function Get-ApplicationDirectory($application, [DateTime]$deadline) {
+    do {
+        $attachedDirectory = $null
+        try {
+            $attachedDirectory = [string]$application.Path
+        } catch {
+            $attachedDirectory = $null
+        }
+        if ([string]::IsNullOrWhiteSpace($attachedDirectory)) {
+            try {
+                $attachedDirectory = [string]$application.Application.Path
+            } catch {
+                $attachedDirectory = $null
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($attachedDirectory)) {
+            return $attachedDirectory
+        }
+        if ([DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $null
+}
+function Find-OpenDocument($application, [string]$collectionName, [string]$wantedDocument, [DateTime]$deadline) {
+    do {
+        try {
+            $collection = $application.$collectionName
+            foreach ($candidate in $collection) {
+                try {
+                    if (Test-SamePath ([string]$candidate.FullName) $wantedDocument) {
+                        return $candidate
+                    }
+                } catch {
+                    $null = $_
+                }
+            }
+        } catch {
+            $null = $_
+        }
+        if ([DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $null
+}
 try {
     $app = [string]$env:THENDOCK_OFFICE_RESTORE_APP
     $suite = [string]$env:THENDOCK_OFFICE_RESTORE_SUITE
@@ -223,33 +283,12 @@ try {
     if ([string]::IsNullOrWhiteSpace($progId)) {
         Write-RestoreResult $false 'unsupported_application'
     }
-    $application = $null
-    for ($attempt = 0; $attempt -lt 20 -and $null -eq $application; $attempt++) {
-        try {
-            $application = [Runtime.InteropServices.Marshal]::GetActiveObject($progId)
-        } catch {
-            $application = $null
-        }
-        if ($null -eq $application) {
-            Start-Sleep -Milliseconds 250
-        }
-    }
+    $attachDeadline = [DateTime]::UtcNow.AddSeconds(24)
+    $application = Get-AttachedApplication $progId $attachDeadline
     if ($null -eq $application) {
         Write-RestoreResult $false 'active_application_unavailable'
     }
-    $attachedDirectory = $null
-    try {
-        $attachedDirectory = [string]$application.Path
-    } catch {
-        $attachedDirectory = $null
-    }
-    if ([string]::IsNullOrWhiteSpace($attachedDirectory)) {
-        try {
-            $attachedDirectory = [string]$application.Application.Path
-        } catch {
-            $attachedDirectory = $null
-        }
-    }
+    $attachedDirectory = Get-ApplicationDirectory $application $attachDeadline
     if ([string]::IsNullOrWhiteSpace($attachedDirectory)) {
         Write-RestoreResult $false 'application_identity_unavailable'
     }
@@ -258,17 +297,7 @@ try {
     }
 
     if ($app -eq 'word') {
-        $document = $null
-        foreach ($candidate in $application.Documents) {
-            try {
-                if (Test-SamePath ([string]$candidate.FullName) $wantedDocument) {
-                    $document = $candidate
-                    break
-                }
-            } catch {
-                $null = $_
-            }
-        }
+        $document = Find-OpenDocument $application 'Documents' $wantedDocument $attachDeadline
         if ($null -eq $document) {
             Write-RestoreResult $false 'document_not_open'
         }
@@ -325,17 +354,7 @@ try {
     }
 
     if ($app -eq 'excel') {
-        $workbook = $null
-        foreach ($candidate in $application.Workbooks) {
-            try {
-                if (Test-SamePath ([string]$candidate.FullName) $wantedDocument) {
-                    $workbook = $candidate
-                    break
-                }
-            } catch {
-                $null = $_
-            }
-        }
+        $workbook = Find-OpenDocument $application 'Workbooks' $wantedDocument $attachDeadline
         if ($null -eq $workbook) {
             Write-RestoreResult $false 'document_not_open'
         }
@@ -358,17 +377,7 @@ try {
     }
 
     if ($app -eq 'powerpoint') {
-        $presentation = $null
-        foreach ($candidate in $application.Presentations) {
-            try {
-                if (Test-SamePath ([string]$candidate.FullName) $wantedDocument) {
-                    $presentation = $candidate
-                    break
-                }
-            } catch {
-                $null = $_
-            }
-        }
+        $presentation = Find-OpenDocument $application 'Presentations' $wantedDocument $attachDeadline
         if ($null -eq $presentation) {
             Write-RestoreResult $false 'document_not_open'
         }
@@ -607,6 +616,9 @@ mod system_restorer_tests {
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'KET.Application'"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'KWPP.Application'"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("Test-ApplicationDirectory"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Get-AttachedApplication"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Find-OpenDocument"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("AddSeconds(24)"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'application_identity_mismatch'"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("New-Object -ComObject"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("Workbooks.Open"));

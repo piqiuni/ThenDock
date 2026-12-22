@@ -573,7 +573,11 @@ fn unverified_position_outcome_never_claims_location_verification() {
     fixture
         .restorer
         .set_support(OfficeApp::PowerPoint, CapabilitySupport::Supported);
-    fixture.restorer.set_success(OfficeApp::PowerPoint, false);
+    fixture.restorer.set_outcome(
+        OfficeApp::PowerPoint,
+        false,
+        Some("powerpoint_slide_out_of_range"),
+    );
     let observation = build_office_observation(
         OfficeObservationSpec::new(
             "office-unverified",
@@ -595,6 +599,9 @@ fn unverified_position_outcome_never_claims_location_verification() {
     assert_eq!(results[0].status, RestoreStatus::Succeeded);
     assert!(!results[0].verified);
     assert!(results[0].message.contains("not independently verified"));
+    assert!(results[0]
+        .message
+        .contains("readback status: powerpoint_slide_out_of_range"));
     assert_eq!(fixture.launcher.call_count(), 1);
     assert_eq!(fixture.restorer.requests().len(), 1);
 }
