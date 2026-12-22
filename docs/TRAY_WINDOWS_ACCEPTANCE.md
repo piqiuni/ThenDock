@@ -63,3 +63,24 @@ Explorer 重启时图标应重新出现；如需验证，使用专用桌面并�
 
 只提交候选 SHA、公开计数、布尔结果与已复核的合成/专用桌面证据。任何未执行项
 保持 `BLOCKED`；在获准实测完成前，该能力不得写成真实 Windows 已验收。
+
+## 授权实测记录
+
+候选 `3f40bcdafb0f2c508d3cb4d7877d1dc8e89ba97f`，Windows 11，隔离虚拟桌面
+（4 → 5 → 4），默认浏览器绑定 `MSEdgeDHTML`，仅使用本轮合成目标、新临时加密
+数据目录与 `Shell_NotifyIconW` 原生托盘。基线可见 Edge 窗口为 0，结束后也为 0，
+未关闭任何既有窗口。
+
+| 验收项 | 结果 | 脱敏观察 |
+|---|---|---|
+| 原生图标、tooltip 与未授权状态 | `PASS` | `Shell_NotifyIconGetRect` 返回真实矩形；原生窗口类存在；`recording_state=paused`，activity/capture 均未启动 |
+| 原生菜单状态 | `PASS` | 未授权为 `Consent required`，活动态为 `Recording`，暂停态为 `Paused`；各动作启用/禁用符合清单 |
+| 同一数据目录第二实例 | `PASS` | 第二个 `tray` 非零退出，首个进程继续运行 |
+| 打开与反复打开 | `PASS` | Open 仅新建 1 个地址栏匹配本轮 loopback 的 Edge 窗口；再次 Open 后仍为 1 个窗口、1 个 ThenDock 进程，托盘 PID/窗口未变 |
+| 关闭 UI 与重开 | `PASS` | “关闭界面”后 `/healthz` 仍可读，activity/capture 保持 active，记录未减少；重开后页面恢复且仍为同一托盘 PID |
+| Explorer 重启 | `PASS` | 原 Explorer 停止后新实例恢复；`TaskbarCreated` 重新注册同一托盘窗口，`Shell_NotifyIconGetRect` 恢复，菜单仍可操作，托盘 PID/原生窗口未变，恢复耗时约 39.9 秒 |
+| 暂停、恢复与定时暂停 | `PASS` | Pause 后等待 3 秒视觉记录零增长；Resume 恢复 active；Pause for 15 minutes 进入 paused（到期自动恢复仍由受控时钟合成回归覆盖） |
+| 活动态 Exit 与资源释放 | `PASS` | 退出码 0；loopback 监听释放；托盘窗口移除；本轮仍打开的 Edge UI 在退出后关闭，无可见 Edge 窗口残留 |
+
+原始报告只保留候选 SHA、布尔断言、计数和耗时，不包含账户名、机器名、真实路径或
+真实窗口内容。

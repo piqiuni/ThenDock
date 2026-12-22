@@ -55,8 +55,8 @@ not claim that checklist as passed.
 | Tray host composition starts one scheduler, reuses two open actions, stops tasks and releases its loopback port | `PASS` | Scripted driver with real `AppRuntime`, UI server and synthetic scheduler hooks |
 | Per-data-directory native host mutex rejects a second instance and releases after exit | `PASS` | Windows named-mutex test without creating a tray icon |
 | Detached UI close keeps server/controller until host shutdown | `PASS` | In-process loopback HTTP test, no native tray |
-| Native Windows icon, menu, browser open and exclusive UI session | `BLOCKED` | Requires separately authorized Windows desktop |
-| Real screen process/tray resource release and Explorer restart | `BLOCKED` | Requires separately authorized Windows desktop |
+| Native Windows icon, menu, browser open and exclusive UI session | `PASS` | Authorized Windows 11 isolated virtual desktop (2026-12-22, candidate `3f40bcd`): real `Shell_NotifyIcon`, menu states, one Edge loopback window, repeated Open, detached UI close/reopen |
+| Real screen process/tray resource release and Explorer restart | `PASS` | Authorized Windows 11 run: same tray PID/window across Explorer restart, `TaskbarCreated` icon recovery, active Exit released listener/window and closed the owned UI |
 
 ## Gotchas
 
