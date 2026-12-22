@@ -1,0 +1,16 @@
+[package]
+name = "thendock-ui-gpui"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+rust-version = "1.90"
+description = "ThenDock Windows 11 GPUI desktop-shell go/no-go prototype"
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false }
+gpui-component = "=1.1.0"
+gpui_platform = "=0.3.0"
+
+[[bin]]
+name = "thendock-ui-gpui"
+path = "src/main.rs"
