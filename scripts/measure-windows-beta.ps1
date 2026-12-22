@@ -36,6 +36,143 @@ if (-not $IsWindows) {
     [Console]::Error.WriteLine('error: Windows Beta measurements require Windows.')
     exit 2
 }
+if (-not ('ThenDockNativeProcessEnumerator' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public sealed class ThenDockNativeProcessRow
+{
+    public int Id;
+    public int ParentId;
+    public string Name;
+    public long CreatedFileTime;
+}
+
+public static class ThenDockNativeProcessEnumerator
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME
+    {
+        public uint Low;
+        public uint High;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32FirstW(IntPtr snapshot, ref PROCESSENTRY32W entry);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32NextW(IntPtr snapshot, ref PROCESSENTRY32W entry);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(
+        IntPtr process,
+        out FILETIME creation,
+        out FILETIME exit,
+        out FILETIME kernel,
+        out FILETIME user);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private const uint TH32CS_SNAPPROCESS = 0x00000002;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+
+    public static ThenDockNativeProcessRow[] Snapshot()
+    {
+        IntPtr snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == IntPtr.Zero || snapshot == InvalidHandle)
+        {
+            throw new Win32Exception(
+                Marshal.GetLastWin32Error(),
+                "CreateToolhelp32Snapshot failed");
+        }
+        var rows = new List<ThenDockNativeProcessRow>();
+        try
+        {
+            PROCESSENTRY32W entry = new PROCESSENTRY32W();
+            entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (!Process32FirstW(snapshot, ref entry))
+            {
+                throw new Win32Exception(
+                    Marshal.GetLastWin32Error(),
+                    "Process32FirstW failed");
+            }
+            do
+            {
+                long created = 0;
+                IntPtr process = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    entry.th32ProcessID);
+                if (process != IntPtr.Zero)
+                {
+                    try
+                    {
+                        FILETIME creation;
+                        FILETIME exit;
+                        FILETIME kernel;
+                        FILETIME user;
+                        if (GetProcessTimes(
+                            process,
+                            out creation,
+                            out exit,
+                            out kernel,
+                            out user))
+                        {
+                            created = ((long)creation.High << 32) |
+                                (long)creation.Low;
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(process);
+                    }
+                }
+                rows.Add(new ThenDockNativeProcessRow
+                {
+                    Id = unchecked((int)entry.th32ProcessID),
+                    ParentId = unchecked((int)entry.th32ParentProcessID),
+                    Name = entry.szExeFile,
+                    CreatedFileTime = created
+                });
+            }
+            while (Process32NextW(snapshot, ref entry));
+        }
+        finally
+        {
+            CloseHandle(snapshot);
+        }
+        return rows.ToArray();
+    }
+}
+'@
+}
 try {
     $campaignContext = New-WindowsBetaCampaignContext `
         -CampaignId $CampaignId `
@@ -71,17 +208,6 @@ if ($DurationSeconds -lt $SampleIntervalSeconds) {
 if ($ScenarioKind -eq 'eight_hour_office' -and $DurationSeconds -lt 28800) {
     [Console]::Error.WriteLine('error: eight_hour_office requires DurationSeconds >= 28800.')
     exit 2
-}
-
-function ConvertTo-UtcFileTime {
-    param([AllowNull()][object]$Value)
-    if ($null -eq $Value) { return $null }
-    $date = [DateTime]$Value
-    if ($date.Kind -eq [DateTimeKind]::Local) { $date = $date.ToUniversalTime() }
-    elseif ($date.Kind -eq [DateTimeKind]::Unspecified) {
-        $date = [DateTime]::SpecifyKind($date, [DateTimeKind]::Utc)
-    }
-    return $date.ToFileTimeUtc()
 }
 
 function Get-EnvironmentFacts {
@@ -159,15 +285,41 @@ function Get-EnvironmentFacts {
 }
 
 function Get-PerfMap {
+    param([int[]]$ProcessIds = @())
     $map = @{}
     $reference = $null
     $reason = $null
+    $uniqueIds = @(
+        $ProcessIds |
+            Where-Object { $_ -gt 0 } |
+            Sort-Object -Unique
+    )
+    $filter = if ($uniqueIds.Count -gt 0 -and $uniqueIds.Count -le 128) {
+        ($uniqueIds | ForEach-Object { "IDProcess = $_" }) -join ' OR '
+    } else {
+        $null
+    }
     try {
-        $rows = @(
-            Get-CimInstance Win32_PerfRawData_PerfProc_Process -Property `
-                IDProcess, WorkingSetPrivate, PrivateBytes, PercentProcessorTime, `
-                IOWriteBytesPersec, Timestamp_Sys100NS, ElapsedTime -ErrorAction Stop
+        $properties = @(
+            'IDProcess',
+            'WorkingSetPrivate',
+            'PrivateBytes',
+            'PercentProcessorTime',
+            'IOWriteBytesPersec',
+            'Timestamp_Sys100NS',
+            'ElapsedTime'
         )
+        $rows = if ($null -ne $filter) {
+            @(
+                Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process `
+                    -Property $properties -Filter $filter -ErrorAction Stop
+            )
+        } else {
+            @(
+                Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process `
+                    -Property $properties -ErrorAction Stop
+            )
+        }
         foreach ($row in $rows) {
             $id = [int]$row.IDProcess
             if ($id -le 0) { continue }
@@ -227,7 +379,9 @@ function Get-GpuMap {
 function Get-ProcessSnapshot {
     param(
         [double]$CaptureElapsedSeconds,
-        [bool]$GpuHardwareDetected
+        [bool]$GpuHardwareDetected,
+        [int[]]$CounterProcessIds = @(),
+        [string[]]$CounterProcessNames = @()
     )
     $snapshot = [ordered]@{
         capture_elapsed_seconds     = $CaptureElapsedSeconds
@@ -242,16 +396,13 @@ function Get-ProcessSnapshot {
         gpu_error_reason            = $null
     }
     try {
-        $rows = @(
-            Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate -ErrorAction Stop
-        )
+        $rows = @([ThenDockNativeProcessEnumerator]::Snapshot())
         $processes = foreach ($row in $rows) {
-            $created = ConvertTo-UtcFileTime $row.CreationDate
             [pscustomobject]@{
-                Id = [int]$row.ProcessId
-                ParentId = [int]$row.ParentProcessId
+                Id = [int]$row.Id
+                ParentId = [int]$row.ParentId
                 Name = [string]$row.Name
-                CreatedFileTime = if ($null -eq $created) { 0L } else { [long]$created }
+                CreatedFileTime = [long]$row.CreatedFileTime
             }
         }
         $snapshot.processes = @($processes)
@@ -259,7 +410,40 @@ function Get-ProcessSnapshot {
     } catch {
         $snapshot.process_error_reason = Get-UnknownReason $_
     }
-    $perf = Get-PerfMap
+    $perfProcessIds = @()
+    if ($CounterProcessIds.Count -gt 0) {
+        $knownIds = [Collections.Generic.HashSet[int]]::new()
+        foreach ($id in $CounterProcessIds) {
+            if ($id -gt 0) { [void]$knownIds.Add([int]$id) }
+        }
+        $knownNames = [Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase
+        )
+        foreach ($name in $CounterProcessNames) {
+            $baseName = [IO.Path]::GetFileNameWithoutExtension([string]$name)
+            if (-not [string]::IsNullOrWhiteSpace($baseName)) {
+                [void]$knownNames.Add($baseName)
+            }
+        }
+        foreach ($process in $snapshot.processes) {
+            $baseName = [IO.Path]::GetFileNameWithoutExtension([string]$process.Name)
+            if ($knownNames.Contains($baseName)) {
+                [void]$knownIds.Add([int]$process.Id)
+            }
+        }
+        $expanded = $true
+        while ($expanded) {
+            $expanded = $false
+            foreach ($process in $snapshot.processes) {
+                if ($knownIds.Contains([int]$process.ParentId) -and
+                    $knownIds.Add([int]$process.Id)) {
+                    $expanded = $true
+                }
+            }
+        }
+        $perfProcessIds = @($knownIds | Sort-Object)
+    }
+    $perf = Get-PerfMap -ProcessIds $perfProcessIds
     $snapshot.perf_by_pid = $perf.Rows
     $snapshot.perf_error_reason = $perf.ErrorReason
     $snapshot.reference_perf_timestamp_100ns = $perf.ReferenceTimestamp100ns
@@ -872,7 +1056,9 @@ while ($true) {
     if ($jitterMs -gt $maxSampleJitterMs) { $maxSampleJitterMs = $jitterMs }
     $sampleTimestampUtc = $startUtc.AddSeconds($tickStartSeconds)
     $currentSnapshot = Get-ProcessSnapshot -CaptureElapsedSeconds $tickStartSeconds `
-        -GpuHardwareDetected $gpuHardwareDetected
+        -GpuHardwareDetected $gpuHardwareDetected `
+        -CounterProcessIds $previousTree.TreeIds `
+        -CounterProcessNames $initialTarget.ProcessNames
     $currentTree = Get-TargetTree -Snapshot $currentSnapshot `
         -PidRootIdentities $initialTarget.PidRootIdentities `
         -NameRootLookup $initialTarget.NameRootLookup
