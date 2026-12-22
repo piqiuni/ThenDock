@@ -8,11 +8,13 @@ mod assets;
 pub mod demo;
 pub mod hotkey;
 pub mod lifecycle;
+pub mod modules;
 pub mod ocr;
 mod restore;
 pub mod server;
 pub mod session;
 pub mod settings;
+pub mod shell;
 pub mod timeline;
 
 pub use assets::{APP_JS, INDEX_HTML, STYLES_CSS};
@@ -25,6 +27,9 @@ pub use lifecycle::{
     RecordingConsentState, ResolvedTheme, ThemePreference, TrayControl, TrayRuntime, TrayStatus,
     UiLifecycle, WindowClosePolicy,
 };
+pub use modules::{
+    UiModulePanel, UiModuleProvider, UiModuleToggleRequest, UiResourceStats, UiRuntimeResourceStats,
+};
 pub use ocr::{
     DisabledOcr, OcrAction, OcrEngine, OcrIndexStore, OcrPhase, OcrProgress, OcrService, OcrStatus,
     OcrStatusProvider, SyntheticOcrEngine,
@@ -35,6 +40,9 @@ pub use server::{
 };
 pub use session::{UiSessionLaunch, UiSessionSecret};
 pub use settings::UiSettingsStore;
+pub use shell::{
+    QuickSearchActivation, QuickSearchController, QuickSearchTarget, UiShellCommand, UiShellHost,
+};
 pub use timeline::{
     build_timeline, EvidenceValidity, SourceLane, SourceState, TimelineBucket, TimelineGranularity,
     TimelineItem, TimelineItemKind, TimelineRequest, TimelineResult,

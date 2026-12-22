@@ -44,6 +44,26 @@ continuing each queued item. A disabled or deferred result includes a stable
 reason (`user_disabled`, `dependency_disabled`, `policy_deferred` or
 `configuration_unavailable`).
 
+Controlled UI sessions consume the same controller through `UiModuleProvider`.
+The manage-only endpoints are `GET /api/modules`, `POST /api/modules/toggle`,
+`POST /api/modules/reset` and `GET /api/resources`. The module panel always
+contains all eight modules in product order with per-module availability
+reasons; the resource snapshot adds observation/evidence/gap counts and
+boolean/counter capture state without exposing paths or error text. A missing
+runtime provider is `unavailable`, and an implicit toggle cannot repair a
+corrupt record; only the explicit reset restores defaults.
+All four routes are merged into the on-demand session's protected router and
+carry the same ephemeral Bearer, Host, Origin, CSRF and CSP checks as the other
+management APIs.
+
+`UiShellCommand` and `QuickSearchController` define the host-side
+`Ctrl+Alt+K` seam. Repeated activation emits `FocusQuickSearch` while open,
+Enter emits one `ShowMain` command carrying a validated Observation or
+VisualEvidence target, and Escape emits `CloseQuickSearch` once. The host
+implementing `UiShellHost` must reuse the single on-demand UI session/process.
+These protocol tests do not claim that the native overlay or real global hotkey
+has been implemented; those remain part of the independent desktop App work.
+
 ## Synthetic verification
 
 ```powershell
@@ -51,6 +71,9 @@ $env:CARGO_BUILD_JOBS = "2"
 cargo test --locked -p thendock-resource --all-targets
 cargo test --locked -p thendock-mcp --test lifecycle
 cargo test --locked -p thendock-app --test module_lifecycle -- --nocapture
+cargo test --locked -p thendock-ui --test module_api -- --test-threads=1
+cargo test --locked -p thendock-app --test ui_modules -- --test-threads=1
+cargo test --locked -p thendock-app --lib quick_search::tests -- --test-threads=1
 cargo test --locked -p thendock-app --test ocr_worker -- --nocapture --test-threads=1
 cargo test --locked -p thendock-app --lib production_module_switches_stop_tasks -- --nocapture
 cargo test --locked -p thendock-app --lib battery_and_load_recovery -- --nocapture
@@ -65,6 +88,12 @@ These tests use fake scheduler hooks and temporary encrypted data. They verify:
 - startup/restart preserves configured choices and corrupt records fail closed;
 - resource-policy recovery keeps an explicitly disabled module off;
 - MCP and adapter entry points reject calls while disabled;
+- the controlled UI API requires `manage`, reports all eight modules and their
+  dependency/policy reasons, keeps cross-process changes live, reports
+  `fail_closed` without repairing implicit toggles, and resets only explicitly;
+- the host quick-search coordinator opens once, focuses on repeat activation,
+  validates keyboard navigation targets, treats Escape as idempotent and does
+  not alter state when command dispatch fails;
 - enabled production OCR exposes exactly one hidden worker subprocess, and every
   disable, cancel, timeout, crash recovery, runtime drop and abrupt parent exit
   waits for or causes that worker to terminate;

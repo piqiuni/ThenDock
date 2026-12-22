@@ -102,6 +102,7 @@ pub struct UiService {
     application: Option<Arc<ApplicationService>>,
     principal: Option<Principal>,
     health: Option<Arc<dyn UiHealthProvider>>,
+    pub(crate) modules: Option<Arc<dyn crate::modules::UiModuleProvider>>,
 }
 
 pub trait UiHealthProvider: Send + Sync {
@@ -127,6 +128,7 @@ impl UiService {
             application: None,
             principal: None,
             health: None,
+            modules: None,
         }
     }
 
@@ -209,6 +211,14 @@ impl UiService {
         self
     }
 
+    pub fn with_module_provider(
+        mut self,
+        provider: Arc<dyn crate::modules::UiModuleProvider>,
+    ) -> Self {
+        self.modules = Some(provider);
+        self
+    }
+
     pub fn health_json(&self) -> serde_json::Value {
         match &self.health {
             Some(provider) => provider.snapshot(),
@@ -265,6 +275,10 @@ impl UiService {
 
     pub fn lifecycle(&self) -> Arc<UiLifecycle> {
         Arc::clone(&self.lifecycle)
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        self.clock.now()
     }
 
     pub fn store(&self) -> Arc<dyn ContextStore> {
@@ -1051,6 +1065,7 @@ fn build_router(
         .route("/api/consent", post(consent_control))
         .route("/api/window/close", post(close_window))
         .merge(crate::restore::router())
+        .merge(crate::modules::router())
         .route_layer(middleware::from_fn(require_ui_session))
         .layer(Extension(Arc::new(SessionGate::new(
             session_secret,

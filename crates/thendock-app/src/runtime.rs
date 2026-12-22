@@ -26,9 +26,9 @@ use thendock_resource::{
     ModuleAvailability, ModuleStateSnapshot, ModuleStateSource, ResourceModule, ResourcePolicy,
 };
 use thendock_ui::{
-    OcrStatusProvider, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle, UiServer,
-    UiServerConfig, UiServerOptions, UiService, UiSessionSecret, UiSettingsStore,
-    WindowClosePolicy,
+    OcrStatusProvider, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle,
+    UiModuleProvider, UiResourceStats, UiRuntimeResourceStats, UiServer, UiServerConfig,
+    UiServerOptions, UiService, UiSessionSecret, UiSettingsStore, WindowClosePolicy,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -1003,7 +1003,8 @@ impl AppRuntime {
         .with_theme(theme)
         .with_settings_store(self.ui_preferences.clone())
         .with_application(self.application.clone(), principal)
-        .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>);
+        .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>)
+        .with_module_provider(self.clone() as Arc<dyn UiModuleProvider>);
         Ok((service, tray_control))
     }
 
@@ -1192,6 +1193,55 @@ impl UiHealthProvider for AppRuntime {
             }),
             Err(error) => json!({"status": "error", "error": error.to_string()}),
         }
+    }
+}
+
+impl UiModuleProvider for AppRuntime {
+    fn module_state(&self) -> CoreResult<ModuleStateSnapshot> {
+        Ok(AppRuntime::module_state(self))
+    }
+
+    fn set_module_enabled(
+        &self,
+        module: ResourceModule,
+        enabled: bool,
+    ) -> CoreResult<ModuleStateSnapshot> {
+        self.modules.set_enabled(module, enabled)
+    }
+
+    fn reset_modules(&self) -> CoreResult<ModuleStateSnapshot> {
+        self.modules.reset_defaults()
+    }
+
+    fn resource_stats(&self) -> CoreResult<UiResourceStats> {
+        let store = self.store.stats()?;
+        let modules = self.modules.snapshot();
+        let status = self.runtime_scheduler.status();
+        let capture = status.capture_status;
+        Ok(UiResourceStats {
+            observed_at: self.clock.now(),
+            store,
+            modules,
+            runtime: UiRuntimeResourceStats {
+                scheduler_running: status.running,
+                scheduler_paused: status.paused,
+                recording_state: status.recording_state,
+                activity_live: status.activity.live,
+                activity_runs: status.activity.runs,
+                activity_failures: status.activity.failures,
+                capture_live: status.capture.live,
+                capture_runs: status.capture.runs,
+                capture_failures: status.capture.failures,
+                retention_live: status.retention.live,
+                retention_runs: status.retention.runs,
+                retention_failures: status.retention.failures,
+                capture_running: capture.map(|value| value.running).unwrap_or(false),
+                known_displays: capture.map(|value| value.known_displays).unwrap_or(0),
+                enabled_displays: capture.map(|value| value.enabled_displays).unwrap_or(0),
+                open_sessions: capture.map(|value| value.open_sessions).unwrap_or(0),
+                buffered_frame_bytes: capture.map(|value| value.buffered_frame_bytes).unwrap_or(0),
+            },
+        })
     }
 }
 
