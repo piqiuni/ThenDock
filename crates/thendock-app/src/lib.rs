@@ -15,6 +15,7 @@ pub mod grants;
 mod keyring;
 pub mod modules;
 mod ocr;
+pub mod quick_search;
 pub mod runtime;
 mod runtime_support;
 pub mod scheduler;

@@ -13,6 +13,8 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 - 分来源显示实际观测时间、时间差、当前/过期/失效状态和缺口。
 - 并排查看证据画面、结构化对象与采样校验；快捷搜索、CLI、管理视图复用同一授权过滤。
 - 受控 `/api/restore/*` 接口复用共享 `ApplicationService`，支持无副作用预览、选择性一次性确认和显式取消；版本变更提示与逐项结果不丢失。
+- 受控 `/api/modules`、`/api/modules/toggle`、`/api/modules/reset` 与 `/api/resources` 接口位于按需会话的一次性 Bearer/Host/Origin/CSRF/CSP 保护下，并要求 `manage` 权限；它们通过生产 `UiModuleProvider` 直接读写共享 `ModuleController`，返回全部 8 个模块的配置态、生效态、依赖/策略阻塞原因与 `fail_closed`，资源快照同时包含观测/证据/缺口计数和调度器/Capture 的数值状态。
+- `UiShellCommand`/`QuickSearchController` 提供常驻宿主到按需 UI 会话的纯 JSON 控制协议：`Ctrl+Alt+K` 首次打开、重复触发聚焦、回车携带 Observation/VisualEvidence 目标打开主窗口、Esc 显式关闭。真实独立窗口与全局快捷键绑定仍由后续桌面壳和托盘集成提供。
 - OCR 默认关闭，启用后仅在空闲时处理并显示进度；关闭、删除证据或清除派生结果会停止 worker 并同步清理。
 - 支持浅色、深色、跟随系统；生产装配把主题作为加密的应用偏好按数据目录保存，浏览器
   `localStorage` 只作同源绘制缓存，因此选择可跨端口重启保留。生产 UI 的托盘暂停/恢复和
@@ -23,7 +25,7 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 
 ## 验证
 
-`cargo test -p thendock-ui` 使用合成数据与本地回环 HTTP 服务，覆盖检索、时间轴、权限一致性、OCR 生命周期、主题、共享托盘控制、服务端 API 与窗口/托盘退出行为。
+`cargo test -p thendock-ui` 使用合成数据与本地回环 HTTP 服务，覆盖检索、时间轴、权限一致性、OCR 生命周期、主题、共享托盘控制、受控恢复/模块/资源 API、快捷搜索壳协议与服务端 API/窗口退出行为。
 
 ## 未实测限制
 
