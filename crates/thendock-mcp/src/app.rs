@@ -13,10 +13,11 @@ use crate::{
         validate_confirmation_ids, validate_preview_request, validate_restore_plan, PendingRestore,
     },
     AccessController, AskRequest, AskResult, AskService, AuditDetails, AuditLog, AuditRecorder,
-    CloudAiProvider, ConfirmRestoreRequest, ContextCatalog, DeleteHistoryRequest, EvidenceAccess,
-    EvidencePayload, GrantRegistry, GrantStore, InMemoryAuditLog, PendingKind, PendingRegistry,
-    PreviewRestoreRequest, QueryService, RestoreBackend, RestoreConfirmationResult, RestorePreview,
-    ServiceError, ServiceResult,
+    CancelRestoreRequest, CloudAiProvider, ConfirmRestoreRequest, ContextCatalog,
+    DeleteHistoryRequest, EvidenceAccess, EvidencePayload, GrantRegistry, GrantStore,
+    InMemoryAuditLog, PendingKind, PendingRegistry, PreviewRestoreRequest, QueryService,
+    RestoreBackend, RestoreCancellation, RestoreConfirmationResult, RestorePreview, ServiceError,
+    ServiceResult,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -823,6 +824,110 @@ impl ApplicationService {
         Ok(RestoreConfirmationResult {
             plan_id: plan.id,
             items,
+        })
+    }
+
+    pub fn cancel_restore(
+        &self,
+        principal: &Principal,
+        request: CancelRestoreRequest,
+    ) -> ServiceResult<RestoreCancellation> {
+        self.ensure_enabled()?;
+        let _grant = match self
+            .inner
+            .access
+            .authorize(principal, PermissionScope::SearchMetadata)
+        {
+            Ok(grant) => grant,
+            Err(error) => {
+                self.record_restore_error(
+                    &principal.id,
+                    AuditAction::RestoreConfirm,
+                    AuditOutcome::Denied,
+                    "cancel_restore",
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
+        if request.plan_id.trim().is_empty() || request.plan_id.len() > 256 {
+            let error = ServiceError::InvalidInput(
+                "restore plan id must be between 1 and 256 bytes".to_owned(),
+            );
+            self.record_restore_error(
+                &principal.id,
+                AuditAction::RestoreConfirm,
+                AuditOutcome::Denied,
+                "cancel_restore",
+                &error,
+            )?;
+            return Err(error);
+        }
+        let pending = match self.inner.pending.get(&request.plan_id) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                let error = ServiceError::NotFound(format!("restore plan `{}`", request.plan_id));
+                self.record_restore_error(
+                    &principal.id,
+                    AuditAction::RestoreConfirm,
+                    AuditOutcome::Failed,
+                    "cancel_restore",
+                    &error,
+                )?;
+                return Err(error);
+            }
+            Err(error) => {
+                self.record_restore_error(
+                    &principal.id,
+                    AuditAction::RestoreConfirm,
+                    error.audit_outcome(),
+                    "cancel_restore",
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
+        if pending.principal_id() != principal.id {
+            let error = ServiceError::PermissionDenied(
+                "restore plan belongs to another principal".to_owned(),
+            );
+            self.record_restore_error(
+                &principal.id,
+                AuditAction::RestoreConfirm,
+                AuditOutcome::Denied,
+                "cancel_restore",
+                &error,
+            )?;
+            return Err(error);
+        }
+        if !pending.is_cancelled() && !pending.cancel() {
+            let error = ServiceError::Unavailable(
+                "restore plan is already executing and cannot be cancelled".to_owned(),
+            );
+            self.record_restore_error(
+                &principal.id,
+                AuditAction::RestoreConfirm,
+                AuditOutcome::Failed,
+                "cancel_restore",
+                &error,
+            )?;
+            return Err(error);
+        }
+        let _ = self.inner.pending.remove(&request.plan_id);
+        let mut details = AuditDetails::new();
+        details.code("tool", "cancel_restore");
+        details.code("plan_id", &request.plan_id);
+        // The frozen core audit action set has no separate cancel variant.
+        self.inner.audit.record(
+            &principal.id,
+            AuditAction::RestoreConfirm,
+            AuditOutcome::Cancelled,
+            Vec::new(),
+            details,
+        )?;
+        Ok(RestoreCancellation {
+            plan_id: request.plan_id,
+            cancelled: true,
         })
     }
 

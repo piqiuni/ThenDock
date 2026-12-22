@@ -250,6 +250,17 @@ impl UiService {
         }
     }
 
+    pub(crate) fn application_context(&self) -> CoreResult<(Arc<ApplicationService>, Principal)> {
+        let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        else {
+            return Err(CoreError::Unavailable(
+                "application service is not configured for this UI session".to_owned(),
+            ));
+        };
+        Ok((Arc::clone(application), principal.clone()))
+    }
+
     pub fn lifecycle(&self) -> Arc<UiLifecycle> {
         Arc::clone(&self.lifecycle)
     }
@@ -530,8 +541,8 @@ fn filter_timeline_for_grant(
 }
 
 #[derive(Clone)]
-struct AppState {
-    service: UiService,
+pub(crate) struct AppState {
+    pub(crate) service: UiService,
 }
 
 struct ApiError(CoreError);
@@ -903,6 +914,7 @@ fn build_router(service: UiService) -> Router {
         .route("/api/tray", get(tray).post(tray_control))
         .route("/api/consent", post(consent_control))
         .route("/api/window/close", post(close_window))
+        .merge(crate::restore::router())
         .with_state(AppState { service })
 }
 
@@ -1332,7 +1344,7 @@ impl UiService {
     }
 }
 
-fn service_to_core(error: ServiceError) -> CoreError {
+pub(crate) fn service_to_core(error: ServiceError) -> CoreError {
     match error {
         ServiceError::PermissionDenied(message) => CoreError::PermissionDenied(message),
         ServiceError::InvalidInput(message) | ServiceError::SecondConfirmationRequired(message) => {
