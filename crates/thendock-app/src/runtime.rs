@@ -1076,7 +1076,7 @@ impl TrayUiEntry for ScheduledUiEntry {
             let _ = reply.send(host.open().await.map(|_| ()));
         });
         response
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(30))
             .map_err(|_| CoreError::Unavailable("ui_session_open_timed_out".into()))?
     }
 }

@@ -292,7 +292,11 @@ fn registered_http_browser() -> Option<String> {
 
 #[cfg(windows)]
 fn browser_candidates(vendor: &str, product: &str) -> Vec<PathBuf> {
-    let executable = format!("{product}.exe");
+    let executable = if product.eq_ignore_ascii_case("edge") {
+        "msedge.exe"
+    } else {
+        "chrome.exe"
+    };
     let mut roots = Vec::new();
     if let Some(value) = std::env::var_os("ProgramFiles") {
         roots.push(PathBuf::from(value));
@@ -309,7 +313,7 @@ fn browser_candidates(vendor: &str, product: &str) -> Vec<PathBuf> {
             root.join(vendor)
                 .join(product)
                 .join("Application")
-                .join(&executable)
+                .join(executable)
         })
         .collect()
 }
@@ -544,6 +548,23 @@ mod tests {
             .iter()
             .all(|arg| arg.len() < 80 || !arg.contains("token")));
         assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_http_handler_resolves_to_its_isolated_chromium_executable() {
+        let Some(preference) = registered_http_browser() else {
+            return;
+        };
+        let normalized = preference.to_ascii_lowercase();
+        if normalized.contains("edge") || normalized.contains("chrome") {
+            let edge = browser_candidates("Microsoft", "Edge");
+            let chrome = browser_candidates("Google", "Chrome");
+            assert!(
+                default_chromium_executable().is_some(),
+                "registered default Chromium handler {preference:?} should resolve to an executable; edge={edge:?}, chrome={chrome:?}"
+            );
+        }
     }
 
     #[cfg(windows)]
