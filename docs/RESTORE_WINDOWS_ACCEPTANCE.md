@@ -72,3 +72,22 @@
 
 任何未安装、未获授权、无法附着现有 Office 实例或未执行的项目保持 `BLOCKED`。只有全部
 必测项通过并复核脱敏证据后才可更新能力矩阵；合成测试通过不构成真实应用验收。
+
+## 授权实测记录
+
+2026-12-22 的后续实机运行使用专用虚拟桌面、临时配置/数据目录、loopback 合成页面
+与无宏/无外链 OOXML 合成文档；每次运行结束后虚拟桌面恢复、ThenDock 计划任务注销，
+测试自有应用进程为 0。显式套件选择分别绑定 WPS `12.1.0.30323` 与 Microsoft Office
+`16.0.19127.20154`。
+
+| 应用 | 版本 | 预览/确认/拒绝 | 位置与限制 | 结果 |
+|---|---|---|---|---|
+| Microsoft Edge | 159.0.4402.78 | 预览零副作用；唯一窗口/tab 复用 `verified=true`；重放、确认前撤权、取消后确认均拒绝；窗口/tab 1/1 | 标签与地址栏由原生 UIA 确认 | `PASS` |
+| Google Chrome | 159.0.8154.113 | 独立 user-data-dir；预览零副作用；唯一窗口/tab 复用 `verified=true`；重放、撤权、取消均拒绝 | 标签与地址栏由原生 UIA 确认 | `PASS` |
+| Visual Studio Code | 1.151.1 Portable | 独立 `data`；预览零进程/窗口；确认后单一窗口标题含 workspace 与 `sample.txt`；重放 `not_found` 且 PID 集合不变 | 行列位置 `verified=false` | 启动/复用 `PASS`，定位 `BLOCKED` |
+| WPS Writer / Spreadsheets / Presentation | 12.1.0.30323 | 三份文档均 `succeeded`；重放、撤权、取消均拒绝；无测试自有进程残留 | 位置 `0/3 verified`；12 秒 helper 等待在冷启动复现超时，候选改为 30 秒后通过打开检查 | 启动 `PASS`，定位 `BLOCKED` |
+| Microsoft Word / Excel / PowerPoint | 16.0.19127.20154 | 强制 `microsoft` 后三份文档均 `succeeded`；重放、撤权、取消均拒绝；无测试自有进程残留 | 位置 `0/3 verified`；首次冷运行 Excel/PowerPoint 曾超时报 `unknown`，第二次运行通过 | 启动 `PASS`，定位 `BLOCKED` |
+
+浏览器负例使用尚未打开的第二、第三目标：确认前由独立管理员账户撤销 `local-user`
+的恢复授权，或关闭 MCP 使原计划失效；两次确认均未新增窗口、标签、进程或文档。
+VS Code 与其他 Office 应用仍缺可信位置读回，因此 #33 保持开放。

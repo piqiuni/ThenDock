@@ -41,6 +41,15 @@ prewarm 入口初始化它们，因此后续 OCR 启停循环仍按零线程/句
 阶段监听数保持 1、捕获缓冲保持 0，所有关闭阶段的私有工作集均未超过各自基线的
 4 MB 容差。
 
+2026-12-23 的测量工具修复（PR #67）在不改变冷基线、显式隔离和零容差的前提下，
+逐模块关闭无关任务并复用单一 `/healthz` HTTP 连接。候选 `3f40bcd` 的新一轮真实
+Windows 11 运行仍为 `FAIL`：`ocr`、`agent_adapters`、`restore_adapters` 严格
+回落；`activity` 关闭后多 1 个句柄、`screen_capture` 两个关闭阶段多 1 至 2 个
+线程、`mcp` 重复关闭多 1 个线程。独立 Handle64 分项探针在相同持久连接下记录
+`activity` 两轮均为 `185 -> 211 -> 185` handles，各 handle 类型归零，启用时
+新增的线程 ID 均退出。该分项证据说明 Activity 自有对象已释放，但不能替代严格
+聚合门禁，也不能据此关闭 #31。
+
 ## Alpha 候选包门禁
 
 `scripts/check-windows-beta-release.ps1` 只接受同一候选 ZIP SHA-256、Git revision、
