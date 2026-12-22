@@ -110,7 +110,10 @@ The focused tests verify:
 | Playwright `privacy.cjs`: explicit refusal/grant, pause/resume, desktop/mobile | `PASS` | Isolated Edge, `--no-runtime`, synthetic data; scratch cleaned |
 | Complete Rust workspace/all targets | `PASS` | Three consecutive clean rounds; one explicit long benchmark remains ignored |
 | Project skill search smoke | `FAIL` | Shared baseline UTC/default-date defect tracked by A01; run reported `cleaned: true` |
-| Real Windows record/search/image/restart and lock-screen behavior | `BLOCKED` | No separate authorization for real desktop capture |
+| Real Windows record/search/image/restart, explicit consent, pause and OCR | `PASS` | Authorized Windows 11 isolated virtual-desktop runs (cross-process consent report on candidate `0f4b2d9`; earlier record/OCR reports were not candidate-bound); synthetic target only |
+| Real Windows privacy sentinel and policy masking | `PASS` | Authorized run on candidate `3f40bcd`: stored 1707×1067 evidence masked 100% on the sensitive half, public OCR marker hit once, private marker absent from search and plaintext data/logs |
+| Real Windows lock/unlock gap boundary | `BLOCKED` | No guaranteed remote unlock path; no lock action was attempted |
+| Real thumbnail independent decode | `SKIPPED` | Authorized UI does not expose encrypted thumbnail content; shared production capture regression verifies mask-before-thumbnail derivation |
 
 ## Gotchas
 
