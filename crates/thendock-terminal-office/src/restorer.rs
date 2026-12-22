@@ -417,7 +417,7 @@ impl OfficeAutomationHost for WindowsPowerShellOfficeAutomation {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const HELPER_TIMEOUT: Duration = Duration::from_secs(12);
 
-        let powershell = windows_powershell_path_for_suite(request.suite).ok_or_else(|| {
+        let powershell = windows_powershell_path().ok_or_else(|| {
             PositionRestoreError::Failed("Windows PowerShell is unavailable".into())
         })?;
         let position = serde_json::to_string(&request.position.to_json())
@@ -505,21 +505,6 @@ impl OfficeAutomationHost for WindowsPowerShellOfficeAutomation {
 
 #[cfg(windows)]
 fn windows_powershell_path() -> Option<PathBuf> {
-    windows_powershell_candidate(false)
-}
-
-#[cfg(windows)]
-fn windows_powershell_path_for_suite(suite: OfficeSuite) -> Option<PathBuf> {
-    match suite {
-        OfficeSuite::Wps => windows_powershell_candidate(true)
-            .filter(|path| path.is_file())
-            .or_else(windows_powershell_path),
-        OfficeSuite::Microsoft => windows_powershell_path(),
-    }
-}
-
-#[cfg(windows)]
-fn windows_powershell_candidate(prefer_wow64: bool) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -536,23 +521,11 @@ fn windows_powershell_candidate(prefer_wow64: bool) -> Option<PathBuf> {
     }
     buffer.truncate(usize::try_from(length).ok()?);
     let system_directory = PathBuf::from(OsString::from_wide(&buffer));
-    let relative = ["WindowsPowerShell", "v1.0", "powershell.exe"];
-    if prefer_wow64 {
-        if let Some(windows_directory) = system_directory.parent() {
-            let wow64 = relative
-                .iter()
-                .fold(windows_directory.join("SysWOW64"), |path, part| {
-                    path.join(part)
-                });
-            if wow64.is_file() {
-                return Some(wow64);
-            }
-        }
-    }
-    let standard = relative
-        .iter()
-        .fold(system_directory, |path, part| path.join(part));
-    standard.is_file().then_some(standard)
+    let candidate = system_directory
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    candidate.is_file().then_some(candidate)
 }
 
 #[cfg(test)]
@@ -656,20 +629,6 @@ mod system_restorer_tests {
             path.file_name().and_then(|name| name.to_str()),
             Some("powershell.exe")
         );
-        let wps = windows_powershell_path_for_suite(OfficeSuite::Wps)
-            .expect("WPS-compatible Windows PowerShell is installed");
-        assert!(wps.is_absolute());
-        assert!(wps.is_file());
-        if cfg!(target_arch = "x86_64") {
-            assert_eq!(
-                wps.parent()
-                    .and_then(|path| path.parent())
-                    .and_then(|path| path.parent())
-                    .and_then(|path| path.file_name())
-                    .and_then(|name| name.to_str()),
-                Some("SysWOW64")
-            );
-        }
     }
 
     #[cfg(windows)]
