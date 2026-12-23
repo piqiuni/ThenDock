@@ -752,8 +752,9 @@ fn editor_adapter(
         Arc::new(NativeEditorInspector::new(backend, TIMEOUT)),
         Arc::new(FakeInstallation),
         Arc::new(SystemFileProbe),
-        Arc::new(SystemVersionProbe::default()),
+        Arc::new(SystemVersionProbe::default().with_content_hash(true)),
     )
+    .with_new_window_verification(Duration::from_millis(50), Duration::from_millis(1))
 }
 
 #[test]

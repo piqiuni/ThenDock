@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thendock_core::{
@@ -18,6 +20,10 @@ use crate::version::{
     assess_versioned_file, file_metadata_evidence, FileKind, FileMetadata, FileProbe,
     FileProbeResult, FileTargetCheck, SystemFileProbe, SystemVersionProbe, VersionProbe,
 };
+
+const DEFAULT_NEW_WINDOW_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_NEW_WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const REQUIRED_CONTENT_HASH_UNAVAILABLE: &str = "The file content hash required for trusted Visual Studio Code identity and version revalidation is unavailable; restore was not started. Make the file readable and preview again.";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EditorPosition {
@@ -198,6 +204,8 @@ pub struct VSCodeAdapter {
     installation: Arc<dyn InstallationProbe>,
     file_probe: Arc<dyn FileProbe>,
     version_probe: Arc<dyn VersionProbe>,
+    new_window_verify_timeout: Duration,
+    new_window_poll_interval: Duration,
 }
 
 impl VSCodeAdapter {
@@ -224,20 +232,38 @@ impl VSCodeAdapter {
             installation,
             file_probe,
             version_probe,
+            new_window_verify_timeout: DEFAULT_NEW_WINDOW_VERIFY_TIMEOUT,
+            new_window_poll_interval: DEFAULT_NEW_WINDOW_POLL_INTERVAL,
         }
+    }
+
+    pub fn with_new_window_verification(
+        mut self,
+        timeout: Duration,
+        poll_interval: Duration,
+    ) -> Self {
+        self.new_window_verify_timeout = timeout;
+        self.new_window_poll_interval = poll_interval.min(timeout);
+        self
     }
 }
 
 impl VSCodeAdapter {
-    fn capture_fingerprint(&self, path: &Path, metadata: &FileMetadata) -> TargetFingerprint {
-        TargetFingerprint {
+    fn capture_fingerprint(
+        &self,
+        path: &Path,
+        metadata: &FileMetadata,
+    ) -> Result<TargetFingerprint, &'static str> {
+        let content_hash = self
+            .version_probe
+            .probe(path)
+            .map_err(|_| REQUIRED_CONTENT_HASH_UNAVAILABLE)?
+            .content_hash
+            .ok_or(REQUIRED_CONTENT_HASH_UNAVAILABLE)?;
+        Ok(TargetFingerprint {
             metadata: Some(file_metadata_evidence(metadata)),
-            content_hash: self
-                .version_probe
-                .probe(path)
-                .ok()
-                .and_then(|version| version.content_hash),
-        }
+            content_hash: Some(content_hash),
+        })
     }
 
     fn fingerprint_unavailable_or_changed(
@@ -249,7 +275,10 @@ impl VSCodeAdapter {
         let Some(expected) = expected else {
             return Some("The preview did not contain a confirmable file identity; preview again.");
         };
-        let current = self.capture_fingerprint(path, metadata);
+        let current = match self.capture_fingerprint(path, metadata) {
+            Ok(current) => current,
+            Err(reason) => return Some(reason),
+        };
         (&current != expected).then_some(
             "A recorded file changed after preview; preview the current version again before restoring.",
         )
@@ -706,6 +735,56 @@ impl VSCodeAdapter {
         }
     }
 
+    fn wait_for_new_target_window(
+        &self,
+        state: &VSCodeExecutionState,
+        workspace_first: bool,
+        baseline_window_ids: &HashSet<String>,
+    ) -> Option<EditorWindowState> {
+        let deadline = Instant::now() + self.new_window_verify_timeout;
+        loop {
+            if let Ok(session) = self.inspector.inspect() {
+                let fresh_session = EditorSessionState {
+                    windows: session
+                        .windows
+                        .into_iter()
+                        .filter(|window| !baseline_window_ids.contains(&window.window_id))
+                        .collect(),
+                };
+                let first_file = (!workspace_first)
+                    .then(|| state.files.first())
+                    .flatten()
+                    .map(std::slice::from_ref)
+                    .unwrap_or(&[]);
+                if let ExistingMatchOutcome::Found(matched) = match_existing_window(
+                    &fresh_session,
+                    state.profile.as_deref(),
+                    state.workspace_root.as_deref(),
+                    state.workspace_file.as_deref(),
+                    first_file,
+                ) {
+                    let first_target_ready = if workspace_first {
+                        matched.workspace_matched
+                    } else {
+                        matched.all_objects_open
+                    };
+                    if first_target_ready {
+                        return Some(matched.window.clone());
+                    }
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if self.new_window_poll_interval.is_zero() {
+                thread::yield_now();
+            } else {
+                thread::sleep(self.new_window_poll_interval.min(deadline - now));
+            }
+        }
+    }
+
     fn execute_item(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
         let Some(state) = parse_state(item) else {
             return Ok(item_result(
@@ -793,6 +872,13 @@ impl VSCodeAdapter {
             Ok(session) => (Some(session), false),
             Err(_) => (None, true),
         };
+        let baseline_window_ids = session.as_ref().map(|session| {
+            session
+                .windows
+                .iter()
+                .map(|window| window.window_id.clone())
+                .collect::<HashSet<_>>()
+        });
         let mut ambiguous_existing = false;
         let mut existing = session.as_ref().and_then(|session| {
             match match_existing_window(
@@ -911,10 +997,50 @@ impl VSCodeAdapter {
                 false,
             ));
         }
+        let workspace_first = launch_mode == LaunchMode::NewWindow
+            && (state.workspace_root.is_some() || state.workspace_file.is_some())
+            && !workspace_matched;
 
         for (index, command) in commands.iter().enumerate() {
             match self.launcher.launch(command) {
-                Ok(outcome) if outcome.started => {}
+                Ok(outcome) if outcome.started => {
+                    if index == 0 && launch_mode == LaunchMode::NewWindow && commands.len() > 1 {
+                        let Some(baseline_window_ids) = baseline_window_ids.as_ref() else {
+                            return Ok(item_result(
+                                item,
+                                RestoreStatus::Unknown,
+                                "Existing Visual Studio Code windows could not be inspected before creating a new window, so the new window could not be distinguished safely. No reuse command was sent for the remaining targets.",
+                                false,
+                            ));
+                        };
+                        let Some(new_window) = self.wait_for_new_target_window(
+                            &state,
+                            workspace_first,
+                            baseline_window_ids,
+                        ) else {
+                            return Ok(item_result(
+                                item,
+                                RestoreStatus::Unknown,
+                                "Visual Studio Code created a new window, but the new target window could not be independently verified before applying the remaining targets. No reuse command was sent; inspect the editor before retrying.",
+                                false,
+                            ));
+                        };
+                        if let Err(error) = self.inspector.focus_window(&new_window) {
+                            return Ok(item_result(
+                                item,
+                                RestoreStatus::Unknown,
+                                format!(
+                                    "Visual Studio Code created and verified a new target window, but it could not be focused before applying the remaining targets ({error}). No reuse command was sent; inspect the editor before retrying."
+                                ),
+                                false,
+                            ));
+                        }
+                        notes.push(
+                            "verified and focused the new target window before reusing it for remaining targets"
+                                .into(),
+                        );
+                    }
+                }
                 Ok(outcome) => {
                     let message = outcome
                         .message
@@ -961,9 +1087,7 @@ impl VSCodeAdapter {
             notes.push(format!("{skipped_files} recorded file(s) were skipped"));
         }
         if inspector_degraded || state.inspector_degraded {
-            notes.push(
-                "existing-window inspection was unavailable, so reuse was best effort".into(),
-            );
+            notes.push("existing-window inspection was unavailable; no reuse was assumed".into());
         }
         let refreshed = self.inspector.inspect().ok();
         let refreshed_match = refreshed.as_ref().map(|session| {
@@ -1746,10 +1870,17 @@ impl VSCodeAdapter {
         for file in &mut scan.valid_files {
             match self.file_probe.probe(&file.path) {
                 Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
-                    file.fingerprint = Some(self.capture_fingerprint(&file.path, &metadata));
+                    file.fingerprint =
+                        Some(match self.capture_fingerprint(&file.path, &metadata) {
+                            Ok(fingerprint) => fingerprint,
+                            Err(reason) => return Ok(unavailable_item(observation, reason)),
+                        });
                 }
                 _ => {
-                    file.fingerprint = None;
+                    return Ok(unavailable_item(
+                        observation,
+                        "A recorded Visual Studio Code file could not be re-read for identity verification.",
+                    ));
                 }
             }
             self.prepare_file_position(file, &mut position_reasons);
@@ -1775,15 +1906,23 @@ impl VSCodeAdapter {
             .workspace_available
             .then(|| request.workspace_file.clone())
             .flatten();
-        let workspace_file_fingerprint =
-            valid_workspace_file
-                .as_deref()
-                .and_then(|file| match self.file_probe.probe(file) {
-                    Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
-                        Some(self.capture_fingerprint(file, &metadata))
-                    }
-                    _ => None,
-                });
+        let workspace_file_fingerprint = match valid_workspace_file.as_deref() {
+            Some(file) => match self.file_probe.probe(file) {
+                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
+                    Some(match self.capture_fingerprint(file, &metadata) {
+                        Ok(fingerprint) => fingerprint,
+                        Err(reason) => return Ok(unavailable_item(observation, reason)),
+                    })
+                }
+                _ => {
+                    return Ok(unavailable_item(
+                        observation,
+                        "The Visual Studio Code workspace file could not be re-read for identity verification.",
+                    ));
+                }
+            },
+            None => None,
+        };
         let existing_outcome = session.as_ref().map(|session| {
             match_existing_window(
                 session,

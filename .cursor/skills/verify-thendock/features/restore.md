@@ -33,15 +33,24 @@ targets in fresh temporary state.
   profile root; relative/control-character paths are rejected and the path is
   not repeated in the human-readable proposed action.
 - `vscode`: workspace, workspace file, files, profile and editor positions are
-  preserved. Preview records read-only metadata and content-hash fingerprints;
-  confirmation rejects identity or version drift instead of silently adopting a
-  changed target. Full paths, not basenames, bind same-named files to their
-  workspace. A unique matching window may be reused; ambiguous matches request
-  a separate new window without focusing or placing either candidate. The
-  Windows backend independently reads the selected UIA tab and a unique
-  English or Chinese status-bar `Ln/Col` value. Launch arguments are never
-  proof of position. Missing, out-of-bounds, unavailable, or stale positions
-  open only the available object (without `--goto`) and report `verified=false`.
+  preserved. Every VS Code preview requires a read-only content hash in addition
+  to metadata; a missing hash or hashing error makes restore unavailable before
+  launch instead of silently accepting metadata-only identity. Confirmation
+  rejects identity or version drift instead of silently adopting a changed
+  target. Full paths, not basenames, bind same-named files to their workspace.
+  A unique matching window may be reused. Ambiguous matches create one isolated
+  new window; when more targets remain, execution waits within a bounded
+  timeout, excludes every baseline window ID, independently verifies a unique
+  new matching window and focuses it before issuing any `--reuse-window`
+  command. Without that proof, every remaining reuse command is withheld.
+  The Windows backend reads only the fixed `status.editor.selection` automation
+  item inside the window's bottom status-bar strip, requires exactly one text
+  value, and attaches it only when exactly one selected tab has one resolved
+  file path. Content decoys, untitled tabs, missing selection state, and
+  multiple or conflicting status items never supply a position. Launch
+  arguments are not proof. Missing, out-of-bounds, unavailable, or stale
+  positions open only the available object (without `--goto`) and report
+  `verified=false`.
 - `office`: Word reading position, Excel sheet/cell and PowerPoint slide are
   passed only after the engine's one-shot confirmation. The engine-normalized
   plan ID must still resolve the previewed action. Cancellation, a missing
@@ -91,6 +100,11 @@ Key regression names:
 - `ambiguous_multi_window_matches_open_a_new_window_without_touching_either`
 - `out_of_bounds_position_opens_only_the_object_and_never_claims_location`
 - `editor_status_readback_parses_only_bounded_english_and_chinese_coordinates`
+- `editor_status_readback_rejects_content_decoys_and_ambiguous_items`
+- `ambiguous_windows_wait_for_and_verify_a_new_window_before_reuse_launch`
+- `unverified_new_window_withholds_every_reuse_launch`
+- `required_content_hash_missing_or_failing_degrades_before_launch`
+- `content_hash_failure_after_preview_blocks_confirmation_without_launch`
 - `restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_ids`
 - `engine_cancel_and_changed_target_never_launch_after_preview`
 - `restore_is_previewed_owned_and_confirmed`
@@ -119,8 +133,9 @@ remain `BLOCKED`.
 - `PASS` (synthetic, #87): VS Code tests cover immutable preview
   identity/version confirmation, same-named files in separate workspaces,
   ambiguous multi-window handling, out-of-bounds and unavailable positions,
-  bounded inspection timeout, and independent UIA status-bar parsing. Native
-  tests use the `NativeEditorInspector` backend contract and a temporary
+  bounded inspection timeout, required content-hash failures, staged new-window
+  verification before reuse, and UIA content-decoy/untitled-tab rejection.
+  Native tests use the `NativeEditorInspector` backend contract and a temporary
   project; no real Visual Studio Code window was launched.
 - `PASS` (real Windows, Edge 159.0.4402.72): a run-owned
   `--user-data-dir` and unique profile opened a synthetic loopback page. Native

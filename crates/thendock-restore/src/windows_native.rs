@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use thendock_core::{CoreError, CoreResult, WindowBounds};
 use windows::core::{IUnknown, BSTR, PCWSTR, PWSTR, VARIANT};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL, HWND, LPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL, HWND, LPARAM, RECT,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
@@ -20,9 +22,9 @@ use windows::Win32::System::Wmi::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_NamePropertyId,
-    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_ValuePatternId, UIA_PROPERTY_ID,
+    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::Shell::CommandLineToArgvW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -744,70 +746,93 @@ fn parse_editor_status_component(value: &str, prefixes: &[&str]) -> Option<u32> 
         .flatten()
 }
 
-fn collect_editor_status_position(
-    automation: &IUIAutomation,
-    root: &IUIAutomationElement,
-    control_type: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
-    positions: &mut Vec<EditorPosition>,
-) {
-    let Some(condition) = property_condition(
-        automation,
-        UIA_ControlTypePropertyId,
-        VARIANT::from(control_type.0),
-    ) else {
-        return;
-    };
-    let Ok(elements) = (unsafe { root.FindAll(TreeScope_Descendants, &condition) }) else {
-        return;
-    };
-    let Ok(count) = (unsafe { elements.Length() }) else {
-        return;
-    };
-    if count <= 0 || count > 512 {
-        return;
+const EDITOR_STATUS_ITEM_AUTOMATION_ID: &str = "status.editor.selection";
+
+struct EditorStatusItem {
+    automation_id: String,
+    in_bottom_region: bool,
+    texts: Vec<String>,
+}
+
+fn editor_status_item_in_bottom_region(root: &RECT, item: &RECT) -> bool {
+    let root_width = i64::from(root.right) - i64::from(root.left);
+    let root_height = i64::from(root.bottom) - i64::from(root.top);
+    let item_width = i64::from(item.right) - i64::from(item.left);
+    let item_height = i64::from(item.bottom) - i64::from(item.top);
+    if root_width <= 0 || root_height <= 0 || item_width <= 0 || item_height <= 0 {
+        return false;
     }
-    for index in 0..count {
-        let Ok(element) = (unsafe { elements.GetElement(index) }) else {
-            continue;
-        };
-        for candidate in editor_element_text_candidates(&element) {
-            if let Some(position) = parse_editor_status_position(&candidate) {
-                if !positions.contains(&position) {
-                    positions.push(position);
-                }
+    let bottom_strip = (root_height / 10).max(48);
+    let maximum_height = (root_height / 20).max(32);
+    i64::from(item.left) >= i64::from(root.left)
+        && i64::from(item.right) <= i64::from(root.right)
+        && i64::from(item.top) >= i64::from(root.bottom) - bottom_strip
+        && i64::from(item.bottom) <= i64::from(root.bottom) + 2
+        && item_height <= maximum_height
+}
+
+fn unique_editor_status_position(items: &[EditorStatusItem]) -> Option<EditorPosition> {
+    let mut recognized = items.iter().filter(|item| {
+        item.automation_id == EDITOR_STATUS_ITEM_AUTOMATION_ID && item.in_bottom_region
+    });
+    let item = recognized.next()?;
+    if recognized.next().is_some() {
+        return None;
+    }
+    let mut positions = Vec::new();
+    for text in &item.texts {
+        if let Some(position) = parse_editor_status_position(text) {
+            if !positions.contains(&position) {
+                positions.push(position);
             }
         }
     }
+    (positions.len() == 1).then(|| positions.remove(0))
 }
 
 fn editor_uia_status_position(
     automation: &IUIAutomation,
     root: &IUIAutomationElement,
 ) -> Option<EditorPosition> {
-    let mut positions = Vec::new();
-    collect_editor_status_position(automation, root, UIA_TextControlTypeId, &mut positions);
-    collect_editor_status_position(automation, root, UIA_ButtonControlTypeId, &mut positions);
-    (positions.len() == 1).then(|| positions.remove(0))
+    let root_rect = unsafe { root.CurrentBoundingRectangle() }.ok()?;
+    let condition = property_condition(
+        automation,
+        UIA_AutomationIdPropertyId,
+        VARIANT::from(EDITOR_STATUS_ITEM_AUTOMATION_ID),
+    )?;
+    let elements = unsafe { root.FindAll(TreeScope_Descendants, &condition) }.ok()?;
+    let count = unsafe { elements.Length() }.ok()?;
+    if count <= 0 || count > 8 {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let element = unsafe { elements.GetElement(index) }.ok()?;
+        let automation_id = unsafe { element.CurrentAutomationId() }.ok()?.to_string();
+        let rect = unsafe { element.CurrentBoundingRectangle() }.ok()?;
+        items.push(EditorStatusItem {
+            automation_id,
+            in_bottom_region: editor_status_item_in_bottom_region(&root_rect, &rect),
+            texts: editor_element_text_candidates(&element),
+        });
+    }
+    unique_editor_status_position(&items)
 }
 
 fn assign_editor_uia_position(
     files: &mut [OpenEditorFile],
     selected_paths: &[PathBuf],
+    selected_tab_count: usize,
+    selected_path_unresolved: bool,
     position: EditorPosition,
 ) -> bool {
-    let active_path = if selected_paths.len() == 1 {
-        selected_paths.first().cloned()
-    } else if selected_paths.is_empty() && files.len() == 1 {
-        files.first().map(|file| file.path.clone())
-    } else {
-        None
-    };
-    let Some(active_path) = active_path else {
+    if selected_tab_count != 1 || selected_path_unresolved || selected_paths.len() != 1 {
         return false;
-    };
+    }
+    let active_path = &selected_paths[0];
     let Some(file) = files
         .iter_mut()
-        .find(|file| path_eq(&file.path, &active_path))
+        .find(|file| path_eq(&file.path, active_path))
     else {
         return false;
     };
@@ -837,6 +862,8 @@ fn editor_uia_open_files(automation: &IUIAutomation, hwnd: usize) -> EditorUiaRe
     }
     let mut files = Vec::new();
     let mut selected_paths = Vec::new();
+    let mut selected_tab_count = 0_usize;
+    let mut selected_path_unresolved = false;
     for index in 0..count {
         let Ok(element) = (unsafe { elements.GetElement(index) }) else {
             continue;
@@ -861,13 +888,18 @@ fn editor_uia_open_files(automation: &IUIAutomation, hwnd: usize) -> EditorUiaRe
         .ok()
         .and_then(|pattern| unsafe { pattern.CurrentIsSelected() }.ok())
         .is_some_and(|selected| selected.0 != 0);
-        if selected && tab_paths.len() == 1 {
-            let path = tab_paths[0].clone();
-            if !selected_paths
-                .iter()
-                .any(|existing: &PathBuf| path_eq(existing, &path))
-            {
-                selected_paths.push(path);
+        if selected {
+            selected_tab_count = selected_tab_count.saturating_add(1);
+            if tab_paths.len() == 1 {
+                let path = tab_paths[0].clone();
+                if !selected_paths
+                    .iter()
+                    .any(|existing: &PathBuf| path_eq(existing, &path))
+                {
+                    selected_paths.push(path);
+                }
+            } else {
+                selected_path_unresolved = true;
             }
         }
         for path in tab_paths {
@@ -883,7 +915,13 @@ fn editor_uia_open_files(automation: &IUIAutomation, hwnd: usize) -> EditorUiaRe
         }
     }
     if let Some(position) = editor_uia_status_position(automation, &root) {
-        assign_editor_uia_position(&mut files, &selected_paths, position);
+        assign_editor_uia_position(
+            &mut files,
+            &selected_paths,
+            selected_tab_count,
+            selected_path_unresolved,
+            position,
+        );
     }
     EditorUiaReadback { open_files: files }
 }
@@ -1225,6 +1263,8 @@ mod tests {
         assert!(!assign_editor_uia_position(
             &mut files,
             &[first.clone(), second.clone()],
+            2,
+            false,
             position
         ));
         assert!(files.iter().all(|file| file.position.is_none()));
@@ -1232,6 +1272,8 @@ mod tests {
         assert!(assign_editor_uia_position(
             &mut files,
             std::slice::from_ref(&second),
+            1,
+            false,
             position
         ));
         assert!(files[0].position.is_none());
@@ -1241,7 +1283,29 @@ mod tests {
             path: first.clone(),
             position: None,
         }];
-        assert!(assign_editor_uia_position(&mut single, &[], position));
+        assert!(!assign_editor_uia_position(
+            &mut single,
+            &[],
+            0,
+            false,
+            position
+        ));
+        assert!(!assign_editor_uia_position(
+            &mut single,
+            &[],
+            1,
+            true,
+            position
+        ));
+        assert!(single[0].position.is_none());
+
+        assert!(assign_editor_uia_position(
+            &mut single,
+            std::slice::from_ref(&first),
+            1,
+            false,
+            position
+        ));
         assert_eq!(single[0].position, Some(position));
 
         single.push(OpenEditorFile {
@@ -1249,8 +1313,84 @@ mod tests {
             position: None,
         });
         single[0].position = None;
-        assert!(!assign_editor_uia_position(&mut single, &[], position));
+        assert!(!assign_editor_uia_position(
+            &mut single,
+            &[],
+            0,
+            false,
+            position
+        ));
         assert!(single.iter().all(|file| file.position.is_none()));
+    }
+
+    #[test]
+    fn editor_status_readback_rejects_content_decoys_and_ambiguous_items() {
+        let root = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 800,
+        };
+        let editor_content = RECT {
+            left: 100,
+            top: 300,
+            right: 500,
+            bottom: 320,
+        };
+        let status_bar = RECT {
+            left: 900,
+            top: 778,
+            right: 1000,
+            bottom: 800,
+        };
+        assert!(!editor_status_item_in_bottom_region(&root, &editor_content));
+        assert!(editor_status_item_in_bottom_region(&root, &status_bar));
+
+        let decoy = EditorStatusItem {
+            automation_id: "editor.content".into(),
+            in_bottom_region: true,
+            texts: vec!["Ln 4, Col 2".into()],
+        };
+        assert_eq!(unique_editor_status_position(&[decoy]), None);
+
+        let wrong_region = EditorStatusItem {
+            automation_id: EDITOR_STATUS_ITEM_AUTOMATION_ID.into(),
+            in_bottom_region: false,
+            texts: vec!["Ln 4, Col 2".into()],
+        };
+        assert_eq!(unique_editor_status_position(&[wrong_region]), None);
+
+        let valid = EditorStatusItem {
+            automation_id: EDITOR_STATUS_ITEM_AUTOMATION_ID.into(),
+            in_bottom_region: true,
+            texts: vec!["Ln 4, Col 2".into()],
+        };
+        assert_eq!(
+            unique_editor_status_position(&[valid]),
+            Some(EditorPosition { line: 4, column: 2 })
+        );
+
+        let first = EditorStatusItem {
+            automation_id: EDITOR_STATUS_ITEM_AUTOMATION_ID.into(),
+            in_bottom_region: true,
+            texts: vec!["Ln 4, Col 2".into()],
+        };
+        let second = EditorStatusItem {
+            automation_id: EDITOR_STATUS_ITEM_AUTOMATION_ID.into(),
+            in_bottom_region: true,
+            texts: vec!["Ln 7, Col 3".into()],
+        };
+        assert_eq!(unique_editor_status_position(&[first, second]), None);
+
+        let conflicting_attributes = EditorStatusItem {
+            automation_id: EDITOR_STATUS_ITEM_AUTOMATION_ID.into(),
+            in_bottom_region: true,
+            texts: vec!["Ln 4, Col 2".into(), "Ln 9, Col 1".into()],
+        };
+        assert_eq!(
+            unique_editor_status_position(&[conflicting_attributes]),
+            None
+        );
     }
 
     #[test]
