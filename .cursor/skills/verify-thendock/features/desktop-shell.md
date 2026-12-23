@@ -27,9 +27,80 @@ cargo test --locked -p thendock-ui-webview -- --test-threads=1
 These are `SYNTHETIC_PASS` evidence only. They do not prove that WebView2 opened
 a real window or that its native close released memory and handles.
 
+## Session lifecycle evidence
+
+The independent lifecycle harness uses one fresh tray process, one new isolated
+DPAPI data directory and an empty consent state. It never reads a ready URL,
+session credential or personal-directory content, and it does not inspect,
+parse or persist the tray child's stdout/stderr (those pipes are drained and
+discarded). The terminal must be the foreground application when the first
+hotkey sample runs; the report records only whether the foreground process was
+outside the run-owned tree.
+
+```powershell
+pwsh -NoProfile -File scripts/test-desktop-session-lifecycle.ps1
+```
+
+The synthetic self-test has no tray, WebView2, window or real desktop side
+effect. It exercises residue and missing-metric verdicts, wrong process exits,
+known-orphan attribution after a parent exits, bounded cleanup and the
+unauthorized `BLOCKED` path. Passing it is `SYNTHETIC_PASS`, not Windows
+acceptance.
+
+The authorized command requires a separately approved dedicated Windows 11
+desktop and a candidate-bound campaign:
+
+```powershell
+pwsh -NoProfile -File scripts/verify-desktop-session-lifecycle.ps1 `
+  -AuthorizedDedicatedEnvironment `
+  -ThendockExe C:\isolated\thendock.exe `
+  -CampaignId alpha-desktop-01 `
+  -CandidateSha256 <64-hex-package-sha256> `
+  -CandidateRevision <40-hex-git-commit> `
+  -DeviceAlias approved-lab-device-01 `
+  -ModuleConfigurationSha256 <64-hex-module-snapshot-sha256> `
+  -OutputPath C:\isolated\desktop-session-report.json
+```
+
+The harness records cold start with no managed listener; tray Open and real
+`Ctrl+Alt+K` activation reuse; repeated activation; quick-search and main-window
+close; a forced UI-root crash; recovery and restart; a forced tray-host crash;
+graceful tray exit; and at least 20 open/close rounds alternating tray Open and
+the global hotkey. Every round retains sanitized snapshots of visible window
+roles, the full run-owned process tree, loopback listener ports, newly created
+`thendock-ui-session-*` directories, handles, private working set and GPU
+Process Memory dedicated/shared usage.
+
+The process identity includes the PID creation time. Previously observed
+run-owned identities remain attributable after their parent exits, so an
+orphaned `thendock-ui.exe` or WebView2 child is reported as residue rather than
+being hidden by a root-only lookup. Missing/unknown required metrics, a
+non-loopback listener, a missing WebView2 child, a wrong process exit, more than
+200 MB private working set, failure to return near-zero dedicated VRAM, or any
+residual window/process/listener/temporary profile fails the report. Cleanup can
+remove only identities and temporary profile directories observed as belonging
+to this run; it never kills by process name.
+
+For a reproducible binary verdict, the dedicated-VRAM gate treats at most 1 MiB
+absolute and at most 1 MiB above the cold tray baseline as near zero. The report
+also keeps exact per-phase values and does not turn an unavailable GPU counter
+into zero.
+
+Static review of the current production `UiProcessChildLauncher` found that it
+does not assign the UI child tree to a Job Object. A tray-host crash can
+therefore leave descendants behind. This gap is `NOT_IMPLEMENTED` in production;
+the acceptance harness must expose it as a real failure and must not suppress
+the finding through cleanup.
+
 ## Real desktop acceptance
 
 Only an explicitly authorized dedicated Windows 11 desktop may run the real
 window checklist in [DESKTOP_WINDOWS_ACCEPTANCE.md](../../../../docs/DESKTOP_WINDOWS_ACCEPTANCE.md).
 When that environment is unavailable, record `BLOCKED`; never infer `PASS` from
 the browser journey, binary presence or package verification.
+
+| Path | Status | Scope |
+|---|---|---|
+| Desktop lifecycle analyzer and crash-orphan self-test | `PASS` | Synthetic fixture only; no tray, WebView2 or desktop operation |
+| Authorized 20-cycle lifecycle and crash cleanup run | `BLOCKED` | Dedicated Windows 11 authorization and candidate binaries required |
+| Job Object containment for UI descendants | `NOT_IMPLEMENTED` | Production launcher review; acceptance harness records the gap |
