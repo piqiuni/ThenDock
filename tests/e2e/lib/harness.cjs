@@ -212,7 +212,8 @@ async function removeScratch(root, scratch, leaf) {
 }
 
 async function runJourney({ feature, argv, seed, drive, expectedObservationCount = 2,
-  requiredEvidence = [], browserTimezone = 'UTC', nativeBridge = false }) {
+  requiredEvidence = [], browserTimezone = 'UTC', nativeBridge = false,
+  expectedRecordCountDelta = null }) {
   const options = parseOptions(argv);
   const proof = path.join(repoRoot, 'artifacts', 'verification', options.runId,
     ...(options.namespace ? [options.namespace] : []));
@@ -636,8 +637,22 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
       }
     }
     const after = cli('stats');
-    assert.deepEqual(after, before, 'record counts changed during isolated UI smoke');
-    recordStep('readback', 'PASS', { record_counts_unchanged: true });
+    if (expectedRecordCountDelta) {
+      const expected = { ...before };
+      for (const [key, delta] of Object.entries(expectedRecordCountDelta)) {
+        assert(Number.isInteger(expected[key]), `unknown record count key: ${key}`);
+        expected[key] += delta;
+      }
+      assert.deepEqual(after, expected,
+        'record counts did not match the journey lifecycle delta');
+      recordStep('readback', 'PASS', {
+        record_counts_unchanged: false,
+        expected_record_count_delta: expectedRecordCountDelta
+      });
+    } else {
+      assert.deepEqual(after, before, 'record counts changed during isolated UI smoke');
+      recordStep('readback', 'PASS', { record_counts_unchanged: true });
+    }
     report.status = 'PASS';
   } catch (error) {
     const failure = describeFailure(error);

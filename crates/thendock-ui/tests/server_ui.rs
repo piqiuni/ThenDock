@@ -98,6 +98,22 @@ fn static_assets_expose_theme_filters_ocr_and_lifecycle_controls() {
 }
 
 #[test]
+fn evidence_inspector_exposes_controlled_zoom_and_media_cleanup_hooks() {
+    assert!(INDEX_HTML.contains("id=\"evidence-zoom-out\""));
+    assert!(INDEX_HTML.contains("id=\"evidence-zoom-level\""));
+    assert!(INDEX_HTML.contains("id=\"evidence-zoom-in\""));
+    assert!(INDEX_HTML.contains("id=\"evidence-zoom-reset\""));
+    assert!(INDEX_HTML.contains("id=\"i-zoom-in\""));
+    assert!(INDEX_HTML.contains("id=\"i-zoom-out\""));
+    assert!(STYLES_CSS.contains(".visual-zoom"));
+    assert!(STYLES_CSS.contains("overflow: auto"));
+    assert!(APP_JS.contains("const EVIDENCE_ZOOM_STEPS = [100, 150, 200]"));
+    assert!(APP_JS.contains("state.evidenceRequest !== controller"));
+    assert!(APP_JS.contains("URL.revokeObjectURL(state.evidenceObjectUrl)"));
+    assert!(APP_JS.contains("resetEvidenceZoom()"));
+}
+
+#[test]
 fn browser_delete_requires_two_confirmations_before_posting() {
     let start = APP_JS
         .find("async function deleteSelected()")
