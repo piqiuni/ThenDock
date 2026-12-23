@@ -15,6 +15,8 @@ pub mod grants;
 mod keyring;
 pub mod modules;
 mod ocr;
+#[cfg(windows)]
+mod process_job;
 pub mod quick_search;
 pub mod runtime;
 mod runtime_support;

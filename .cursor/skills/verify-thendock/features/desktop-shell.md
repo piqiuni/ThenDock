@@ -123,11 +123,21 @@ Raw window titles and window handles are used only in memory for fixed-role
 classification and close targeting. Serialized observations contain role counts
 only; no title text or handle value is written to the report.
 
-Static review of the current production `UiProcessChildLauncher` found that it
-does not assign the UI child tree to a Job Object. A tray-host crash can
-therefore leave descendants behind. This gap is `NOT_IMPLEMENTED` in production;
-the acceptance harness must expose it as a real failure and must not suppress
-the finding through cleanup.
+The production `UiProcessChildLauncher` creates a separate unnamed Job Object
+for each UI session with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. It starts the UI
+child suspended, assigns that exact child to the job, and only then resumes its
+threads, so WebView2 descendants can only be created inside the run-owned job.
+Job creation, configuration, assignment or thread-resume failure terminates and
+reaps the child before the open operation fails. Normal termination terminates
+the job and waits for the direct child; if the tray host exits or crashes, the
+closed job handle kills any remaining descendants. No global process lookup or
+name-based kill is used.
+
+An isolated real Windows test creates two independent parent/descendant trees.
+Closing one job handle kills exactly that tree while the other remains alive;
+explicit job termination also kills its complete tree. Authorized real
+tray-host crash replay remains `BLOCKED` and must not be inferred from this
+kernel-level synthetic evidence.
 
 ## Real desktop acceptance
 
@@ -140,4 +150,4 @@ the browser journey, binary presence or package verification.
 |---|---|---|
 | Desktop lifecycle analyzer and crash-orphan self-test | `PASS` | Windows Beta CI synthetic fixture only; no tray, WebView2 or desktop operation |
 | Authorized 20-cycle lifecycle and crash cleanup run | `BLOCKED` | Dedicated Windows 11 authorization and candidate binaries required |
-| Job Object containment for UI descendants | `NOT_IMPLEMENTED` | Production launcher review; acceptance harness records the gap |
+| UI process-tree Job Object containment | `PASS` (synthetic) | Production suspended-assignment path and real Windows isolated two-tree handle-close/termination test; authorized tray crash remains `BLOCKED` |
