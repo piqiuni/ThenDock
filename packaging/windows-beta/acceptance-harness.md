@@ -160,7 +160,9 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
   -ThendockExe C:\isolated\thendock.exe `
   -DataDir C:\isolated\temp-data `
   -OutputDirectory C:\isolated\module-evidence `
-  -AgentId module-measurement
+  -AgentId module-measurement `
+  -OwnershipDiagnosticSamples 3 `
+  -OwnershipDiagnosticIntervalMilliseconds 125
 ```
 
 启动器校验显式授权、临时数据目录、可执行文件、回环 ReadyFile、根进程和监听端口
@@ -181,6 +183,27 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
 显式排除并透明记录 Windows 控制台宿主 `conhost.exe` 与 `OpenConsole.exe`，
 保留 ThenDock 自身的 worker 子进程（例如 OCR worker）和显式选定的根进程；
 内存、线程、句柄阈值及关闭判定均不变。
+
+同一 48 阶段中，持久诊断 sidecar 会在每个原始严格阶段开始前收到请求，并在原有
+阶段窗口内并发生成 `ownership_identity_snapshot`。阶段结束时不等待未完成响应，
+而是将其记为 unavailable 并结束该 sidecar；不会增加阶段间等待。该字段只包含
+安全的状态、样本数和通用 OS 类型计数；原始线程 TID/启动时间、句柄值、对象地址与
+进程创建身份仅在内存中用于比较，不进入 JSON。模块汇总的
+`ownership_diagnostic` 对比关闭基线、启用、首次关闭和重复关闭，可给出
+`persistent_new_identity_after_repeat_close`、
+`new_identity_cleared_after_repeat_close` 或
+`aggregate_difference_without_stable_new_identity` 等结论；身份快照缺样时为
+`ownership_diagnostic_incomplete`，不得解释为资源已释放。
+
+报告的 `strict_aggregate_gate` 是唯一权威生命周期门禁，记录实际/要求阶段数与
+未回落模块，并固定 `diagnostic_can_override=false`。分项身份诊断用于回答
+“观察到的是稳定新对象，还是瞬时/无法归属的计数差”，不能把严格聚合 FAIL
+改写成 PASS；真实授权运行仍须同时给出严格门禁结论。
+
+句柄类型映射会在 sidecar 中短暂调用 `DuplicateHandle` 以增加临时对象引用，
+每个副本均在快照返回前关闭；不查询或输出对象名称/路径。系统级句柄缓冲区最大
+64 MiB、最多处理 1,000,000 条句柄记录、类型探测最多 64 次，超限只让分项诊断
+降级为 unavailable，不改变严格采样或门禁。
 
 隔离合成回归不启动真实运行时，也不采集桌面：
 

@@ -120,6 +120,19 @@ These tests use fake scheduler hooks and temporary encrypted data. They verify:
   `/healthz` with `401 session_required`, accepts only its own current session,
   exposes runtime state through the authenticated readback, and its arguments,
   readiness file, URLs and captured logs do not contain either secret.
+- the module-lifecycle default remains six modules x two cycles = 48 phases;
+  the strict aggregate gate rejects a missing observation and cannot be
+  overridden by a component ownership diagnostic;
+- a persistent diagnostic worker receives each request immediately before the
+  unchanged strict phase window; phase completion never waits for it, and an
+  unfinished response is marked unavailable rather than extending cadence;
+- opaque in-process thread/handle identity snapshots distinguish persistent new
+  identities from identities observed only transiently across the bounded
+  diagnostic samples; incomplete snapshots are reported as unavailable rather
+  than a clean release result;
+- the serialized ownership diagnostic contains only generic OS handle type
+  names and counts, never PIDs, object addresses, handle values, paths, or
+  process command lines.
 
 These are contract and lifecycle checks. Their numeric values are synthetic and
 must never be reported as Windows resource measurements.
@@ -146,7 +159,9 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
   -ThendockExe C:\isolated\thendock.exe `
   -DataDir C:\isolated\temp-data `
   -OutputDirectory C:\isolated\module-evidence `
-  -AgentId module-measurement
+  -AgentId module-measurement `
+  -OwnershipDiagnosticSamples 3 `
+  -OwnershipDiagnosticIntervalMilliseconds 125
 ```
 
 `scripts/measure-module-lifecycle.ps1` is the lower-level sampling child and
@@ -164,7 +179,10 @@ For each selected module, the report records closed baseline, enabled, stable,
 disabled and repeated enable/close phases. Each phase uses
 `scripts/measure-windows-beta.ps1` for private working set, normalized CPU and
 write-I/O delta, then supplements thread count, handle count, listener count,
-captured frame buffer and runtime module state from the isolated process group.
+captured frame buffer and configured/effective module state from the isolated
+process group. The strict `resources_returned` verdict is derived only from the
+measured resources, so a configured or effective toggle cannot substitute for
+actual release.
 Descendants named `conhost.exe` or `OpenConsole.exe` are Windows console hosts,
 not product work; both scripts exclude them from product attribution while
 recording the excluded names and counts in the report (`target` for the windowed
@@ -178,6 +196,30 @@ that exact parent thread and handle count. Even so, isolated local probes can
 still see a single transient handle during the first `disabled` phase from
 HTTP/OS timing; zero tolerance is retained and the authoritative result requires
 a quiet dedicated Windows desktop retest.
+
+Each existing phase also receives a bounded identity-continuity diagnostic. It
+does not add, remove or wait inside lifecycle phases. A persistent sidecar
+worker starts once before the loop; immediately before the unchanged strict
+phase measurement, it receives a request for the configured number of snapshots
+of threads (TID plus thread start time) and handles (generic OS type plus opaque
+handle/object identity) for the attributed product processes. Strict completion
+checks whether the response has already arrived and never waits; an unfinished
+response is killed and marked unavailable. Identities are compared only in
+memory across baseline, active, first-close and repeated-close observations.
+The report exposes safe counts and generic types such as `Event`, `File`,
+`Thread` or `Other`, plus conclusions such as
+`persistent_new_identity_after_repeat_close`,
+`new_identity_cleared_after_repeat_close`,
+`aggregate_difference_without_stable_new_identity` or
+`ownership_diagnostic_incomplete`. An unavailable diagnostic cannot be treated
+as clean, and no diagnostic conclusion changes the authoritative strict
+thread/handle/memory/listener/buffer gate.
+
+Handle type mapping briefly calls `DuplicateHandle`, which increments the
+kernel object reference count for the copied handle; every duplicate is closed
+before a snapshot returns. Object names and paths are never queried. The
+system-wide handle buffer, entry count and type-probe work all have fixed hard
+caps; exceeding a cap degrades only the diagnostic to unavailable.
 
 A closed phase is marked `not_returned` with explicit reasons when memory,
 threads, handles, listeners or buffered bytes exceed baseline beyond the
@@ -193,6 +235,7 @@ must be exercised separately.
 | Cross-process live stop/restart for activity and capture | `PASS` | Injected scheduler hooks; no desktop access |
 | Adapter/MCP gating and idle MCP cancellation | `PASS` | Synthetic API calls and blocked stub reader |
 | Battery/load recovery preserving user-disabled modules | `PASS` | Deterministic clock and resource signals |
+| Opaque thread/handle identity continuity diagnostic | `PASS` (synthetic + native isolated self-test) | Six-module 48-phase contract preserved; persistent, transient, incomplete and strict-gate negatives covered; no raw identity is serialized |
 | Real per-module process-tree measurement | `FAIL` | Authorized Windows 11 isolated virtual desktop, candidate `3f40bcd`: 6 modules, 48/48 raw phases complete; after module isolation and a persistent health connection, `ocr`/`agent_adapters`/`restore_adapters` return, while `activity` exceeds handles by 1, `screen_capture` exceeds threads by 1-2 and `mcp` exceeds threads by 1 under strict zero tolerance; a Handle64/thread-ID probe shows Activity's own handles and worker thread return exactly |
 | Authenticated module measurement transport | `PASS` (synthetic) | Isolated production `--no-runtime`: anonymous/wrong/stale/cross-instance rejection, correct instance readback, capture-buffer response contract, no configuration side effect, and no credential leak in arguments/files/URLs/logs |
 | Real OCR worker start/cancel/release | `PASS` (synthetic pixels) | Windows.Media.Ocr with installed local packs; real desktop capture remains `BLOCKED` |

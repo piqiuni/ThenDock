@@ -10,6 +10,8 @@ $sessionMeasureScript = Join-Path $PSScriptRoot 'measure-module-lifecycle-sessio
 $measureWindowsScript = Join-Path $PSScriptRoot 'measure-windows-beta.ps1'
 $commonScript = Join-Path $PSScriptRoot 'windows-beta-common.ps1'
 $sessionHelper = Join-Path $PSScriptRoot 'thendock-runtime-session.ps1'
+$ownershipScript = Join-Path $PSScriptRoot 'module-resource-ownership.ps1'
+$ownershipWorkerScript = Join-Path $PSScriptRoot 'measure-module-ownership-diagnostic.ps1'
 $pwshPath = (Get-Process -Id $PID).Path
 $token = [guid]::NewGuid().ToString('N')
 $tempRoot = [IO.Path]::TrimEndingDirectorySeparator(
@@ -26,6 +28,28 @@ function Assert-Test {
     param([bool]$Condition, [string]$Message)
     if (-not $Condition) {
         throw $Message
+    }
+}
+
+function New-TestOwnershipSnapshot {
+    param(
+        [AllowEmptyCollection()][string[]]$ThreadKeys = @(),
+        [AllowEmptyCollection()][string[]]$HandleKeys = @(),
+        [AllowEmptyCollection()][string[]]$TransientThreadKeys = @(),
+        [AllowEmptyCollection()][string[]]$TransientHandleKeys = @(),
+        [bool]$Complete = $true
+    )
+    return [pscustomobject]@{
+        DiagnosticComplete = $Complete
+        SampleCount = 3
+        ThreadStableKeys = @($ThreadKeys)
+        HandleStableKeys = @($HandleKeys)
+        ThreadTransientKeys = @($TransientThreadKeys)
+        HandleTransientKeys = @($TransientHandleKeys)
+        SafeSummary = [ordered]@{
+            status = if ($Complete) { 'measured' } else { 'incomplete:fixture' }
+            sample_count = 3
+        }
     }
 }
 
@@ -122,7 +146,7 @@ function Start-NoRuntimeUi {
         [Parameter(Mandatory)][string]$DataDirectory,
         [Parameter(Mandatory)][string]$ReadyFile,
         [Parameter(Mandatory)][string]$SessionJson,
-        [int]$DurationSeconds = 60
+        [int]$DurationSeconds = 300
     )
     $arguments = @(
         '--data-dir', $DataDirectory, 'ui', '--session-stdin', '--no-runtime',
@@ -296,7 +320,7 @@ function Initialize-IsolatedUiData {
 try {
     foreach ($scriptPath in @(
         $measureScript, $sessionMeasureScript, $measureWindowsScript,
-        $commonScript, $sessionHelper
+        $commonScript, $sessionHelper, $ownershipScript, $ownershipWorkerScript
     )) {
         $tokens = $null
         $parseErrors = $null
@@ -310,6 +334,8 @@ try {
     $measureSource = [IO.File]::ReadAllText($measureScript)
     $sessionMeasureSource = [IO.File]::ReadAllText($sessionMeasureScript)
     $helperSource = [IO.File]::ReadAllText($sessionHelper)
+    $ownershipSource = [IO.File]::ReadAllText($ownershipScript)
+    $ownershipWorkerSource = [IO.File]::ReadAllText($ownershipWorkerScript)
     foreach ($requiredSnippet in @(
         'Read-ThendockSessionFromPipe',
         'Get-ThendockRuntimeHealth',
@@ -317,9 +343,16 @@ try {
         'Resolve-ThendockIsolatedDataDirectory',
         'Resolve-ThendockOutputDirectoryWithoutCreation',
         'PooledConnectionLifetime',
-        'return checks still apply zero tolerance'
+        'return checks still apply zero tolerance',
+        'Start-ModuleOwnershipDiagnosticWorker',
+        'Start-ModuleOwnershipDiagnosticRequest',
+        'Complete-ModuleOwnershipDiagnosticRequest',
+        'Get-ModuleOwnershipDiagnostic',
+        'Get-ModuleStrictAggregateGate',
+        'New-ModuleLifecycleReport'
     )) {
-        $combinedSource = "$measureSource`n$helperSource"
+        $combinedSource =
+            "$measureSource`n$helperSource`n$ownershipSource`n$ownershipWorkerSource"
         Assert-Test $combinedSource.Contains($requiredSnippet, [StringComparison]::Ordinal) `
             "runtime session measurement lost required behavior: $requiredSnippet"
     }
@@ -346,7 +379,9 @@ try {
         "windows-beta-common.ps1",
         'measure-module-lifecycle.ps1',
         'Resolve-ThendockIsolatedDataDirectory',
-        'Resolve-ThendockOutputDirectoryWithoutCreation'
+        'Resolve-ThendockOutputDirectoryWithoutCreation',
+        '-OwnershipDiagnosticSamples',
+        '-OwnershipDiagnosticIntervalMilliseconds'
     )) {
         Assert-Test $sessionMeasureSource.Contains(
             $requiredSnippet, [StringComparison]::Ordinal
@@ -367,6 +402,45 @@ try {
         $name = $parameter.Name.VariablePath.UserPath
         Assert-Test ($name -notmatch '(?i)(bearer|csrf|secret|password|token)') `
             'credential-like value was added as a trusted-launcher parameter'
+    }
+    $phaseStart = $measureSource.IndexOf(
+        'function Measure-Phase', [StringComparison]::Ordinal
+    )
+    $phaseEnd = $measureSource.IndexOf(
+        'function Get-ClosedReasons', $phaseStart, [StringComparison]::Ordinal
+    )
+    Assert-Test ($phaseStart -ge 0 -and $phaseEnd -gt $phaseStart) `
+        'could not locate Measure-Phase for cadence regression'
+    $phaseBody = $measureSource.Substring(
+        $phaseStart, $phaseEnd - $phaseStart
+    )
+    $requestStart = $phaseBody.IndexOf(
+        'Start-ModuleOwnershipDiagnosticRequest', [StringComparison]::Ordinal
+    )
+    $strictInvoke = $phaseBody.IndexOf(
+        '$strictProcess = [Diagnostics.Process]::Start($strictInfo)',
+        [StringComparison]::Ordinal
+    )
+    $responseRead = $phaseBody.IndexOf(
+        'Complete-ModuleOwnershipDiagnosticRequest', [StringComparison]::Ordinal
+    )
+    Assert-Test ($requestStart -ge 0 -and
+        $strictInvoke -gt $requestStart -and
+        $responseRead -gt $strictInvoke) `
+        'ownership diagnostic request is not overlapped with the strict phase measurement'
+    Assert-Test ($phaseBody.Contains(
+        'while (-not $strictProcess.HasExited)',
+        [StringComparison]::Ordinal
+    ) -and $phaseBody.Contains(
+        '-NoWait', [StringComparison]::Ordinal
+    )) 'ownership diagnostic completion can wait beyond the strict phase'
+    foreach ($forbidden in @(
+        'Start-Sleep', 'WaitMilliseconds',
+        'ReadLineAsync().Wait'
+    )) {
+        Assert-Test (-not $phaseBody.Contains(
+            $forbidden, [StringComparison]::Ordinal
+        )) "ownership diagnostic introduced cadence delay: $forbidden"
     }
 
     if ([string]::IsNullOrWhiteSpace($ThendockExe)) {
@@ -418,6 +492,7 @@ try {
 
     . $commonScript
     . $sessionHelper
+    . $ownershipScript
     $prospectiveOutput = Join-Path $scratch 'validated-without-creation'
     $normalizedOutput = Resolve-ThendockOutputDirectoryWithoutCreation `
         -Path $prospectiveOutput
@@ -455,6 +530,7 @@ try {
             capture = [pscustomobject]@{ live = $true }
             capture_status = [pscustomobject]@{ buffered_frame_bytes = 4096 }
             module_state = [pscustomobject]@{
+                configured_modules = @('activity', 'screen_capture')
                 effective_modules = @('activity', 'screen_capture')
             }
         }
@@ -464,6 +540,266 @@ try {
         'authenticated capture buffer readback lost buffered_frame_bytes'
     Assert-Test ($syntheticReadback.BufferStatus -eq 'measured') `
         'authenticated capture buffer readback was not marked measured'
+    Assert-Test ((@($syntheticReadback.ConfiguredModules) -join ',') -eq
+        'activity,screen_capture') `
+        'authenticated readback did not preserve configured module state separately'
+
+    Assert-Test ((Get-ModuleLifecycleExpectedPhaseCount `
+        -ModuleCount 6 -Cycles 2) -eq 48) `
+        'default lifecycle contract no longer has six modules x two cycles = 48 phases'
+
+    $baselineOwnership = New-TestOwnershipSnapshot `
+        -ThreadKeys @('T|100|1|1000|10000') `
+        -HandleKeys @('H|Event|21|100|1|aaaa|bbbb|1')
+    $activeOwnership = New-TestOwnershipSnapshot `
+        -ThreadKeys @('T|100|1|1000|10000', 'T|100|1|1001|10001') `
+        -HandleKeys @(
+            'H|Event|21|100|1|aaaa|bbbb|1',
+            'H|File|42|100|1|cccc|dddd|1'
+        )
+    $persistentPhases = @(
+        [pscustomobject]@{ Phase = 'closed_baseline'; Cycle = 0; Snapshot = $baselineOwnership }
+        [pscustomobject]@{ Phase = 'enabled'; Cycle = 0; Snapshot = $activeOwnership }
+        [pscustomobject]@{ Phase = 'stable'; Cycle = 0; Snapshot = $activeOwnership }
+        [pscustomobject]@{ Phase = 'disabled'; Cycle = 0; Snapshot = $activeOwnership }
+        [pscustomobject]@{ Phase = 'repeat_cycle_active'; Cycle = 1; Snapshot = $activeOwnership }
+        [pscustomobject]@{ Phase = 'repeat_cycle_closed'; Cycle = 1; Snapshot = $activeOwnership }
+        [pscustomobject]@{ Phase = 'repeat_cycle_active'; Cycle = 2; Snapshot = $activeOwnership }
+        [pscustomobject]@{ Phase = 'repeat_cycle_closed'; Cycle = 2; Snapshot = $activeOwnership }
+    )
+    $persistentDiagnostic = Get-ModuleOwnershipDiagnostic `
+        -PhaseSnapshots $persistentPhases
+    Assert-Test ($persistentDiagnostic.conclusion -eq
+        'persistent_new_identity_after_repeat_close') `
+        'ownership diagnostic missed a stable new thread/handle after repeated close'
+    Assert-Test ($persistentDiagnostic.stable_after_repeat_close.thread_identity_count -eq 1 -and
+        $persistentDiagnostic.stable_after_repeat_close.handle_identity_count -eq 1) `
+        'ownership diagnostic lost stable identity counts'
+    $diagnosticJson = $persistentDiagnostic | ConvertTo-Json -Depth 10
+    Assert-Test (-not $diagnosticJson.Contains('ObjectToken') -and
+        -not $diagnosticJson.Contains('HandleToken') -and
+        -not $diagnosticJson.Contains('T|') -and
+        -not $diagnosticJson.Contains('H|')) `
+        'serialized module ownership diagnostic exposed opaque identity material'
+
+    $transientPhases = @(
+        [pscustomobject]@{ Phase = 'closed_baseline'; Cycle = 0; Snapshot = $baselineOwnership }
+        [pscustomobject]@{ Phase = 'enabled'; Cycle = 0; Snapshot = $activeOwnership }
+        [pscustomobject]@{ Phase = 'stable'; Cycle = 0; Snapshot = $activeOwnership }
+        [pscustomobject]@{
+            Phase = 'disabled'; Cycle = 0
+            Snapshot = New-TestOwnershipSnapshot `
+                -ThreadKeys @('T|100|1|1000|10000') `
+                -HandleKeys @('H|Event|21|100|1|aaaa|bbbb|1') `
+                -TransientThreadKeys @('T|100|1|1001|10001') `
+                -TransientHandleKeys @('H|File|42|100|1|cccc|dddd|1')
+        }
+        [pscustomobject]@{ Phase = 'repeat_cycle_active'; Cycle = 1; Snapshot = $activeOwnership }
+        [pscustomobject]@{
+            Phase = 'repeat_cycle_closed'; Cycle = 1
+            Snapshot = New-TestOwnershipSnapshot `
+                -ThreadKeys @('T|100|1|1000|10000') `
+                -HandleKeys @('H|Event|21|100|1|aaaa|bbbb|1')
+        }
+        [pscustomobject]@{ Phase = 'repeat_cycle_active'; Cycle = 2; Snapshot = $activeOwnership }
+        [pscustomobject]@{
+            Phase = 'repeat_cycle_closed'; Cycle = 2
+            Snapshot = New-TestOwnershipSnapshot `
+                -ThreadKeys @('T|100|1|1000|10000') `
+                -HandleKeys @('H|Event|21|100|1|aaaa|bbbb|1')
+        }
+    )
+    $transientDiagnostic = Get-ModuleOwnershipDiagnostic `
+        -PhaseSnapshots $transientPhases `
+        -ClosedReasons @('threads_above_baseline', 'handles_above_baseline')
+    Assert-Test ($transientDiagnostic.conclusion -eq
+        'active_identity_released_without_persistent_residue' -and
+        $transientDiagnostic.transient_identity_observations.thread -gt 0 -and
+        $transientDiagnostic.transient_identity_observations.handle -gt 0) `
+        'ownership diagnostic conflated transient identities with persistent residue'
+
+    $incompleteBaseline = New-TestOwnershipSnapshot `
+        -ThreadKeys @('T|100|1|1000|10000') `
+        -HandleKeys @('H|Event|21|100|1|aaaa|bbbb|1') `
+        -Complete $false
+    $incompleteDiagnostic = Get-ModuleOwnershipDiagnostic `
+        -PhaseSnapshots @(
+            [pscustomobject]@{ Phase = 'closed_baseline'; Cycle = 0; Snapshot = $incompleteBaseline }
+            [pscustomobject]@{ Phase = 'enabled'; Cycle = 0; Snapshot = $activeOwnership }
+            [pscustomobject]@{ Phase = 'stable'; Cycle = 0; Snapshot = $activeOwnership }
+            [pscustomobject]@{ Phase = 'disabled'; Cycle = 0; Snapshot = $baselineOwnership }
+            [pscustomobject]@{ Phase = 'repeat_cycle_closed'; Cycle = 2; Snapshot = $baselineOwnership }
+        )
+    Assert-Test ($incompleteDiagnostic.status -eq
+        'unavailable:incomplete_identity_snapshot' -and
+        $incompleteDiagnostic.conclusion -eq 'ownership_diagnostic_incomplete') `
+        'missing ownership samples were treated as a clean release diagnosis'
+
+    $closedButDiagnosticClean = @(
+        [ordered]@{
+            module = 'activity'
+            resources_returned = $false
+            ownership_diagnostic = $transientDiagnostic
+            observations = @(1, 2, 3, 4, 5, 6, 7, 8)
+        }
+    )
+    $strictFailure = Get-ModuleStrictAggregateGate `
+        -ModuleReports $closedButDiagnosticClean `
+        -Failed $false `
+        -ExpectedPhaseCount 8
+    Assert-Test ($strictFailure.status -eq 'FAIL' -and
+        $strictFailure.diagnostic_can_override -eq $false) `
+        'component ownership diagnostics overrode a strict aggregate failure'
+
+    $missingPhaseReports = @(
+        [ordered]@{
+            module = 'activity'
+            resources_returned = $true
+            observations = @(1, 2, 3, 4, 5, 7)
+        }
+    )
+    $missingPhaseGate = Get-ModuleStrictAggregateGate `
+        -ModuleReports $missingPhaseReports `
+        -Failed $false `
+        -ExpectedPhaseCount 8
+    Assert-Test ($missingPhaseGate.status -eq 'FAIL') `
+        'strict aggregate gate accepted a missing lifecycle observation'
+    $redistributedPhaseGate = Get-ModuleStrictAggregateGate `
+        -ModuleReports @(
+            [ordered]@{
+                module = 'activity'
+                resources_returned = $true
+                observations = @(1, 2, 3, 4, 5, 6, 7)
+            },
+            [ordered]@{
+                module = 'mcp'
+                resources_returned = $true
+                observations = @(1, 2, 3, 4, 5, 6, 7, 8, 9)
+            }
+        ) `
+        -Failed $false `
+        -ExpectedPhaseCount 16
+    Assert-Test ($redistributedPhaseGate.status -eq 'FAIL' -and
+        @($redistributedPhaseGate.invalid_phase_modules).Count -eq 2) `
+        'strict aggregate gate accepted phase redistribution between modules'
+
+    Initialize-ModuleOwnershipNative
+    $selfProcess = Get-Process -Id $PID
+    $selfCim = Get-CimInstance Win32_Process -Property ProcessId, CreationDate `
+        -Filter "ProcessId = $PID"
+    $selfCreated = [DateTime]$selfCim.CreationDate
+    if ($selfCreated.Kind -eq [DateTimeKind]::Local) {
+        $selfCreated = $selfCreated.ToUniversalTime()
+    } elseif ($selfCreated.Kind -eq [DateTimeKind]::Unspecified) {
+        $selfCreated = [DateTime]::SpecifyKind(
+            $selfCreated, [DateTimeKind]::Utc
+        )
+    }
+    $selfOwnership = Get-ModuleOwnershipSnapshot `
+        -Processes @([pscustomobject]@{
+            Id = $selfProcess.Id
+            CreatedFileTime = [long]$selfCreated.ToFileTimeUtc()
+        }) `
+        -Samples 1 `
+        -SampleIntervalMilliseconds 0
+    Assert-Test ($selfOwnership.DiagnosticComplete -eq $true -and
+        @($selfOwnership.ThreadStableKeys).Count -gt 0 -and
+        @($selfOwnership.HandleStableKeys).Count -gt 0) `
+        'native thread/handle identity inventory failed on a live isolated process'
+    $safeOwnershipJson = $selfOwnership.SafeSummary | ConvertTo-Json -Depth 8
+    Assert-Test (-not $safeOwnershipJson.Contains('ObjectToken') -and
+        -not $safeOwnershipJson.Contains('HandleToken') -and
+        -not $safeOwnershipJson.Contains('T|') -and
+        -not $safeOwnershipJson.Contains('H|')) `
+        'safe ownership summary serialized opaque identity material'
+    Assert-Test (
+        [ThenDockModuleResourceOwnership.HandleInventory]::MaximumBufferBytes -le
+            (64 * 1024 * 1024) -and
+        [ThenDockModuleResourceOwnership.HandleInventory]::MaximumEntries -le
+            1000000 -and
+        [ThenDockModuleResourceOwnership.HandleInventory]::MaximumTypeProbesTotal -le
+            64
+    ) 'system-wide handle inventory limits were not hard-capped'
+
+    $ownershipRoot = Start-Process -FilePath $pwshPath `
+        -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 60') `
+        -PassThru -WindowStyle Hidden
+    $runningProcesses.Add($ownershipRoot)
+    $ownershipWorker = $null
+    try {
+        Start-Sleep -Milliseconds 300
+        $ownershipWorker = Start-ModuleOwnershipDiagnosticWorker -WaitForReady
+        $workerRequest = Start-ModuleOwnershipDiagnosticRequest `
+            -Worker $ownershipWorker `
+            -RootProcessId $ownershipRoot.Id `
+            -ExpectedExecutable $pwshPath `
+            -Samples 1 `
+            -SampleIntervalMilliseconds 0
+        Assert-Test ($workerRequest.ReadTask.Wait(8000)) `
+            'persistent ownership worker did not answer a bounded request'
+        $workerCompleted = Complete-ModuleOwnershipDiagnosticRequest `
+            -Request $workerRequest
+        Assert-Test ($workerCompleted.WorkerHealthy -eq $true -and
+            $workerCompleted.Snapshot.SafeSummary.status -eq 'measured') `
+            'persistent ownership worker response was not validated'
+        Stop-ModuleOwnershipDiagnosticWorker -Worker $ownershipWorker
+        $ownershipWorker = $null
+
+        $ownershipWorker = Start-ModuleOwnershipDiagnosticWorker -WaitForReady
+        $inFlight = Start-ModuleOwnershipDiagnosticRequest `
+            -Worker $ownershipWorker `
+            -RootProcessId $ownershipRoot.Id `
+            -ExpectedExecutable $pwshPath `
+            -Samples 5 `
+            -SampleIntervalMilliseconds 500
+        $nonBlocking = [Diagnostics.Stopwatch]::StartNew()
+        $incompleteResponse = Complete-ModuleOwnershipDiagnosticRequest `
+            -Request $inFlight
+        $nonBlocking.Stop()
+        Assert-Test ($incompleteResponse.WorkerHealthy -eq $false -and
+            $incompleteResponse.Snapshot.SafeSummary.status -eq
+                'unavailable:diagnostic_did_not_complete_inside_phase' -and
+            $nonBlocking.ElapsedMilliseconds -lt 500) `
+            'phase completion waited for or accepted an unfinished diagnostic'
+        Stop-ModuleOwnershipDiagnosticWorker -Worker $ownershipWorker
+        $ownershipWorker = $null
+    } finally {
+        Stop-ModuleOwnershipDiagnosticWorker -Worker $ownershipWorker
+        if (-not $ownershipRoot.HasExited) {
+            try { $ownershipRoot.Kill() } catch {}
+            [void]$ownershipRoot.WaitForExit(5000)
+        }
+    }
+
+    $reportModule = [ordered]@{
+        module = 'activity'
+        resources_returned = $false
+        ownership_diagnostic = $transientDiagnostic
+        observations = @(1, 2, 3, 4, 5, 6, 7, 8)
+    }
+    $fullReport = New-ModuleLifecycleReport `
+        -ModuleReports @($reportModule) `
+        -Failed $false `
+        -ExpectedPhaseCount 8 `
+        -OwnershipDiagnosticSamples 3 `
+        -OwnershipDiagnosticIntervalMilliseconds 125
+    $fullReportJson = $fullReport | ConvertTo-Json -Depth 16
+    Assert-Test (-not $fullReportJson.Contains('"process_id"') -and
+        -not $fullReportJson.Contains('ObjectToken') -and
+        -not $fullReportJson.Contains('HandleToken') -and
+        -not $fullReportJson.Contains('T|') -and
+        -not $fullReportJson.Contains('H|')) `
+        'full serialized lifecycle report contains raw process or handle identity'
+    Assert-Test ($fullReport.ownership_diagnostics.capture_mode -eq
+            'persistent_worker_concurrent_with_strict_phase' -and
+        $fullReport.ownership_diagnostics.completion_waits_for_worker -eq $false -and
+        $fullReport.ownership_diagnostics.object_reference_note.Contains(
+            'DuplicateHandle', [StringComparison]::Ordinal
+        ) -and
+        $fullReport.ownership_diagnostics.object_reference_note.Contains(
+            'closed', [StringComparison]::Ordinal
+        )) `
+        'report contract omitted concurrency or temporary-reference disclosure'
 
     $validA = New-TestCredential
     $allCredentials.Add($validA.BearerToken)
@@ -586,7 +922,7 @@ try {
         -ProcessId $uiB.Process.Id -ReadyFile $readyB `
         -SessionJson $malformed.Json
     Assert-Test ($malformedResult.ExitCode -eq 3) `
-        'malformed one-time session was not rejected'
+        "malformed one-time session was not rejected: exit=$($malformedResult.ExitCode) stderr=$($malformedResult.Stderr)"
     Assert-Test ($malformedResult.Stderr.Contains(
         'session_stdin_weak_credential', [StringComparison]::Ordinal
     )) 'malformed one-time session returned an unstable public reason'
@@ -628,7 +964,7 @@ try {
         -ProcessId $uiB.Process.Id -ReadyFile $readyB `
         -SessionJson $validB.Json
     Assert-Test ($validResult.ExitCode -eq 3) `
-        'no-runtime measurement did not stop before module changes'
+        "no-runtime measurement did not stop before module changes: exit=$($validResult.ExitCode) stderr=$($validResult.Stderr)"
     Assert-Test ($validResult.Stderr.Contains(
         'isolated ThenDock runtime must be running', [StringComparison]::Ordinal
     )) 'correct session did not reach authenticated runtime state readback'
@@ -812,6 +1148,20 @@ try {
         os_host_attribution_preserved = @($attribution.IncludedIds)
         persistent_authenticated_health_connection = $true
         capture_buffer_readback_contract = $true
+        strict_phase_contract_preserved = $true
+        ownership_persistent_residue_detected = $true
+        ownership_transient_identity_distinguished = $true
+        ownership_missing_samples_degrade_diagnostic = $true
+        component_diagnostic_cannot_override_strict_fail = $true
+        missing_strict_phase_rejected = $true
+        redistributed_phases_rejected = $true
+        configured_state_preserved_separately = $true
+        native_identity_inventory_available = $true
+        sensitive_identity_material_not_serialized = $true
+        concurrent_diagnostic_does_not_extend_phase = $true
+        full_report_contains_no_raw_process_identity = $true
+        handle_inventory_work_is_hard_capped = $true
+        temporary_duplicate_reference_semantics_documented = $true
         isolated_module_topology = $true
         authenticated_session_close = $true
         unauthorized_side_effects = $false
