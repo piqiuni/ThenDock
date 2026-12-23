@@ -3,16 +3,21 @@ const { execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const root = path.resolve(__dirname, '../../../..');
-const { chromium } = require(path.join(root, 'artifacts/verify-tools/node_modules/playwright-core'));
+const { chromium } = require(path.join(root, 'tests/e2e/node_modules/playwright-core'));
 const id = randomUUID();
 const proof = path.join(root, 'artifacts/verification', id);
 const scratch = path.join(root, 'tmp', `verify-${id}`);
 const ready = path.join(scratch, 'ready.txt');
 const data = path.join(scratch, 'data');
+const launchSession = {
+  schema_version: 1,
+  bearer_token: randomBytes(32).toString('hex'),
+  csrf_token: randomBytes(32).toString('hex'),
+};
 const env = { ...process.env };
 for (const key of Object.keys(env)) if (/^THENDOCK_/i.test(key)) delete env[key];
 Object.assign(env, {
@@ -28,6 +33,14 @@ const build = execFileSync('cargo', [
 const exe = build.trim().split(/\r?\n/).map(line => JSON.parse(line))
   .find(row => row.executable && row.target.name === 'thendock')?.executable;
 assert(exe, 'No thendock binary in build output');
+
+function sessionHeaders(origin) {
+  return {
+    Authorization: `Bearer ${launchSession.bearer_token}`,
+    Origin: origin,
+    'x-thendock-csrf': launchSession.csrf_token,
+  };
+}
 
 const report = {
   revision,
@@ -78,6 +91,11 @@ function seed() {
 function assertOwnedLoopback(child, origin) {
   const url = new URL(origin);
   assert.match(url.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal(url.username, '');
+  assert.equal(url.password, '');
+  assert.equal(url.pathname, '/');
+  assert.equal(url.search, '');
+  assert.equal(url.hash, '');
   const sockets = execFileSync('netstat.exe', ['-ano', '-p', 'tcp'], options);
   assert(sockets.split(/\r?\n/).some(line => {
     const fields = line.trim().split(/\s+/);
@@ -91,15 +109,27 @@ async function waitForUi(child) {
     if (fs.existsSync(ready) && fs.statSync(ready).size) {
       const origin = fs.readFileSync(ready, 'utf8').trim();
       assertOwnedLoopback(child, origin);
+      const anonymous = await fetch(`${origin}/healthz`, {
+        redirect: 'error',
+        headers: { Origin: origin },
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(anonymous.status, 401);
+      assert.equal((await anonymous.json()).error.code, 'session_required');
       const response = await fetch(`${origin}/healthz`, {
         redirect: 'error',
+        headers: sessionHeaders(origin),
         signal: AbortSignal.timeout(5000),
       });
       assert(response.ok);
       const health = await response.json();
       assert.equal(health.runtime.status, 'stopped');
       assert.equal(health.metadata.records.observations, 1);
-      report.steps.push({ doctor: 'ok', runtime: health.runtime.status });
+      report.steps.push({
+        doctor: 'ok',
+        runtime: health.runtime.status,
+        anonymousHealthStatus: anonymous.status,
+      });
       return origin;
     }
     await delay(100);
@@ -108,7 +138,10 @@ async function waitForUi(child) {
 }
 
 async function sessionFromApi(origin) {
-  const response = await fetch(`${origin}/api/session`, { signal: AbortSignal.timeout(5000) });
+  const response = await fetch(`${origin}/api/session`, {
+    headers: sessionHeaders(origin),
+    signal: AbortSignal.timeout(5000),
+  });
   assert(response.ok);
   return response.json();
 }
@@ -145,7 +178,7 @@ async function closeChild(child, origin) {
   }
   const response = await fetch(`${origin}/api/window/close`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { ...sessionHeaders(origin), 'content-type': 'application/json' },
     body: '{}',
     signal: AbortSignal.timeout(5000),
   });
@@ -199,7 +232,10 @@ async function drive(page, origin) {
   await page.locator('#consent-panel').waitFor({ state: 'hidden' });
   await waitForTray(page, tray => tray.consent === 'granted' && tray.paused === false);
   assert.equal(await page.locator('#tray-pause').isEnabled(), true);
-  const healthResponse = await fetch(`${origin}/healthz`, { signal: AbortSignal.timeout(5000) });
+  const healthResponse = await fetch(`${origin}/healthz`, {
+    headers: sessionHeaders(origin),
+    signal: AbortSignal.timeout(5000),
+  });
   assert(healthResponse.ok);
   const health = await healthResponse.json();
   assert.equal(health.runtime.status, 'stopped');
@@ -229,13 +265,19 @@ async function run() {
     seed();
     const before = cli('stats');
     child = spawn(exe, [
-      'ui', '--agent-id', 'verify', '--no-runtime', '--bind', '127.0.0.1:0',
+      'ui', '--session-stdin', '--agent-id', 'verify', '--no-runtime', '--bind', '127.0.0.1:0',
       '--ready-file', ready, '--duration', '90',
-    ], { cwd: root, env, windowsHide: true, stdio: 'ignore' });
+    ], { cwd: root, env, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
     await once(child, 'spawn');
+    child.stdin.on('error', () => {});
+    child.stdin.end(`${JSON.stringify(launchSession)}\n`, 'utf8');
     origin = await waitForUi(child);
     browser = await chromium.launch({ channel: 'msedge', headless: true });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      extraHTTPHeaders: sessionHeaders(origin),
+    });
+    const page = await context.newPage();
     await drive(page, origin);
     assert.deepEqual(cli('stats'), before);
     report.steps.push({ unchanged: before });

@@ -990,3 +990,138 @@ fn dual_display_switching_lock_pause_and_unknown_never_leak_derivatives() {
         serde_json::to_string(&(sink.evidence_rows(), sink.gaps())).expect("metadata JSON");
     assert_safe_gap_json(&metadata);
 }
+
+#[test]
+fn independent_sentinel_reopens_encrypted_original_and_thumbnail_without_accepting_all_black() {
+    let directory = tempdir().expect("temp dir");
+    let blob_root = directory.path().join("reopen-blobs");
+    let key_path = directory.path().join("wrapped-key.bin");
+    let passphrase = "synthetic independent readback passphrase";
+    let provider =
+        PassphraseKeyProvider::create_with_config(passphrase, PassphraseConfig::fast_for_tests())
+            .expect("synthetic key provider");
+    provider
+        .save_wrapped(&key_path)
+        .expect("persist wrapped synthetic key");
+    provider
+        .unlock(passphrase)
+        .expect("unlock first key provider");
+    let keys: Arc<dyn KeyProvider> = Arc::new(provider);
+    let blobs: Arc<dyn BlobStore> = Arc::new(EncryptedBlobStore::new(blob_root.clone(), keys));
+
+    let displays = vec![display("left", true, 0)];
+    let source = Arc::new(MockSource::new(displays.clone()));
+    let region = MaskRegion::new(8, 4, 40, 24);
+    source.set_frame("left", frame_with_sentinel(64, 32, region));
+    let facts = TestFacts {
+        website: Some(SENSITIVE_URL.into()),
+        ..TestFacts::default()
+    };
+    let gate = Arc::new(PrivacyPolicyGate::with_source(
+        ExclusionPolicy::default(),
+        Arc::new(FixedFactsSource(facts)),
+    ));
+    let sink = Arc::new(MemorySink::default());
+    let ocr = Arc::new(RecordingOcr::default());
+    let mut engine = CaptureEngine::new(
+        "device-reopen",
+        test_policy(),
+        Arc::new(TestClock::new()),
+        source,
+        gate,
+        blobs.clone(),
+        sink.clone(),
+    )
+    .expect("capture engine")
+    .with_ocr_input(ocr.clone());
+    let sensitive = sensitive_window(Some(WindowBounds {
+        x: region.x as i32,
+        y: region.y as i32,
+        width: region.width,
+        height: region.height,
+    }));
+    let outcome = engine
+        .tick(&CaptureContext {
+            active_display_id: Some("left".into()),
+            windows: vec![sensitive],
+            ..CaptureContext::default()
+        })
+        .expect("masked capture");
+    let evidence = match record_for(&outcome, "left") {
+        Some(CaptureEvent::Captured { evidence, .. }) => evidence.clone(),
+        other => panic!("expected one captured evidence row, got {other:?}"),
+    };
+    let main_id = evidence.blob_id.clone();
+    let thumb_id = thumbnail_blob_id(&main_id);
+    drop(engine);
+    drop(blobs);
+
+    assert_eq!(blob_file_count(&blob_root), 2);
+    for entry in std::fs::read_dir(&blob_root).expect("encrypted blob root") {
+        let path = entry.expect("blob entry").path();
+        let bytes = std::fs::read(path).expect("encrypted blob bytes");
+        assert!(!bytes.starts_with(PNG_SIGNATURE));
+        assert_bytes_lack(&bytes, SENSITIVE_TITLE.as_bytes());
+        assert_bytes_lack(&bytes, SENSITIVE_URL.as_bytes());
+        assert_bytes_lack(&bytes, &SENTINEL);
+    }
+
+    let reopened_provider =
+        PassphraseKeyProvider::load_from_file(&key_path).expect("load wrapped key from disk");
+    reopened_provider
+        .unlock(passphrase)
+        .expect("unlock independent provider");
+    let reopened_keys: Arc<dyn KeyProvider> = Arc::new(reopened_provider);
+    let reopened = EncryptedBlobStore::new(blob_root, reopened_keys);
+    let main_png = reopened
+        .get(&main_id)
+        .expect("independently decrypt original");
+    let thumb_png = reopened
+        .get(&thumb_id)
+        .expect("independently decrypt thumbnail");
+
+    let (main_width, main_height, main_rgba) = decode_png_rgba(&main_png);
+    assert_eq!((main_width, main_height), (64, 32));
+    assert_no_sentinel(&main_rgba);
+    assert_eq!(pixel_at(&main_rgba, 64, 0, 0), BACKGROUND);
+    assert_eq!(pixel_at(&main_rgba, 64, 8, 4), MASK);
+    assert_eq!(pixel_at(&main_rgba, 64, 47, 27), MASK);
+    assert_eq!(
+        main_rgba
+            .chunks_exact(4)
+            .filter(|pixel| *pixel != MASK)
+            .count(),
+        64 * 32 - 40 * 24
+    );
+
+    let (thumb_width, thumb_height, thumb_rgba) = decode_png_rgba(&thumb_png);
+    assert_eq!((thumb_width, thumb_height), (16, 8));
+    assert_no_sentinel(&thumb_rgba);
+    assert_eq!(pixel_at(&thumb_rgba, 16, 0, 0), BACKGROUND);
+    assert_eq!(pixel_at(&thumb_rgba, 16, 2, 1), MASK);
+    assert_eq!(pixel_at(&thumb_rgba, 16, 11, 6), MASK);
+    assert_eq!(
+        thumb_rgba
+            .chunks_exact(4)
+            .filter(|pixel| *pixel != MASK)
+            .count(),
+        16 * 8 - 10 * 6
+    );
+
+    let mut all_black = vec![0_u8; 16 * 8 * 4];
+    for pixel in all_black.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    assert!(
+        all_black.chunks_exact(4).all(|pixel| pixel == MASK),
+        "negative fixture must be opaque black"
+    );
+    assert_eq!(
+        all_black
+            .chunks_exact(4)
+            .filter(|pixel| *pixel == BACKGROUND)
+            .count(),
+        0,
+        "an all-black thumbnail must fail the public-region preservation check"
+    );
+}

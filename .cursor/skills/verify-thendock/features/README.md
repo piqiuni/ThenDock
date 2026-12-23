@@ -29,7 +29,8 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Native Windows tray](tray.md): one-process background host, icon/menu
   controller mapping, consent-gated pause/timed pause/resume, detached UI close
   and external shutdown; native desktop checks remain authorization-gated.
-- [Privacy](privacy.md): explicit consent, pause controls and negative capture checks.
+- [Privacy](privacy.md): explicit consent, pause controls, negative capture checks
+  and independent synthetic original/thumbnail privacy readback.
 - [Restore](restore.md): preview/cancel, permission and version revalidation,
   Chrome/Edge/VS Code/Microsoft Office/WPS confirmation, suite identity and
   position boundaries; no real external launches.
