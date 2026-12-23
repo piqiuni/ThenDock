@@ -21,6 +21,8 @@ param(
     [ValidateRange(1, 60)][int]$SampleIntervalSeconds = 1,
     [ValidateRange(0, 256)][double]$MemoryReturnToleranceMb = 4.0,
     [ValidateRange(0, 16)][int]$ThreadHandleTolerance = 0,
+    [ValidateRange(1, 5)][int]$OwnershipDiagnosticSamples = 3,
+    [ValidateRange(0, 1000)][int]$OwnershipDiagnosticIntervalMilliseconds = 125,
     [switch]$SessionStdin,
     [switch]$AuthorizedDedicatedEnvironment
 )
@@ -29,6 +31,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-beta-common.ps1')
 . (Join-Path $PSScriptRoot 'thendock-runtime-session.ps1')
+. (Join-Path $PSScriptRoot 'module-resource-ownership.ps1')
 $LifecycleModuleNames = @(
     'activity', 'screen_capture', 'ocr', 'indexing', 'compression',
     'agent_adapters', 'restore_adapters', 'mcp'
@@ -152,9 +155,18 @@ function Get-RuntimeProcessAttribution {
             CreatedFileTime = [long]$created
         }
     }
-    return Get-ProcessTreeAttribution `
+    $attribution = Get-ProcessTreeAttribution `
         -Processes @($processes) `
         -RootIds @($RootId)
+    $included = [Collections.Generic.HashSet[int]]::new()
+    foreach ($id in @($attribution.IncludedIds)) {
+        [void]$included.Add([int]$id)
+    }
+    $attribution | Add-Member -Force -NotePropertyName IncludedRows `
+        -NotePropertyValue @(
+            $processes | Where-Object { $included.Contains([int]$_.Id) }
+        )
+    return $attribution
 }
 
 function Get-ListenerCount {
@@ -197,10 +209,12 @@ function Get-RuntimeSupplement {
         BufferStatus = $readback.BufferStatus
         CaptureLive = [bool]$readback.CaptureLive
         ActivityLive = [bool]$readback.ActivityLive
+        ConfiguredModules = @($readback.ConfiguredModules)
         EffectiveModules = @($readback.EffectiveModules)
         RuntimeStatus = [string]$readback.RuntimeStatus
         ExcludedHostCount = [int]$attribution.ExcludedHostIds.Count
         ExcludedHosts = @($attribution.ExcludedHostNames)
+        ProcessRows = @($attribution.IncludedRows)
     }
 }
 
@@ -230,7 +244,8 @@ function Measure-Phase {
         [string]$ModuleName,
         [string]$Phase,
         [int]$DurationSeconds,
-        [int]$Cycle
+        [int]$Cycle,
+        [AllowNull()][object]$OwnershipSnapshots = $null
     )
     $safeLabel = Assert-SafeLabel -Value "$ModuleName-$Phase-$Cycle" -Name 'phase'
     $rawName = "$safeLabel.json"
@@ -255,6 +270,22 @@ function Measure-Phase {
     }
     $metrics = $document.summary.metrics
     $supplement = Get-RuntimeSupplement
+    try {
+        $ownershipSnapshot = Get-ModuleOwnershipSnapshot `
+            -Processes @($supplement.ProcessRows) `
+            -Samples $OwnershipDiagnosticSamples `
+            -SampleIntervalMilliseconds $OwnershipDiagnosticIntervalMilliseconds
+    } catch {
+        $ownershipSnapshot = New-UnavailableModuleOwnershipSnapshot
+    }
+    if ($null -ne $OwnershipSnapshots) {
+        [void]$OwnershipSnapshots.Add([pscustomobject]@{
+            Module = $ModuleName
+            Phase = $Phase
+            Cycle = $Cycle
+            Snapshot = $ownershipSnapshot
+        })
+    }
     return [ordered]@{
         schema_version = 1
         module = $ModuleName
@@ -277,9 +308,11 @@ function Measure-Phase {
         process_count = [int]$supplement.ProcessCount
         capture_live = [bool]$supplement.CaptureLive
         activity_live = [bool]$supplement.ActivityLive
+        configured_modules = @($supplement.ConfiguredModules)
         effective_modules = @($supplement.EffectiveModules)
         excluded_os_host_process_count = [int]$supplement.ExcludedHostCount
         excluded_os_host_processes = @($supplement.ExcludedHosts)
+        ownership_identity_snapshot = $ownershipSnapshot.SafeSummary
         raw_measurement_file = "raw/$rawName"
     }
 }
@@ -428,30 +461,35 @@ $configurationMayHaveChanged = $false
 try {
     foreach ($name in $Module) {
         $observations = [Collections.Generic.List[object]]::new()
+        $ownershipSnapshots = [Collections.Generic.List[object]]::new()
         $configurationMayHaveChanged = $true
         Set-IsolatedModuleTopology -Target $name
         [void](Set-ModuleEnabled -Name $name -Enabled $false)
         Wait-RuntimeModuleState -Name $name -Effective $false
         Start-Sleep -Seconds $SettleSeconds
         $baseline = Measure-Phase -ModuleName $name -Phase 'closed_baseline' `
-            -DurationSeconds $BaselineSeconds -Cycle 0
+            -DurationSeconds $BaselineSeconds -Cycle 0 `
+            -OwnershipSnapshots $ownershipSnapshots
         $observations.Add($baseline)
 
         [void](Set-ModuleEnabled -Name $name -Enabled $true)
         Wait-RuntimeModuleState -Name $name -Effective $true
         Start-Sleep -Seconds $SettleSeconds
         $enabled = Measure-Phase -ModuleName $name -Phase 'enabled' `
-            -DurationSeconds $ActiveSeconds -Cycle 0
+            -DurationSeconds $ActiveSeconds -Cycle 0 `
+            -OwnershipSnapshots $ownershipSnapshots
         $observations.Add($enabled)
         $stable = Measure-Phase -ModuleName $name -Phase 'stable' `
-            -DurationSeconds $ActiveSeconds -Cycle 0
+            -DurationSeconds $ActiveSeconds -Cycle 0 `
+            -OwnershipSnapshots $ownershipSnapshots
         $observations.Add($stable)
 
         [void](Set-ModuleEnabled -Name $name -Enabled $false)
         Wait-RuntimeModuleState -Name $name -Effective $false
         Start-Sleep -Seconds $SettleSeconds
         $disabled = Measure-Phase -ModuleName $name -Phase 'disabled' `
-            -DurationSeconds $BaselineSeconds -Cycle 0
+            -DurationSeconds $BaselineSeconds -Cycle 0 `
+            -OwnershipSnapshots $ownershipSnapshots
         $observations.Add($disabled)
 
         for ($cycle = 1; $cycle -le $Cycles; $cycle++) {
@@ -459,12 +497,14 @@ try {
             Wait-RuntimeModuleState -Name $name -Effective $true
             Start-Sleep -Seconds $SettleSeconds
             $observations.Add((Measure-Phase -ModuleName $name -Phase 'repeat_cycle_active' `
-                -DurationSeconds $ActiveSeconds -Cycle $cycle))
+                -DurationSeconds $ActiveSeconds -Cycle $cycle `
+                -OwnershipSnapshots $ownershipSnapshots))
             [void](Set-ModuleEnabled -Name $name -Enabled $false)
             Wait-RuntimeModuleState -Name $name -Effective $false
             Start-Sleep -Seconds $SettleSeconds
             $observations.Add((Measure-Phase -ModuleName $name -Phase 'repeat_cycle_closed' `
-                -DurationSeconds $BaselineSeconds -Cycle $cycle))
+                -DurationSeconds $BaselineSeconds -Cycle $cycle `
+                -OwnershipSnapshots $ownershipSnapshots))
         }
         $closed = @($observations | Where-Object {
             $_.phase -in @('closed_baseline', 'disabled', 'repeat_cycle_closed')
@@ -491,6 +531,9 @@ try {
         } else {
             'returned_without_observable_resident_delta'
         }
+        $ownershipDiagnostic = Get-ModuleOwnershipDiagnostic `
+            -PhaseSnapshots @($ownershipSnapshots) `
+            -ClosedReasons @($unreturned)
         $moduleReports.Add([ordered]@{
             module = $name
             verdict = $verdict
@@ -499,6 +542,7 @@ try {
             isolated_module_under_test = $true
             prerequisite_modules = if ($name -eq 'screen_capture') { @('activity') } else { @() }
             unreturned_reason = if ($returned) { $null } else { @($unreturned) }
+            ownership_diagnostic = $ownershipDiagnostic
             observations = @($observations)
         })
     }
@@ -522,15 +566,29 @@ try {
     Close-MeasurementSessionClient
 }
 
-$passed = -not $failed -and
-    $moduleReports.Count -gt 0 -and
-    @($moduleReports | Where-Object { $_.resources_returned -ne $true }).Count -eq 0
+$expectedPhaseCount = Get-ModuleLifecycleExpectedPhaseCount `
+    -ModuleCount $Module.Count -Cycles $Cycles
+$aggregateGate = Get-ModuleStrictAggregateGate `
+    -ModuleReports @($moduleReports) `
+    -Failed $failed `
+    -ExpectedPhaseCount $expectedPhaseCount
+$passed = $aggregateGate.status -eq 'PASS'
 $report = [ordered]@{
     schema_version = 1
     kind = 'thendock.module_lifecycle_measurement'
     data_origin = 'automated_harness'
     authorized_dedicated_environment = $true
     status = if ($passed) { 'PASS' } else { 'FAIL' }
+    strict_aggregate_gate = $aggregateGate
+    ownership_diagnostics = [ordered]@{
+        schema_version = 1
+        diagnostic_only = $true
+        can_override_strict_aggregate = $false
+        identity_samples_per_phase = $OwnershipDiagnosticSamples
+        identity_sample_interval_milliseconds = $OwnershipDiagnosticIntervalMilliseconds
+        stable_identity_rule = 'present_in_every_diagnostic_sample_for_the_same_phase'
+        output_boundary = 'safe_generic_os_type_counts_only_no_pids_object_addresses_handle_values'
+    }
     generated_at = [DateTimeOffset]::UtcNow.ToString('o')
     process_id = $ProcessId
     process_attribution = [ordered]@{
@@ -544,6 +602,7 @@ $report = [ordered]@{
         'Windows console hosts (conhost.exe and OpenConsole.exe) are excluded from product resource attribution and listed per observation; thresholds are unchanged.'
         'Unrelated modules are disabled while one module is measured; screen_capture retains only its required activity prerequisite.'
         'The isolated measurement client reuses one loopback HTTP connection so its own connection churn is not attributed to the product process; return checks still apply zero tolerance.'
+        'Object-identity diagnostics use opaque in-memory thread and handle identities only to distinguish transient observations from persistent identity candidates; they do not name or own OS objects and cannot override the strict aggregate gate.'
         'A zero resident delta only describes the resident process; on-demand work must be exercised separately.'
         'This script never grants consent and must only run on a separately authorized isolated Windows desktop.'
     )

@@ -160,7 +160,9 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
   -ThendockExe C:\isolated\thendock.exe `
   -DataDir C:\isolated\temp-data `
   -OutputDirectory C:\isolated\module-evidence `
-  -AgentId module-measurement
+  -AgentId module-measurement `
+  -OwnershipDiagnosticSamples 3 `
+  -OwnershipDiagnosticIntervalMilliseconds 125
 ```
 
 启动器校验显式授权、临时数据目录、可执行文件、回环 ReadyFile、根进程和监听端口
@@ -181,6 +183,20 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
 显式排除并透明记录 Windows 控制台宿主 `conhost.exe` 与 `OpenConsole.exe`，
 保留 ThenDock 自身的 worker 子进程（例如 OCR worker）和显式选定的根进程；
 内存、线程、句柄阈值及关闭判定均不变。
+
+同一 48 阶段中，每个原始阶段在严格计数之后还会生成
+`ownership_identity_snapshot`。该字段只包含安全的状态、样本数和通用 OS 类型
+计数；原始线程 TID/启动时间、句柄值、对象地址与进程创建身份仅在该次测量进程的
+内存中用于比较，不进入 JSON。模块汇总的 `ownership_diagnostic` 对比关闭基线、
+启用、首次关闭和重复关闭，可给出 `persistent_new_identity_after_repeat_close`、
+`new_identity_cleared_after_repeat_close` 或
+`aggregate_difference_without_stable_new_identity` 等结论；身份快照缺样时为
+`ownership_diagnostic_incomplete`，不得解释为资源已释放。
+
+报告的 `strict_aggregate_gate` 是唯一权威生命周期门禁，记录实际/要求阶段数与
+未回落模块，并固定 `diagnostic_can_override=false`。分项身份诊断用于回答
+“观察到的是稳定新对象，还是瞬时/无法归属的计数差”，不能把严格聚合 FAIL
+改写成 PASS；真实授权运行仍须同时给出严格门禁结论。
 
 隔离合成回归不启动真实运行时，也不采集桌面：
 

@@ -12,6 +12,8 @@ param(
     [ValidateRange(1, 60)][int]$SampleIntervalSeconds = 1,
     [ValidateRange(0, 256)][double]$MemoryReturnToleranceMb = 4.0,
     [ValidateRange(0, 16)][int]$ThreadHandleTolerance = 0,
+    [ValidateRange(1, 5)][int]$OwnershipDiagnosticSamples = 3,
+    [ValidateRange(0, 1000)][int]$OwnershipDiagnosticIntervalMilliseconds = 125,
     [ValidateRange(5, 300)][int]$StartupTimeoutSeconds = 30,
     [ValidateRange(5, 86400)][int]$MaximumRunSeconds = 7200,
     [switch]$AuthorizedDedicatedEnvironment
@@ -152,7 +154,10 @@ function Start-MeasurementChild {
         '-SampleIntervalSeconds', [string]$SampleIntervalSeconds,
         '-MemoryReturnToleranceMb',
         $MemoryReturnToleranceMb.ToString([Globalization.CultureInfo]::InvariantCulture),
-        '-ThreadHandleTolerance', [string]$ThreadHandleTolerance
+        '-ThreadHandleTolerance', [string]$ThreadHandleTolerance,
+        '-OwnershipDiagnosticSamples', [string]$OwnershipDiagnosticSamples,
+        '-OwnershipDiagnosticIntervalMilliseconds',
+        [string]$OwnershipDiagnosticIntervalMilliseconds
     )) {
         if ($argument.Contains($SessionJson, [StringComparison]::Ordinal)) {
             Stop-IsolatedSession 'credential_argument_rejected' 2

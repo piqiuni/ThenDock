@@ -418,9 +418,18 @@ function ConvertTo-ThendockRuntimeReadback {
         Stop-ThendockRuntimeSession 'runtime_readback_invalid_shape' 3
     }
 
+    $configuredModules = @()
     $effectiveModules = @()
     $moduleProperty = $runtime.PSObject.Properties['module_state']
     if ($null -ne $moduleProperty -and $null -ne $moduleProperty.Value) {
+        $configuredProperty =
+            $moduleProperty.Value.PSObject.Properties['configured_modules']
+        if ($null -ne $configuredProperty -and
+            $null -ne $configuredProperty.Value) {
+            $configuredModules = @(
+                $configuredProperty.Value | ForEach-Object { [string]$_ }
+            )
+        }
         $modulesProperty = $moduleProperty.Value.PSObject.Properties['effective_modules']
         if ($null -ne $modulesProperty -and $null -ne $modulesProperty.Value) {
             $effectiveModules = @($modulesProperty.Value | ForEach-Object { [string]$_ })
@@ -449,6 +458,7 @@ function ConvertTo-ThendockRuntimeReadback {
         RuntimeStatus = [string]$statusProperty.Value
         CaptureLive = [bool]$captureLive.Value
         ActivityLive = [bool]$activityLive.Value
+        ConfiguredModules = @($configuredModules)
         EffectiveModules = @($effectiveModules)
         BufferedFrameBytes = $buffer
         BufferStatus = $bufferStatus
