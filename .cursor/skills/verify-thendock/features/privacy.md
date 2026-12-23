@@ -99,10 +99,17 @@ The focused tests verify:
   all-black derivative is a negative failure rather than a pass.
 - The sentinel verifies paused, locked, unlocked-still-paused, excluded,
   uncertain and display-disabled contexts create no output, the OCR boundary
-  receives only the masked public frame, and structured metadata plus all
-  on-disk files contain no marker or plaintext PNG. The same command runs the
-  scheduler pause/lock/unlock precedence regression and the user-disabled module
-  recovery regression. It does not add an HTTP endpoint or plaintext export.
+  receives only the masked public frame, and structured metadata contains no
+  marker. It then persists a synthetic public observation, masked evidence,
+  gaps and OCR-index eligibility through production
+  `EncryptedSqliteContextStore`, drops key/store instances, reopens them, and
+  requires public observation/visual search hits with zero protected-marker
+  hits. The raw scan covers the actual SQLite database, encrypted blobs, key
+  file and any generated log file. An in-memory-only negative test must fail
+  the reopened persistence gate. Production Windows OCR worker and runtime log
+  sink are explicitly `BLOCKED`. The same command runs the scheduler
+  pause/lock/unlock precedence regression and the user-disabled module recovery
+  regression. It does not add an HTTP endpoint or plaintext export.
 - Existing encrypted storage remains unchanged when UI consent is exercised
   with `--no-runtime`.
 - The dedicated Playwright helper drives the actual DOM controls at desktop and
@@ -124,7 +131,7 @@ The focused tests verify:
 | Controller resume guard, revoke and scheduler non-creation | `PASS` | Synthetic controller, fake clock and scheduler hooks |
 | Activity lock/pause/idle gaps and continuous switch metadata | `PASS` | Synthetic activity engine, clock and store |
 | Dual display, switch, unknown, lock, pause, mask-before-derivatives | `PASS` | Synthetic frames, encrypted blobs and in-memory metadata sink |
-| Synthetic privacy sentinel and independent thumbnail readback | `PASS` | Production masking/capture/encrypted-blob path in a fresh temporary store; fresh key provider and decoder read back original plus thumbnail, public marker remains non-black, negative all-black thumbnail fails; no index/log files created, paused/lock/unlock/disabled contexts create no output |
+| Synthetic privacy sentinel and independent thumbnail readback | `PASS` | Production masking/capture/encrypted-blob/SQLite/search/OCR-index path in a fresh temporary store; fresh key/store reopen reads original plus thumbnail and public observation/evidence, protected search hits are zero, negative all-black thumbnail and in-memory-only paths fail; actual SQLite/blob/key/log outputs are scanned, paused/lock/unlock/disabled contexts create no output; production OCR worker and runtime log sink remain `BLOCKED` |
 | Existing pause/resume/OCR/search UI unit suites | `PASS` | Isolated UI server and synthetic stores |
 | Resource-governor recovery preserves a user-disabled module | `PASS` | Synthetic policy clock and signals |
 | Playwright `privacy.cjs`: explicit refusal/grant, pause/resume, desktop/mobile | `PASS` | Isolated Edge, `--no-runtime`, synthetic data; one-time session supplied over stdin, anonymous `/healthz` rejected with 401, authenticated origin-bound health read succeeded; scratch cleaned |

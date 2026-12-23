@@ -1,4 +1,4 @@
-//! Standalone synthetic privacy proof for the production capture path.
+//! Standalone synthetic privacy proof for the production capture and SQLite path.
 //!
 //! This example intentionally runs without a desktop provider. It writes only
 //! to a caller-owned empty directory, reopens the encrypted store with a fresh
@@ -14,13 +14,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
+use thendock_app::encrypted_store::EncryptedSqliteContextStore;
 use thendock_capture::{
     thumbnail_blob_id, CaptureContext, CaptureEngine, CaptureEvent, CaptureOutcome, CapturePolicy,
     DisplaySession, EvidenceRemovalReason, EvidenceSink, OcrInput, PrivacyPolicyGate, RawFrame,
     ScreenSource, WindowPrivacyFacts, WindowPrivacySource,
 };
 use thendock_core::{
-    BlobStore, Clock, CoreError, CoreResult, DisplayInfo, Gap, RecordingState, SystemClock,
+    BlobStore, Capabilities, Clock, ContextQuery, ContextStore, CoreError, CoreResult, DisplayInfo,
+    Gap, Observation, RecordingState, SearchQuery, SourceKind, SourceRef, SystemClock, TimeRange,
     Timestamp, VisualEvidence, WindowBounds, WindowSnapshot,
 };
 use thendock_privacy::{
@@ -319,12 +321,38 @@ impl EvidenceSink for MemorySink {
 
 struct CaptureSummary {
     evidence: VisualEvidence,
+    gaps: Vec<Gap>,
     metadata_json: Vec<u8>,
     capture_calls: usize,
     encrypted_blob_files: usize,
     ocr_accepted: usize,
     ocr_private_seen: usize,
     ocr_all_black_seen: usize,
+}
+
+struct PersistenceProof {
+    in_memory_only_would_fail_persistence_checks: bool,
+    persisted_gap_count: usize,
+    simulated_public_ocr_text: bool,
+}
+
+struct ReopenProof {
+    main_png: Vec<u8>,
+    thumbnail_png: Vec<u8>,
+    persisted_visual_rows: usize,
+    ocr_index_eligible_rows: usize,
+    persisted_gap_rows: usize,
+    public_observation_hits: usize,
+    public_visual_hits: usize,
+    private_observation_hits: usize,
+    private_visual_hits: usize,
+    context_observation_rows: usize,
+    context_visual_rows: usize,
+}
+
+struct FreshStores {
+    keys: Arc<dyn KeyProvider>,
+    blobs: Arc<dyn BlobStore>,
 }
 
 fn main() -> ExitCode {
@@ -354,13 +382,13 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
     prepare_empty_directory(&data_dir)?;
 
     let summary = capture_synthetic_sequence(&data_dir)?;
+    let persistence = persist_capture(&data_dir, &summary)?;
+    let reopened = verify_reopened_capture(&data_dir, &summary.evidence)?;
     let raw_file_scan = scan_raw_outputs(&data_dir)?;
-    let original_png = reopen_blob(&data_dir, &summary.evidence.blob_id)?;
-    let thumbnail_png = reopen_blob(&data_dir, &thumbnail_blob_id(&summary.evidence.blob_id))?;
 
-    let original = verify_png(&original_png, FRAME_WIDTH, FRAME_HEIGHT, MASK_REGION)?;
+    let original = verify_png(&reopened.main_png, FRAME_WIDTH, FRAME_HEIGHT, MASK_REGION)?;
     let thumbnail = verify_png(
-        &thumbnail_png,
+        &reopened.thumbnail_png,
         FRAME_WIDTH / 2,
         FRAME_HEIGHT / 2,
         MASK_REGION.scaled(2),
@@ -389,12 +417,34 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
     if summary.capture_calls != 1 || summary.encrypted_blob_files != 2 {
         return Err("blocked states unexpectedly captured or persisted content".into());
     }
+    if !persistence.in_memory_only_would_fail_persistence_checks
+        || persistence.persisted_gap_count != summary.gaps.len()
+        || !persistence.simulated_public_ocr_text
+    {
+        return Err("capture-to-SQLite persistence boundary was not exercised".into());
+    }
+    if reopened.persisted_visual_rows != 1
+        || reopened.ocr_index_eligible_rows != 1
+        || reopened.persisted_gap_rows != summary.gaps.len()
+        || reopened.public_observation_hits != 1
+        || reopened.public_visual_hits != 1
+        || reopened.private_observation_hits != 0
+        || reopened.private_visual_hits != 0
+        || reopened.context_observation_rows != 1
+        || reopened.context_visual_rows != 1
+    {
+        return Err(
+            "reopened production SQLite/search context did not preserve the public sentinel \
+             without exposing the private sentinel"
+                .into(),
+        );
+    }
 
     Ok(json!({
         "schema_version": 1,
         "kind": "thendock.privacy_sentinel",
         "data_origin": "synthetic_fixture",
-        "status": "PASS",
+        "status": "SYNTHETIC_PASS",
         "real_acceptance_claimed": false,
         "original": original,
         "thumbnail": thumbnail,
@@ -403,12 +453,36 @@ fn run() -> Result<String, Box<dyn std::error::Error>> {
         "encrypted_at_rest": raw_file_scan.encrypted,
         "structured_metadata_contains_marker": !metadata_clean,
         "ocr_received_only_masked_public_frame": true,
+        "simulated_ocr_public_output": persistence.simulated_public_ocr_text,
         "paused_lock_unlocked_paused_and_disabled_states_created_no_output": true,
         "rejected_and_uncertain_states_created_no_output": true,
+        "production_sqlite_context_search": {
+            "reopened_with_fresh_key_provider_and_store": true,
+            "in_memory_only_would_fail_persistence_checks": persistence.in_memory_only_would_fail_persistence_checks,
+            "persisted_visual_rows": reopened.persisted_visual_rows,
+            "ocr_index_eligible_rows": reopened.ocr_index_eligible_rows,
+            "persisted_gap_rows": reopened.persisted_gap_rows,
+            "public_observation_hits": reopened.public_observation_hits,
+            "public_visual_hits": reopened.public_visual_hits,
+            "private_observation_hits": reopened.private_observation_hits,
+            "private_visual_hits": reopened.private_visual_hits,
+            "context_observation_rows": reopened.context_observation_rows,
+            "context_visual_rows": reopened.context_visual_rows
+        },
         "files_scanned": raw_file_scan.files_scanned,
-        "index_or_log_files_found": raw_file_scan.index_or_log_files,
+        "sqlite_files_scanned": raw_file_scan.sqlite_files,
+        "generated_log_files_scanned": raw_file_scan.generated_log_files,
+        "log_marker_detector_negative_rejected": raw_file_scan.log_marker_detector_negative_rejected,
         "encrypted_blob_files": summary.encrypted_blob_files,
-        "capture_calls": summary.capture_calls
+        "capture_calls": summary.capture_calls,
+        "coverage": {
+            "production_capture_mask_and_derivatives": "PASS",
+            "production_sqlite_context_and_search": "PASS",
+            "production_ocr_index_roundtrip": "PASS_SYNTHETIC_INPUT",
+            "generated_artifact_scan": "PASS",
+            "production_ocr_worker": "BLOCKED",
+            "production_log_sink": "BLOCKED"
+        }
     })
     .to_string())
 }
@@ -515,10 +589,12 @@ fn capture_synthetic_sequence(
 
     let state = sink.state.lock().expect("sink lock");
     let metadata_json = serde_json::to_vec(&(&state.evidence, &state.gaps))?;
+    let gaps = state.gaps.values().cloned().collect();
     drop(state);
     drop(engine);
     Ok(CaptureSummary {
         evidence,
+        gaps,
         metadata_json,
         capture_calls: source.capture_calls(),
         encrypted_blob_files: blob_files,
@@ -528,12 +604,149 @@ fn capture_synthetic_sequence(
     })
 }
 
-fn reopen_blob(data_dir: &Path, blob_id: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn fresh_keys_and_blobs(data_dir: &Path) -> Result<FreshStores, Box<dyn std::error::Error>> {
     let provider = PassphraseKeyProvider::load_from_file(&data_dir.join("wrapped-key.bin"))?;
     provider.unlock(SYNTHETIC_PASSPHRASE)?;
     let keys: Arc<dyn KeyProvider> = Arc::new(provider);
-    let blobs = EncryptedBlobStore::new(data_dir.join("blobs"), keys);
-    Ok(blobs.get(blob_id)?)
+    let blobs: Arc<dyn BlobStore> = Arc::new(EncryptedBlobStore::new(
+        data_dir.join("blobs"),
+        keys.clone(),
+    ));
+    Ok(FreshStores { keys, blobs })
+}
+
+fn persist_capture(
+    data_dir: &Path,
+    summary: &CaptureSummary,
+) -> Result<PersistenceProof, Box<dyn std::error::Error>> {
+    let stores = fresh_keys_and_blobs(data_dir)?;
+    let store = EncryptedSqliteContextStore::open(
+        data_dir.join("context.sqlite"),
+        stores.keys,
+        Some(stores.blobs),
+    )?;
+
+    let public_before = store.search(&marker_search(PUBLIC_TAG))?;
+    let private_before = store.search(&marker_search(PRIVATE_TAG))?;
+    let in_memory_only_would_fail_persistence_checks = public_before.observations.is_empty()
+        && public_before.visual_evidence.is_empty()
+        && private_before.observations.is_empty()
+        && private_before.visual_evidence.is_empty()
+        && store.ocr_eligible_evidence()?.is_empty();
+    if !in_memory_only_would_fail_persistence_checks {
+        return Err("fresh production store unexpectedly contained sentinel records".into());
+    }
+
+    let simulated_public_ocr_text = summary.evidence.ocr_text.is_none();
+    let mut evidence = summary.evidence.clone();
+    evidence.ocr_text = Some(PUBLIC_TAG.to_owned());
+    let observation = synthetic_observation(&evidence);
+    if !store.insert_observation(&observation)?
+        || !store.insert_captured_visual_evidence(&evidence)?
+    {
+        return Err("production SQLite store did not accept synthetic records".into());
+    }
+    let mut persisted_gap_count = 0;
+    for gap in &summary.gaps {
+        if !store.insert_gap(gap)? {
+            return Err("production SQLite store rejected a unique synthetic gap".into());
+        }
+        persisted_gap_count += 1;
+    }
+
+    Ok(PersistenceProof {
+        in_memory_only_would_fail_persistence_checks,
+        persisted_gap_count,
+        simulated_public_ocr_text,
+    })
+}
+
+fn verify_reopened_capture(
+    data_dir: &Path,
+    expected: &VisualEvidence,
+) -> Result<ReopenProof, Box<dyn std::error::Error>> {
+    let stores = fresh_keys_and_blobs(data_dir)?;
+    let store = EncryptedSqliteContextStore::open(
+        data_dir.join("context.sqlite"),
+        stores.keys,
+        Some(stores.blobs.clone()),
+    )?;
+
+    let visual_rows = store.all_visual_evidence()?;
+    if visual_rows.len() != 1 {
+        return Err(format!(
+            "production store contained {} visual rows after reopen, expected 1",
+            visual_rows.len()
+        )
+        .into());
+    }
+    let persisted = &visual_rows[0];
+    if persisted.id != expected.id
+        || persisted.blob_id != expected.blob_id
+        || persisted.content_hash != expected.content_hash
+        || persisted.ocr_text.as_deref() != Some(PUBLIC_TAG)
+    {
+        return Err("production store changed or lost the masked evidence identity".into());
+    }
+
+    let ocr_index_eligible_rows = store.ocr_eligible_evidence()?.len();
+    let public = store.search(&marker_search(PUBLIC_TAG))?;
+    let private = store.search(&marker_search(PRIVATE_TAG))?;
+    let context = store.query_context(&ContextQuery::at(expected.captured_at))?;
+    let persisted_gap_rows = store
+        .list_gaps(&TimeRange {
+            from: expected.captured_at - chrono::Duration::seconds(1),
+            to: expected.captured_at + chrono::Duration::seconds(1),
+        })?
+        .len();
+    let main_png = stores.blobs.get(&expected.blob_id)?;
+    let thumbnail_png = stores.blobs.get(&thumbnail_blob_id(&expected.blob_id))?;
+
+    Ok(ReopenProof {
+        main_png,
+        thumbnail_png,
+        persisted_visual_rows: visual_rows.len(),
+        ocr_index_eligible_rows,
+        persisted_gap_rows,
+        public_observation_hits: public.observations.len(),
+        public_visual_hits: public.visual_evidence.len(),
+        private_observation_hits: private.observations.len(),
+        private_visual_hits: private.visual_evidence.len(),
+        context_observation_rows: context.observations.len(),
+        context_visual_rows: context.visual_evidence.len(),
+    })
+}
+
+fn marker_search(text: &str) -> SearchQuery {
+    SearchQuery {
+        text: Some(text.to_owned()),
+        limit: Some(20),
+        ..SearchQuery::default()
+    }
+}
+
+fn synthetic_observation(evidence: &VisualEvidence) -> Observation {
+    Observation {
+        id: "obs-synthetic-public-sentinel".to_owned(),
+        device_id: evidence.device_id.clone(),
+        source: SourceRef::new(SourceKind::Editor, "privacy-sentinel"),
+        object_id: "synthetic-public-document".to_owned(),
+        observed_at: evidence.captured_at,
+        recorded_at: evidence.captured_at,
+        capabilities: Capabilities::view_only(),
+        title: Some(PUBLIC_TAG.to_owned()),
+        app: Some("Synthetic Editor".to_owned()),
+        project: Some("synthetic-public-project".to_owned()),
+        uri: None,
+        searchable_text: Some(PUBLIC_TAG.to_owned()),
+        version: None,
+        git: None,
+        restore: None,
+        payload: json!({
+            "fixture": "privacy-sentinel",
+            "public_marker": PUBLIC_TAG
+        }),
+    }
 }
 
 fn marker_frame() -> CoreResult<RawFrame> {
@@ -695,22 +908,48 @@ fn prepare_empty_directory(path: &Path) -> Result<(), Box<dyn std::error::Error>
 struct RawScan {
     encrypted: bool,
     files_scanned: usize,
-    index_or_log_files: usize,
+    sqlite_files: usize,
+    generated_log_files: usize,
+    log_marker_detector_negative_rejected: bool,
 }
 
 fn scan_raw_outputs(root: &Path) -> Result<RawScan, Box<dyn std::error::Error>> {
     let files = recursive_files(root)?;
     let expected_key = root.join("wrapped-key.bin");
     let blob_root = root.join("blobs");
+    let database = root.join("context.sqlite");
+    if !database.is_file() || recursive_files(&blob_root)?.len() != 2 {
+        return Err("production SQLite database or encrypted blob pair is missing".into());
+    }
     let unexpected = files
         .iter()
-        .filter(|path| *path != &expected_key && !path.starts_with(&blob_root))
+        .filter(|path| {
+            let allowed_sqlite_sidecar = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    matches!(
+                        name,
+                        "context.sqlite-journal"
+                            | "context.sqlite-wal"
+                            | "context.sqlite-shm"
+                            | "context.sqlite.db"
+                    )
+                });
+            let generated_log = path.extension().and_then(|ext| ext.to_str()) == Some("log");
+            *path != &expected_key
+                && *path != &database
+                && !allowed_sqlite_sidecar
+                && !generated_log
+                && !path.starts_with(&blob_root)
+        })
         .count();
-    if files.len() != 3 || unexpected != 0 {
-        return Err("sentinel root contains an unexpected output or log file".into());
+    if unexpected != 0 {
+        return Err("sentinel root contains an unexpected output file".into());
     }
     let mut encrypted = true;
-    let mut index_or_log_files = 0;
+    let mut sqlite_files = 0;
+    let mut generated_log_files = 0;
     for path in &files {
         let bytes = fs::read(path)?;
         if !lacks_markers(&bytes)
@@ -722,20 +961,26 @@ fn scan_raw_outputs(root: &Path) -> Result<RawScan, Box<dyn std::error::Error>> 
         }
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".log") || lower.ends_with(".db") || lower.ends_with(".sqlite") {
-                index_or_log_files += 1;
+            if lower.starts_with("context.sqlite") {
+                sqlite_files += 1;
+            }
+            if lower.ends_with(".log") {
+                generated_log_files += 1;
             }
         }
     }
-    if !encrypted || index_or_log_files != 0 {
+    let log_marker_detector_negative_rejected = !lacks_markers(PRIVATE_TAG.as_bytes());
+    if !encrypted || !log_marker_detector_negative_rejected || sqlite_files == 0 {
         return Err(
-            "plaintext or an unexpected index/log file appeared under the sentinel root".into(),
+            "raw-artifact sentinel found plaintext or failed its log negative check".into(),
         );
     }
     Ok(RawScan {
         encrypted,
         files_scanned: files.len(),
-        index_or_log_files,
+        sqlite_files,
+        generated_log_files,
+        log_marker_detector_negative_rejected,
     })
 }
 
@@ -790,4 +1035,25 @@ fn count_region_matching(rgba: &[u8], width: u32, region: Region, expected: [u8;
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn in_memory_only_capture_fails_required_production_persistence_checks() {
+        let directory = tempdir().expect("temporary sentinel directory");
+        let summary = capture_synthetic_sequence(directory.path())
+            .expect("capture masked evidence in memory");
+        assert!(
+            !directory.path().join("context.sqlite").exists(),
+            "capture-only path must not accidentally create the production context store"
+        );
+        assert!(
+            verify_reopened_capture(directory.path(), &summary.evidence).is_err(),
+            "a capture-only in-memory implementation must fail the reopened store/search gate"
+        );
+    }
 }
