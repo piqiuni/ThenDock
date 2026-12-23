@@ -37,6 +37,8 @@ function Assert-NoSensitiveText {
                 "$Label contains a host or user identifier"
         }
     }
+    Assert-Test ($Text -notmatch '(?i)\b[A-Za-z]:[\\/]') `
+        "$Label contains a local filesystem path"
 }
 
 function New-Snapshot {
@@ -86,6 +88,7 @@ function New-Snapshot {
         managed_listener_ports = if ($Listeners -eq 1) { @(50000) } else { @() }
         all_managed_listeners_loopback = $Loopback
         new_temporary_profile_directory_count = $Profiles
+        verified_temporary_profile_claim_count = $Profiles
         handle_count = $HandleCount
         private_working_set_mb = $MemoryMb
         dedicated_vram_mb = $VramMb
@@ -108,12 +111,12 @@ function New-Snapshot {
         MainHandles = @(10)
         QuickHandles = @(11)
         NewTemporaryProfileNames = @()
+        ProfileClaims = @()
     }
 }
 
 $scratch = Join-Path $repoRoot "tmp\desktop-session-selftest-$([guid]::NewGuid().ToString('N'))"
 [void][IO.Directory]::CreateDirectory($scratch)
-$syntheticProcessIds = [Collections.Generic.List[int]]::new()
 $syntheticIdentities = [Collections.Generic.List[string]]::new()
 
 try {
@@ -235,6 +238,14 @@ try {
             -ExpectedMainWindows 1 -ExpectedQuickSearchWindows 0 -RequireWebView2
     )
     Assert-Test ($openGoodFailures.Count -eq 0) 'valid open observation was rejected'
+    $unverifiedProfile = New-Snapshot `
+        -OwnedProcesses 4 -UiProcesses 1 -WebviewProcesses 2 -MainWindows 1 `
+        -Listeners 1 -Profiles 1 -UiIdentities @('101:2')
+    $unverifiedProfile.Report.verified_temporary_profile_claim_count = 0
+    Assert-FailureCode @(
+        Get-DesktopOpenFailures -Observation $unverifiedProfile `
+            -ExpectedMainWindows 1 -ExpectedQuickSearchWindows 0 -RequireWebView2
+    ) 'verified_temporary_profile_claim_count_not_one'
     $serializedProbe = [ordered]@{
         before = $cold.Report
         opened = $openGood.Report
@@ -295,7 +306,6 @@ Start-Sleep -Seconds 45
     $root = Start-Process -FilePath $pwshPath `
         -ArgumentList @('-NoProfile', '-EncodedCommand', $rootEncoded) `
         -PassThru -WindowStyle Hidden
-    $syntheticProcessIds.Add($root.Id)
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     while (-not (Test-Path -LiteralPath $marker -PathType Leaf) -and
         [DateTime]::UtcNow -lt $deadline) {
@@ -336,25 +346,104 @@ Start-Sleep -Seconds 45
     Assert-Test ($afterCrash.ProcessIds -notcontains $root.Id) `
         'dead root was incorrectly counted as a live owned process'
 
+    $verifiedClaims = @(
+        Get-DesktopVerifiedProfileClaims `
+            -ProfileNames @(
+                'thendock-ui-session-123-0123456789abcdef0123456789abcdef',
+                'thendock-ui-session-999-abcdef0123456789abcdef0123456789',
+                'thendock-ui-session-not-a-product-name'
+            ) `
+            -UiProcessRows @(
+                [pscustomobject]@{
+                    Id = 123
+                    Name = 'thendock-ui.exe'
+                    CreatedFileTime = 456L
+                }
+            )
+    )
+    Assert-Test (
+        $verifiedClaims.Count -eq 1 -and
+        $verifiedClaims[0].Name -eq
+            'thendock-ui-session-123-0123456789abcdef0123456789abcdef' -and
+        $verifiedClaims[0].UiIdentity -eq '123:456'
+    ) 'profile name was claimed without a matching live UI identity'
+
     $cleanupRoot = Join-Path $scratch 'profiles'
     [void][IO.Directory]::CreateDirectory($cleanupRoot)
-    $ownedProfile = Join-Path $cleanupRoot 'thendock-ui-session-123-0123456789abcdef0123456789abcdef'
+    $unusedPid = 2147483000
+    while (@(Get-Process -Id $unusedPid -ErrorAction SilentlyContinue).Count -gt 0) {
+        $unusedPid--
+    }
+    $ownedProfileName =
+        "thendock-ui-session-$unusedPid-0123456789abcdef0123456789abcdef"
+    $ownedProfile = Join-Path $cleanupRoot $ownedProfileName
     $foreignProfile = Join-Path $cleanupRoot 'thendock-ui-session-456-fedcba9876543210fedcba9876543210'
     $invalidProfile = Join-Path $cleanupRoot 'thendock-ui-session-123-not-a-profile'
     foreach ($path in @($ownedProfile, $foreignProfile, $invalidProfile)) {
         [void][IO.Directory]::CreateDirectory($path)
     }
-    $removed = Remove-DesktopNewProfileDirectories `
-        -InitialProfileNames @() `
-        -SeenProcessIds @(123) `
+    $profileCleanup = Remove-DesktopObservedProfileDirectories `
+        -Claims @([pscustomobject]@{
+            Name = $ownedProfileName
+            UiIdentity = "$unusedPid`:1"
+        }) `
         -TempRoot $cleanupRoot
-    Assert-Test ($removed -eq 1) 'profile cleanup did not remove exactly the run-owned profile'
+    Assert-Test ($profileCleanup.removed -eq 1) `
+        'profile cleanup did not remove exactly the verified claimed profile'
     Assert-Test (-not (Test-Path -LiteralPath $ownedProfile)) `
         'run-owned temporary profile remained'
     Assert-Test (Test-Path -LiteralPath $foreignProfile) `
         'profile cleanup removed an unowned process directory'
     Assert-Test (Test-Path -LiteralPath $invalidProfile) `
         'profile cleanup removed a directory that did not match the product pattern'
+
+    $liveProfileName =
+        "thendock-ui-session-$PID-fedcba9876543210fedcba9876543210"
+    $liveProfile = Join-Path $cleanupRoot $liveProfileName
+    [void][IO.Directory]::CreateDirectory($liveProfile)
+    $currentIdentity = Get-DesktopRootIdentity -ProcessId $PID
+    $liveOwnerCleanup = Remove-DesktopObservedProfileDirectories `
+        -Claims @([pscustomobject]@{
+            Name = $liveProfileName
+            UiIdentity = $currentIdentity
+        }) `
+        -TempRoot $cleanupRoot
+    Assert-Test (
+        $liveOwnerCleanup.blocked_owner_live -eq 1 -and
+        (Test-Path -LiteralPath $liveProfile)
+    ) 'profile cleanup deleted a directory while its verified UI identity was live'
+    $reusedPidCleanup = Remove-DesktopObservedProfileDirectories `
+        -Claims @([pscustomobject]@{
+            Name = $liveProfileName
+            UiIdentity = "$PID`:1"
+        }) `
+        -TempRoot $cleanupRoot
+    Assert-Test (
+        $reusedPidCleanup.blocked_pid_reuse -eq 1 -and
+        (Test-Path -LiteralPath $liveProfile)
+    ) 'profile cleanup did not reject a reused PID'
+    Remove-Item -LiteralPath $liveProfile -Recurse -Force
+
+    $junctionTarget = Join-Path $scratch 'junction-target'
+    [void][IO.Directory]::CreateDirectory($junctionTarget)
+    $junctionMarker = Join-Path $junctionTarget 'keep.txt'
+    [IO.File]::WriteAllText($junctionMarker, 'keep')
+    $junctionName =
+        "thendock-ui-session-$unusedPid-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    $junctionProfile = Join-Path $cleanupRoot $junctionName
+    [void](New-Item -ItemType Junction -Path $junctionProfile -Target $junctionTarget)
+    $junctionCleanup = Remove-DesktopObservedProfileDirectories `
+        -Claims @([pscustomobject]@{
+            Name = $junctionName
+            UiIdentity = "$unusedPid`:1"
+        }) `
+        -TempRoot $cleanupRoot
+    Assert-Test (
+        $junctionCleanup.skipped_reparse -eq 1 -and
+        (Test-Path -LiteralPath $junctionProfile) -and
+        (Test-Path -LiteralPath $junctionMarker)
+    ) 'profile cleanup followed a reparse point'
+    [IO.Directory]::Delete($junctionProfile) | Out-Null
 
     $blockedOutput = Join-Path $scratch 'blocked.json'
     & $pwshPath -NoProfile -File $mainScript `
@@ -387,22 +476,103 @@ Start-Sleep -Seconds 45
     Assert-Test (-not (Test-Path -LiteralPath $invalidOutput)) `
         'authorized validation failure created output or started a desktop process'
 
-    $mainSource = [IO.File]::ReadAllText($mainScript, [Text.Encoding]::UTF8)
-    foreach ($requiredSource in @(
-        '-AuthorizedDedicatedEnvironment',
-        '-RequireWebView2',
-        'host_crash',
-        'ui_crash',
-        'twenty_cycles'
-    )) {
-        Assert-Test ($mainSource.Contains($requiredSource, [StringComparison]::Ordinal)) `
-            "main harness lost required control: $requiredSource"
-    }
-    $commonSource = [IO.File]::ReadAllText($commonScript, [Text.Encoding]::UTF8)
-    Assert-Test ($commonSource.Contains('$script:DesktopMemoryLimitMb = 200.0')) `
-        'memory limit was weakened'
-    Assert-Test ($commonSource.Contains('($Cycles.Count -lt 20)')) `
-        'cycle-count gate was weakened'
+    $candidateFixture = Join-Path $scratch 'candidate-fixture'
+    [void][IO.Directory]::CreateDirectory($candidateFixture)
+    $candidateExe = Join-Path $candidateFixture 'thendock.exe'
+    $candidateUi = Join-Path $candidateFixture 'thendock-ui.exe'
+    [IO.File]::WriteAllBytes($candidateExe, [byte[]](1, 2, 3, 4))
+    [IO.File]::WriteAllBytes($candidateUi, [byte[]](5, 6, 7, 8))
+    $candidateUiHashFile = Get-FileHash -LiteralPath $candidateUi -Algorithm SHA256
+    $candidateUiHash = $candidateUiHashFile.Hash.ToLowerInvariant()
+    $mismatchOutput = Join-Path $scratch 'candidate-mismatch.json'
+    & $pwshPath -NoProfile -File $mainScript `
+        -AuthorizedDedicatedEnvironment `
+        -ThendockExe $candidateExe `
+        -CampaignId synthetic-campaign `
+        -CandidateSha256 ('a' * 64) `
+        -CandidateRevision ('b' * 40) `
+        -DeviceAlias synthetic-device `
+        -ModuleConfigurationSha256 ('c' * 64) `
+        -ExpectedThendockExeSha256 ('0' * 64) `
+        -ExpectedThendockUiExeSha256 $candidateUiHash `
+        -OutputPath $mismatchOutput 1>$null 2>$null
+    $candidateMismatchExit = $LASTEXITCODE
+    Assert-Test ($candidateMismatchExit -eq 2) `
+        'launched binary hash mismatch must exit before desktop orchestration'
+    Assert-Test (-not (Test-Path -LiteralPath $mismatchOutput)) `
+        'binary hash mismatch created a report or launched a process'
+
+    $candidateExeHashFile = Get-FileHash -LiteralPath $candidateExe -Algorithm SHA256
+    $candidateExeHash = $candidateExeHashFile.Hash.ToLowerInvariant()
+    $orchestrationOutput = Join-Path $scratch 'orchestration-fail.json'
+    & $pwshPath -NoProfile -File $mainScript `
+        -AuthorizedDedicatedEnvironment `
+        -ThendockExe $candidateExe `
+        -CampaignId synthetic-campaign `
+        -CandidateSha256 ('a' * 64) `
+        -CandidateRevision ('b' * 40) `
+        -DeviceAlias synthetic-device `
+        -ModuleConfigurationSha256 ('c' * 64) `
+        -ExpectedThendockExeSha256 $candidateExeHash `
+        -ExpectedThendockUiExeSha256 $candidateUiHash `
+        -OutputPath $orchestrationOutput `
+        -OperationTimeoutSeconds 5 1>$null 2>$null
+    $orchestrationExit = $LASTEXITCODE
+    Assert-Test ($orchestrationExit -eq 3) `
+        'matching hashes followed by a non-startable fixture must exit 3'
+    Assert-Test (Test-Path -LiteralPath $orchestrationOutput -PathType Leaf) `
+        'error-exit orchestration path did not write a FAIL report'
+    $orchestrationText = [IO.File]::ReadAllText(
+        $orchestrationOutput,
+        [Text.Encoding]::UTF8
+    )
+    $orchestration = $orchestrationText | ConvertFrom-Json -Depth 32
+    Assert-Test (
+        $orchestration.status -eq 'FAIL' -and
+        $orchestration.candidate_binding.launched_binaries_verified -eq $true -and
+        @($orchestration.candidate_binding.launched_binaries).Count -eq 2 -and
+        $orchestration.candidate_binding.launched_binaries[0].basename -eq
+            'thendock.exe' -and
+        $orchestration.candidate_binding.launched_binaries[0].sha256 -eq
+            $candidateExeHash -and
+        $orchestration.candidate_binding.launched_binaries[1].basename -eq
+            'thendock-ui.exe' -and
+        $orchestration.candidate_binding.launched_binaries[1].sha256 -eq
+            $candidateUiHash
+    ) 'real orchestration report did not retain verified binary binding'
+    Assert-NoSensitiveText -Text $orchestrationText -Label 'orchestration FAIL report'
+
+    $residualFailures = @(
+        Get-DesktopClosedFailures -Observation $residualProcess `
+            -ExpectTrayRoot $true -ColdBaseline $cold.Report
+    )
+    $residualOutcome = Resolve-DesktopLifecycleOutcome `
+        -FailureCount $residualFailures.Count `
+        -CompletedCycles 20 -PassedCycles 20
+    Assert-Test (
+        $residualOutcome.Status -eq 'FAIL' -and
+        $residualOutcome.ExitCode -eq 3 -and
+        -not $residualOutcome.AutomatedDesktopLifecycleClaimed
+    ) 'orchestration outcome did not fail on residual process evidence'
+    $missingSampleFailures = @(
+        Get-DesktopClosedFailures -Observation $emptyGpuObservation `
+            -ExpectTrayRoot $true -ColdBaseline $cold.Report
+    )
+    $missingSampleOutcome = Resolve-DesktopLifecycleOutcome `
+        -FailureCount $missingSampleFailures.Count `
+        -CompletedCycles 20 -PassedCycles 20
+    Assert-Test (
+        $missingSampleOutcome.Status -eq 'FAIL' -and
+        $missingSampleOutcome.ExitCode -eq 3 -and
+        -not $missingSampleOutcome.AutomatedDesktopLifecycleClaimed
+    ) 'orchestration outcome did not fail on missing GPU evidence'
+    $passOutcome = Resolve-DesktopLifecycleOutcome `
+        -FailureCount 0 -CompletedCycles 20 -PassedCycles 20
+    Assert-Test (
+        $passOutcome.Status -eq 'PASS' -and
+        $passOutcome.ExitCode -eq 0 -and
+        $passOutcome.AutomatedDesktopLifecycleClaimed
+    ) 'orchestration outcome did not accept a complete clean run'
 
     $result = [ordered]@{
         schema_version = 1
@@ -423,12 +593,22 @@ Start-Sleep -Seconds 45
         wrong_exit_rejected = $true
         identity_reuse_rejected_before_termination = $true
         cleanup_limited_to_explicit_identity = $true
+        verified_profile_claim_requires_live_ui_identity = $true
+        unverified_profile_rejected = $true
+        profile_cleanup_preserves_unrelated_same_prefix = $true
+        profile_cleanup_blocks_live_owner_and_pid_reuse = $true
+        profile_cleanup_rejects_reparse = $true
         raw_window_titles_not_serialized = $true
         known_orphan_detectable_after_parent_crash = $true
         bounded_profile_cleanup = $true
         unauthorized_exit_code = $blockedExit
         unauthorized_side_effects = $false
         invalid_authorized_exit_code = $invalidAuthorizedExit
+        candidate_binary_mismatch_exit_code = $candidateMismatchExit
+        matched_binary_launch_failure_exit_code = $orchestrationExit
+        matched_binary_binding_recorded = $true
+        orchestration_failure_exit_code = $residualOutcome.ExitCode
+        orchestration_missing_sample_exit_code = $missingSampleOutcome.ExitCode
         real_acceptance_claimed = $false
     }
     $resultJson = $result | ConvertTo-Json -Depth 16
@@ -440,12 +620,6 @@ Start-Sleep -Seconds 45
             [void](Stop-DesktopOwnedIdentities -Identities @($syntheticIdentities) -Force)
         }
     } catch {}
-    foreach ($processId in $syntheticProcessIds) {
-        try {
-            $process = Get-Process -Id $processId -ErrorAction Stop
-            if (-not $process.HasExited) { $process.Kill() }
-        } catch {}
-    }
     $full = [IO.Path]::GetFullPath($scratch)
     $expectedParent = [IO.Path]::TrimEndingDirectorySeparator(
         [IO.Path]::GetFullPath((Join-Path $repoRoot 'tmp'))

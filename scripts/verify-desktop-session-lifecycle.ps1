@@ -8,6 +8,8 @@ param(
     [string]$CandidateRevision = '',
     [string]$DeviceAlias = '',
     [string]$ModuleConfigurationSha256 = '',
+    [string]$ExpectedThendockExeSha256 = '',
+    [string]$ExpectedThendockUiExeSha256 = '',
     [switch]$AuthorizedDedicatedEnvironment,
     [ValidateRange(5, 120)][int]$OperationTimeoutSeconds = 30,
     [ValidateRange(20, 100)][int]$CycleCount = 20,
@@ -21,10 +23,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'desktop-session-lifecycle-common.ps1')
 
 $script:Failures = [Collections.Generic.List[string]]::new()
-$script:SeenProcessIds = [Collections.Generic.HashSet[int]]::new()
 $script:SeenIdentities = [Collections.Generic.HashSet[string]]::new(
     [StringComparer]::Ordinal
 )
+$script:ProfileClaims = [ordered]@{}
 
 function Add-DesktopFailure {
     param([Parameter(Mandatory)][string]$Code)
@@ -36,12 +38,37 @@ function Add-DesktopFailure {
 function Add-SeenObservation {
     param([AllowNull()][object]$Observation)
     if ($null -eq $Observation) { return }
-    foreach ($id in @($Observation.ProcessIds)) {
-        [void]$script:SeenProcessIds.Add([int]$id)
-    }
     foreach ($identity in @($Observation.Identities)) {
         [void]$script:SeenIdentities.Add([string]$identity)
     }
+    foreach ($claim in @($Observation.ProfileClaims)) {
+        $script:ProfileClaims[[string]$claim.Name] = $claim
+    }
+}
+
+function Invoke-ObservedProfileCleanup {
+    param([Parameter(Mandatory)][string]$Phase)
+    $claims = @($script:ProfileClaims.Values)
+    if ($claims.Count -eq 0) {
+        return [pscustomobject]@{
+            removed = 0
+            already_absent = 0
+            blocked_owner_live = 0
+            blocked_pid_reuse = 0
+            invalid_claim = 0
+            skipped_reparse = 0
+        }
+    }
+    $cleanup = Remove-DesktopObservedProfileDirectories -Claims $claims
+    foreach ($name in @(
+        'blocked_owner_live', 'blocked_pid_reuse',
+        'invalid_claim', 'skipped_reparse'
+    )) {
+        if ([int]$cleanup.$name -gt 0) {
+            Add-DesktopFailure "$Phase`:$name"
+        }
+    }
+    return $cleanup
 }
 
 function Get-PhaseStatus {
@@ -240,6 +267,12 @@ function Get-DesktopEnvironmentFacts {
     return $facts
 }
 
+function Get-DesktopFileSha256 {
+    param([Parameter(Mandatory)][string]$Path)
+    $hash = Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop
+    return $hash.Hash.ToLowerInvariant()
+}
+
 try {
     $resolvedOutput = Resolve-SafeOutputPath -Path $OutputPath
 } catch {
@@ -279,12 +312,24 @@ try {
         [IO.Path]::GetExtension($resolvedExe) -ine '.exe') {
         throw 'ThendockExe must name an existing .exe file.'
     }
-    $uiExe = Join-Path (Split-Path -Parent $resolvedExe) 'thendock-ui.exe'
+    $uiExe = Resolve-SafeOutputPath -Path (
+        Join-Path (Split-Path -Parent $resolvedExe) 'thendock-ui.exe'
+    )
     if (-not (Test-Path -LiteralPath $uiExe -PathType Leaf)) {
         throw 'thendock-ui.exe must exist beside ThendockExe.'
     }
     if ($resolvedOutput -ieq $resolvedExe -or $resolvedOutput -ieq $uiExe) {
         throw 'OutputPath cannot overwrite a candidate executable.'
+    }
+    if ($ExpectedThendockExeSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
+        $ExpectedThendockUiExeSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'expected launched executable SHA-256 values are required.'
+    }
+    $actualThendockSha256 = Get-DesktopFileSha256 -Path $resolvedExe
+    $actualUiSha256 = Get-DesktopFileSha256 -Path $uiExe
+    if ($actualThendockSha256 -ne $ExpectedThendockExeSha256.ToLowerInvariant() -or
+        $actualUiSha256 -ne $ExpectedThendockUiExeSha256.ToLowerInvariant()) {
+        throw 'launched executable hash does not match the expected candidate binding.'
     }
 } catch {
     [Console]::Error.WriteLine('error: invalid executable, campaign binding, or output path.')
@@ -295,13 +340,25 @@ $startedAt = [DateTimeOffset]::UtcNow
 $report = New-EmptyBlockedReport -Authorized $true
 $report.status = 'FAIL'
 $report.candidate_binding = $campaign
+$report.candidate_binding['launched_binaries_verified'] = $true
+$report.candidate_binding['launched_binaries'] = @(
+    [ordered]@{
+        basename = [IO.Path]::GetFileName($resolvedExe)
+        sha256 = $actualThendockSha256
+    },
+    [ordered]@{
+        basename = [IO.Path]::GetFileName($uiExe)
+        sha256 = $actualUiSha256
+    }
+)
 $report.started_at_utc = $startedAt.ToString('o')
 $report.summary.required_cycles = $CycleCount
 $report.environment = Get-DesktopEnvironmentFacts
 $report.limitations = @(
     'Automated window/session lifecycle only; it does not replace the separately authorized Microsoft Pinyin, multi-display DPI, native-theme, soft-rendering, or full #57 acceptance.',
     'Credentials and session endpoints are never read into or written by this harness; only listener ports and sanitized counts are recorded.',
-    'Dedicated VRAM is read from GPU Process Memory counters and may be unavailable on unsupported drivers; an unavailable required metric is a FAIL, never zero.'
+    'Dedicated VRAM is read from GPU Process Memory counters and may be unavailable on unsupported drivers; an unavailable required metric is a FAIL, never zero.',
+    'CandidateSha256 is the caller-declared package campaign identifier; the actual launched executable hashes are independently verified and recorded.'
 )
 
 $initialProfiles = @()
@@ -335,7 +392,6 @@ try {
         Add-DesktopFailure 'tray_start:root_identity_unavailable'
         throw 'tray_root_identity_unavailable'
     }
-    [void]$script:SeenProcessIds.Add($trayProcess.Id)
     [void]$script:SeenIdentities.Add($rootIdentity)
 
     $cold = Get-DesktopSessionObservation `
@@ -536,9 +592,7 @@ try {
         if ($residualIdentities.Count -gt 0) {
             [void](Stop-DesktopOwnedIdentities -Identities $residualIdentities -Force)
             Start-Sleep -Milliseconds $SettleMilliseconds
-            [void](Remove-DesktopNewProfileDirectories `
-                -InitialProfileNames $initialProfiles `
-                -SeenProcessIds @($script:SeenProcessIds))
+            [void](Invoke-ObservedProfileCleanup -Phase 'graceful_close_cleanup')
         }
     }
 
@@ -587,9 +641,7 @@ try {
                 [void](Stop-DesktopOwnedIdentities -Identities $residualIdentities -Force)
                 $report.phases.ui_crash_harness_cleanup_required = $true
                 Start-Sleep -Milliseconds $SettleMilliseconds
-                [void](Remove-DesktopNewProfileDirectories `
-                    -InitialProfileNames $initialProfiles `
-                    -SeenProcessIds @($script:SeenProcessIds))
+                [void](Invoke-ObservedProfileCleanup -Phase 'ui_crash_cleanup')
             }
         }
     }
@@ -697,9 +749,7 @@ try {
                 [void](Stop-DesktopOwnedIdentities -Identities $residualIdentities -Force)
                 $report.phases.host_crash_harness_cleanup_required = $true
                 Start-Sleep -Milliseconds $SettleMilliseconds
-                [void](Remove-DesktopNewProfileDirectories `
-                    -InitialProfileNames $initialProfiles `
-                    -SeenProcessIds @($script:SeenProcessIds))
+                [void](Invoke-ObservedProfileCleanup -Phase 'host_crash_cleanup')
             }
         }
     }
@@ -722,7 +772,6 @@ try {
         Add-DesktopFailure 'restart_after_host_crash:root_identity_unavailable'
         throw 'restart_after_host_crash_identity_unavailable'
     }
-    [void]$script:SeenProcessIds.Add($trayProcess.Id)
     [void]$script:SeenIdentities.Add($rootIdentity)
     $restartedTray = Get-DesktopSessionObservation `
         -RootProcessId $trayProcess.Id `
@@ -825,9 +874,7 @@ try {
             if ($residual.Count -gt 0) {
                 [void](Stop-DesktopOwnedIdentities -Identities $residual -Force)
                 Start-Sleep -Milliseconds $SettleMilliseconds
-                [void](Remove-DesktopNewProfileDirectories `
-                    -InitialProfileNames $initialProfiles `
-                    -SeenProcessIds @($script:SeenProcessIds))
+                [void](Invoke-ObservedProfileCleanup -Phase "cycle_$round`_cleanup")
                 $cleanupObservation = Get-DesktopSessionObservation `
                     -RootProcessId $trayProcess.Id `
                     -RootIdentity $rootIdentity `
@@ -1035,12 +1082,21 @@ try {
         Add-DesktopFailure 'cleanup:run_owned_process_stop_failed'
     }
     try {
-        $beforeProfiles = @(Get-DesktopTemporaryProfileNameSet).Count
-        [void](Remove-DesktopNewProfileDirectories `
-            -InitialProfileNames $initialProfiles `
-            -SeenProcessIds @($script:SeenProcessIds))
-        $afterProfiles = @(Get-DesktopTemporaryProfileNameSet).Count
-        $harnessCleanup.profiles_removed = [Math]::Max(0, $beforeProfiles - $afterProfiles)
+        $profileCleanup = Invoke-ObservedProfileCleanup -Phase 'final_cleanup'
+        $harnessCleanup.profiles_removed = [int]$profileCleanup.removed
+        $currentProfiles = [Collections.Generic.HashSet[string]]::new(
+            [StringComparer]::OrdinalIgnoreCase
+        )
+        foreach ($name in @(Get-DesktopTemporaryProfileNameSet)) {
+            [void]$currentProfiles.Add([string]$name)
+        }
+        $remainingClaims = @(
+            $script:ProfileClaims.Values |
+                Where-Object { $currentProfiles.Contains([string]$_.Name) }
+        )
+        if ($remainingClaims.Count -gt 0) {
+            Add-DesktopFailure 'final_cleanup:observed_profile_residue'
+        }
     } catch {
         Add-DesktopFailure 'cleanup:temporary_profile_cleanup_failed'
     }
@@ -1070,15 +1126,12 @@ try {
     $report.failures = @($script:Failures | Sort-Object)
 }
 
-if ($script:Failures.Count -eq 0 -and
-    $report.summary.completed_cycles -ge 20 -and
-    $report.summary.passed_cycles -eq $report.summary.completed_cycles) {
-    $report.status = 'PASS'
-    $report.automated_desktop_lifecycle_claimed = $true
-} else {
-    $report.status = 'FAIL'
-    $report.automated_desktop_lifecycle_claimed = $false
-}
+$outcome = Resolve-DesktopLifecycleOutcome `
+    -FailureCount $script:Failures.Count `
+    -CompletedCycles ([int]$report.summary.completed_cycles) `
+    -PassedCycles ([int]$report.summary.passed_cycles)
+$report.status = $outcome.Status
+$report.automated_desktop_lifecycle_claimed = $outcome.AutomatedDesktopLifecycleClaimed
 $report.real_acceptance_claimed = $false
 $report.manual_requirements_claimed = $false
 
@@ -1091,7 +1144,7 @@ try {
 
 if ($report.status -eq 'PASS') {
     Write-Output "PASS: $CycleCount desktop open/close cycles completed with required cleanup."
-    exit 0
+    exit $outcome.ExitCode
 }
 Write-Output "FAIL: desktop lifecycle acceptance recorded $($script:Failures.Count) failure code(s)."
-exit 3
+exit $outcome.ExitCode

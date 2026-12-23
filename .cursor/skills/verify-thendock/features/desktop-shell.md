@@ -59,8 +59,16 @@ pwsh -NoProfile -File scripts/verify-desktop-session-lifecycle.ps1 `
   -CandidateRevision <40-hex-git-commit> `
   -DeviceAlias approved-lab-device-01 `
   -ModuleConfigurationSha256 <64-hex-module-snapshot-sha256> `
+  -ExpectedThendockExeSha256 <64-hex-thendock.exe-sha256> `
+  -ExpectedThendockUiExeSha256 <64-hex-thendock-ui.exe-sha256> `
   -OutputPath C:\isolated\desktop-session-report.json
 ```
+
+The package hash remains the campaign identifier supplied to the existing
+campaign context. Before any process starts, the harness hashes both actual
+executables passed to it, requires the two explicit expected hashes to match,
+and writes only their safe basenames and observed SHA-256 values into the
+candidate binding. A mismatch exits 2 without a report or desktop operation.
 
 The harness records cold start with no managed listener; tray Open and real
 `Ctrl+Alt+K` activation reuse; repeated activation; quick-search and main-window
@@ -83,6 +91,13 @@ to this run; it never kills by process name or PID alone. Each termination opens
 one Win32 process handle, verifies its creation time against the expected
 identity on that handle, and only then calls `TerminateProcess` on that same
 handle. A reused PID is rejected without affecting the unrelated process.
+
+A temporary profile directory is claimed only when its exact random name maps
+to a `thendock-ui.exe` PID whose creation time is live in the same observation.
+Cleanup uses only those exact claims. It re-snapshots processes immediately
+before removal, refuses to touch a directory if the owner identity is live or
+the owning PID is now in use by another process, and rejects reparse points in
+the temporary root, claimed directory or descendants.
 
 For a reproducible binary verdict, the dedicated-VRAM gate treats at most 1 MiB
 absolute and at most 1 MiB above the cold tray baseline as near zero. The report

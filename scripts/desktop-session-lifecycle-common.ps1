@@ -484,6 +484,35 @@ function Get-DesktopTemporaryProfileNameSet {
     return @($names | Sort-Object)
 }
 
+function Get-DesktopVerifiedProfileClaims {
+    param(
+        [AllowEmptyCollection()][string[]]$ProfileNames = @(),
+        [AllowEmptyCollection()][object[]]$UiProcessRows = @()
+    )
+    $claims = [Collections.Generic.List[object]]::new()
+    foreach ($name in @($ProfileNames)) {
+        if ([string]$name -notmatch
+            '^thendock-ui-session-([1-9][0-9]*)-[0-9a-f]{32}$') {
+            continue
+        }
+        $ownerId = [int]$Matches[1]
+        $owner = @(
+            $UiProcessRows |
+                Where-Object {
+                    [int]$_.Id -eq $ownerId -and $_.CreatedFileTime -gt 0
+                }
+        ) | Select-Object -First 1
+        if ($null -eq $owner) { continue }
+        $claims.Add([pscustomobject]@{
+            Name = [string]$name
+            UiIdentity = Get-DesktopProcessIdentity `
+                -Id ([int]$owner.Id) `
+                -CreatedFileTime ([long]$owner.CreatedFileTime)
+        })
+    }
+    return @($claims)
+}
+
 function Get-DesktopGpuMemoryFromDataset {
     param(
         [AllowEmptyCollection()][object[]]$Rows = @(),
@@ -690,6 +719,7 @@ function Get-DesktopSessionObservation {
     $resources = Get-DesktopResourceMetrics -ProcessIds $owned.ProcessIds
 
     $profileStatus = 'measured'
+    $profileClaims = @()
     try {
         $currentProfiles = @(Get-DesktopTemporaryProfileNameSet)
         $initialSet = [Collections.Generic.HashSet[string]]::new(
@@ -700,6 +730,11 @@ function Get-DesktopSessionObservation {
             $currentProfiles |
                 Where-Object { -not $initialSet.Contains([string]$_) } |
                 Sort-Object
+        )
+        $profileClaims = @(
+            Get-DesktopVerifiedProfileClaims `
+                -ProfileNames $newProfiles `
+                -UiProcessRows $uiRows
         )
         $temporaryProfileDelta = $newProfiles.Count
     } catch {
@@ -727,6 +762,7 @@ function Get-DesktopSessionObservation {
         managed_listener_ports = @($listeners.Ports)
         all_managed_listeners_loopback = $listeners.AllLoopback
         new_temporary_profile_directory_count = $temporaryProfileDelta
+        verified_temporary_profile_claim_count = $profileClaims.Count
         handle_count = $resources.handle_count
         private_working_set_mb = $resources.private_working_set_mb
         dedicated_vram_mb = $resources.dedicated_vram_mb
@@ -753,6 +789,7 @@ function Get-DesktopSessionObservation {
         MainHandles = @($mainWindows | ForEach-Object { [long]$_.Handle })
         QuickHandles = @($quickWindows | ForEach-Object { [long]$_.Handle })
         NewTemporaryProfileNames = @($newProfiles)
+        ProfileClaims = @($profileClaims)
     }
 }
 
@@ -889,6 +926,9 @@ function Get-DesktopOpenFailures {
     if ($Observation.Report.new_temporary_profile_directory_count -ne 1) {
         $reasons.Add('temporary_profile_count_not_one')
     }
+    if ($Observation.Report.verified_temporary_profile_claim_count -ne 1) {
+        $reasons.Add('verified_temporary_profile_claim_count_not_one')
+    }
     if ($null -ne $Observation.Report.private_working_set_mb -and
         $Observation.Report.private_working_set_mb -gt $script:DesktopMemoryLimitMb) {
         $reasons.Add('memory_budget_exceeded')
@@ -945,6 +985,28 @@ function Assert-DesktopExpectedExitCode {
     }
 }
 
+function Resolve-DesktopLifecycleOutcome {
+    param(
+        [Parameter(Mandatory)][int]$FailureCount,
+        [Parameter(Mandatory)][int]$CompletedCycles,
+        [Parameter(Mandatory)][int]$PassedCycles
+    )
+    if ($FailureCount -eq 0 -and
+        $CompletedCycles -ge 20 -and
+        $PassedCycles -eq $CompletedCycles) {
+        return [pscustomobject]@{
+            Status = 'PASS'
+            ExitCode = 0
+            AutomatedDesktopLifecycleClaimed = $true
+        }
+    }
+    return [pscustomobject]@{
+        Status = 'FAIL'
+        ExitCode = 3
+        AutomatedDesktopLifecycleClaimed = $false
+    }
+}
+
 function Stop-DesktopOwnedIdentity {
     param(
         [Parameter(Mandatory)][int]$ProcessId,
@@ -994,38 +1056,110 @@ function Stop-DesktopOwnedIdentities {
     return [pscustomobject]$summary
 }
 
-function Remove-DesktopNewProfileDirectories {
+function Remove-DesktopObservedProfileDirectories {
     param(
-        [AllowEmptyCollection()][string[]]$InitialProfileNames = @(),
-        [AllowEmptyCollection()][int[]]$SeenProcessIds = @(),
+        [AllowEmptyCollection()][object[]]$Claims = @(),
         [string]$TempRoot = [IO.Path]::GetTempPath()
     )
-    $initial = [Collections.Generic.HashSet[string]]::new(
+
+    Initialize-ThenDockDesktopLifecycleNative
+    if (-not (Test-Path -LiteralPath $TempRoot -PathType Container)) {
+        throw 'temporary_profile_root_unavailable'
+    }
+    $root = [IO.Path]::GetFullPath($TempRoot)
+    [void](Resolve-SafeOutputPath -Path (Join-Path $root '.profile-cleanup-guard'))
+    $rootItem = Get-Item -LiteralPath $root -Force
+    if (-not $rootItem.PSIsContainer -or
+        ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'unsafe_temporary_profile_root'
+    }
+    $rootTrimmed = $root.TrimEnd([char[]]@('\', '/'))
+
+    $summary = [ordered]@{
+        removed = 0
+        already_absent = 0
+        blocked_owner_live = 0
+        blocked_pid_reuse = 0
+        invalid_claim = 0
+        skipped_reparse = 0
+    }
+    $processed = [Collections.Generic.HashSet[string]]::new(
         [StringComparer]::OrdinalIgnoreCase
     )
-    foreach ($name in $InitialProfileNames) { [void]$initial.Add([string]$name) }
-    $ownedPids = [Collections.Generic.HashSet[int]]::new([int[]]$SeenProcessIds)
-    $removed = 0
-    $root = [IO.Path]::GetFullPath($TempRoot)
-    foreach ($name in @(Get-DesktopTemporaryProfileNameSet -TempRoot $root)) {
-        if ($initial.Contains($name) -or
-            $name -notmatch '^thendock-ui-session-(\d+)-[0-9a-f]{32}$') {
+    foreach ($claim in @($Claims)) {
+        $name = [string]$claim.Name
+        if ([string]::IsNullOrWhiteSpace($name) -or -not $processed.Add($name)) {
             continue
         }
-        if (-not $ownedPids.Contains([int]$Matches[1])) { continue }
+        if ($name -notmatch
+            '^thendock-ui-session-([1-9][0-9]*)-[0-9a-f]{32}$') {
+            $summary.invalid_claim++
+            continue
+        }
+        $profilePid = [int]$Matches[1]
+        $identity = [string]$claim.UiIdentity
+        if ($identity -notmatch '^([1-9][0-9]*):([1-9][0-9]*)$') {
+            $summary.invalid_claim++
+            continue
+        }
+        $identityPid = [int]$Matches[1]
+        if ($identityPid -ne $profilePid) {
+            $summary.invalid_claim++
+            continue
+        }
+
         $path = [IO.Path]::GetFullPath((Join-Path $root $name))
-        if ([IO.Path]::GetDirectoryName($path) -ine $root.TrimEnd('\', '/') -or
-            -not (Test-Path -LiteralPath $path -PathType Container)) {
+        if ([IO.Path]::GetDirectoryName($path) -ine $rootTrimmed) {
+            $summary.invalid_claim++
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+            $summary.already_absent++
             continue
         }
         $item = Get-Item -LiteralPath $path -Force
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $summary.skipped_reparse++
+            continue
+        }
+        $containsReparse = @(
+            Get-ChildItem -LiteralPath $path -Recurse -Force |
+                Where-Object {
+                    ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+                }
+        ).Count -gt 0
+        if ($containsReparse) {
+            $summary.skipped_reparse++
+            continue
+        }
+        $currentOwner = @(
+            [ThenDockDesktopLifecycleNative]::SnapshotProcesses() |
+                Where-Object { [int]$_.Id -eq $profilePid }
+        ) | Select-Object -First 1
+        if ($null -ne $currentOwner) {
+            $currentIdentity = if ($currentOwner.CreatedFileTime -gt 0) {
+                Get-DesktopProcessIdentity `
+                    -Id ([int]$currentOwner.Id) `
+                    -CreatedFileTime ([long]$currentOwner.CreatedFileTime)
+            } else {
+                ''
+            }
+            if ($currentIdentity -ceq $identity) {
+                $summary.blocked_owner_live++
+            } else {
+                $summary.blocked_pid_reuse++
+            }
+            continue
+        }
+        $finalItem = Get-Item -LiteralPath $path -Force
+        if (($finalItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $summary.skipped_reparse++
             continue
         }
         Remove-Item -LiteralPath $path -Recurse -Force
-        $removed++
+        $summary.removed++
     }
-    return $removed
+    return [pscustomobject]$summary
 }
 
 function Wait-DesktopObservation {
@@ -1039,6 +1173,7 @@ function Wait-DesktopObservation {
     )
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $known = @($KnownOwnedIdentities)
+    $claimedProfiles = [ordered]@{}
     $last = $null
     do {
         try {
@@ -1048,6 +1183,10 @@ function Wait-DesktopObservation {
                 -KnownOwnedIdentities $known `
                 -InitialProfileNames $InitialProfileNames
             $known = @($last.Identities)
+            foreach ($claim in @($last.ProfileClaims)) {
+                $claimedProfiles[[string]$claim.Name] = $claim
+            }
+            $last.ProfileClaims = @($claimedProfiles.Values)
             if (& $Predicate $last) { return $last }
         } catch {
             $last = $null
