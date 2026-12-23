@@ -630,6 +630,19 @@ Start-Sleep -Seconds 45
         $passOutcome.AutomatedDesktopLifecycleClaimed
     ) 'orchestration outcome did not accept a complete clean run'
 
+    $mainSource = [IO.File]::ReadAllText($mainScript)
+    $initIndex = $mainSource.IndexOf('Initialize-ThenDockDesktopLifecycleNative', [StringComparison]::Ordinal)
+    $firstNativeUse = $mainSource.IndexOf('[ThenDockDesktopLifecycleNative]::', [StringComparison]::Ordinal)
+    $tryIndex = $mainSource.IndexOf('$trayProcess = Start-IsolatedTray', [StringComparison]::Ordinal)
+    $rootIdAfterStart = $mainSource.IndexOf('$rootIdentity = Get-DesktopRootIdentity', $tryIndex, [StringComparison]::Ordinal)
+    $waitAfterStart = $mainSource.IndexOf('$trayHandle = Wait-TrayWindow', $tryIndex, [StringComparison]::Ordinal)
+    Assert-Test ($initIndex -ge 0 -and $initIndex -lt $firstNativeUse) `
+        'verify-desktop-session-lifecycle.ps1 must initialize native helpers before first use'
+    Assert-Test ($rootIdAfterStart -gt $tryIndex -and $rootIdAfterStart -lt $waitAfterStart) `
+        'verify-desktop-session-lifecycle.ps1 must capture tray root identity before Wait-TrayWindow'
+    Assert-Test ($mainSource.Contains('cross_app_foreground_not_verified', [StringComparison]::Ordinal)) `
+        'verify-desktop-session-lifecycle.ps1 must still enforce external foreground check for hotkey_open'
+
     $result = [ordered]@{
         schema_version = 1
         kind = 'thendock.desktop_session_lifecycle_selftest'
