@@ -11,6 +11,8 @@
 | `scripts/windows-beta-common.ps1` | 写前路径校验、脱敏写入、错误原因码与 JSON 日期保留 |
 | `scripts/measure-windows-beta.ps1` | 按 PID/名称采集进程树，输出脱敏 `windows_beta_measurement` JSON |
 | `scripts/convert-windows-beta-measurement.ps1` | 把基线与采集 JSON 转成 `BenchmarkDataset` |
+| `scripts/measure-module-lifecycle-session.ps1` | 在内存生成一次性 UI 会话，经 stdin 管道启动隔离 UI 并驱动模块测量 |
+| `scripts/thendock-runtime-session.ps1` | 校验实例归属并构造带 Bearer/Host/Origin/CSRF 的受控读回客户端 |
 | `scripts/check-windows11-beta-acceptance.ps1` | 被动检查安装包哈希、进程状态、卸载残留与系统预检 |
 | `scripts/test-windows-beta-acceptance-harness.ps1` | 短时合成进程冒烟；不是 Beta 验收证据 |
 | `scripts/verify-windows-beta-package.ps1` | 校验 zip、清单、构建信息和隔离 `doctor`；只输出脱敏结果 |
@@ -148,20 +150,29 @@ pwsh -NoProfile -File scripts/test-windows-beta-acceptance-harness.ps1 `
 冒烟通常需约 1–2 分钟（取决于 WMI 冷启动，首次 Cargo 构建另计），输出只位于指定目录，产物标记 `not_acceptance_evidence=true`。
 
 逐模块启停和资源回落使用同一采样器，但必须先获得单独授权，并只在专用的
-Windows 测试桌面运行：
+Windows 测试桌面运行。下面的受信任父进程会生成本轮一次性会话，只经 stdin
+管道分别交给隔离 UI 与测量子进程；它不授予记录同意或管理权限。临时数据目录须
+事先准备好合成的显式同意，以及所选 `AgentId` 的 `manage,search_metadata` 授权：
 
 ```powershell
-pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
+pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
   -AuthorizedDedicatedEnvironment `
   -ThendockExe C:\isolated\thendock.exe `
   -DataDir C:\isolated\temp-data `
-  -ProcessId 12345 `
-  -ReadyFile C:\isolated\ready.txt `
-  -OutputDirectory C:\isolated\module-evidence
+  -OutputDirectory C:\isolated\module-evidence `
+  -AgentId module-measurement
 ```
 
-脚本在任何数据读取或模块切换前检查显式授权、临时数据目录、进程路径、回环
-就绪文件和已有记录同意。它逐个切换目标模块并记录
+启动器校验显式授权、临时数据目录、可执行文件、回环 ReadyFile、根进程和监听端口
+归属。临时数据目录必须存在，且自身及到 Windows 临时根之间的父链不得经过重解析点；
+输出目录只做不创建的绝对路径校验，直到下层确认认证、记录同意和运行时均有效后才
+创建。会话不进入参数、文件、URL、环境变量、报告或输出日志。下层
+`scripts/measure-module-lifecycle.ps1` 必须带 `-SessionStdin`，从受控管道读取会话，
+再用带 Bearer、精确 Host/Origin 与 CSRF 头的持久连接读取运行时、生效模块和捕获
+缓冲字段。匿名、错误、过期及串实例请求必须失败且不产生配置副作用；关闭时优先调用
+受鉴权的 `/api/window/close`，否则只终止本轮拥有的 UI 进程树。
+
+任何数据读取或模块切换前，脚本还检查已有记录同意。它逐个切换目标模块并记录
 `closed_baseline`、`enabled`、`stable`、`disabled`、`repeat_cycle_active` 与
 `repeat_cycle_closed`，最后在 `finally` 中恢复原配置。报告区分
 `activated_and_returned`、`returned_without_observable_resident_delta` 和
@@ -170,6 +181,16 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
 显式排除并透明记录 Windows 控制台宿主 `conhost.exe` 与 `OpenConsole.exe`，
 保留 ThenDock 自身的 worker 子进程（例如 OCR worker）和显式选定的根进程；
 内存、线程、句柄阈值及关闭判定均不变。
+
+隔离合成回归不启动真实运行时，也不采集桌面：
+
+```powershell
+pwsh -NoProfile -File scripts/test-module-lifecycle.ps1
+```
+
+该测试用生产 `thendock.exe ui --no-runtime` 覆盖匿名 `401 session_required`、
+正确会话读回、错误/过期/串实例拒绝、无配置副作用、凭据不落参数/文件/URL/日志，
+以及捕获缓冲响应契约。它不能作为 #31 当前候选的实机通过证据。
 
 ## 原始 JSON 字段
 

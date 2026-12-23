@@ -110,28 +110,55 @@ These tests use fake scheduler hooks and temporary encrypted data. They verify:
   repeated-cycle phases and zero retained listeners, threads, handles, buffers
   and memory claims at closure.
 - the PowerShell measurement entry has valid syntax, rejects unauthorized calls
-  and invalid targets with exit code 2, and creates no output before validation.
+  and invalid targets with exit code 2, requires an in-memory one-time session
+  over a controlled stdin pipe, rejects malformed/wrong/cross-instance/expired
+  sessions plus wrong root PIDs and listeners owned by another instance without
+  changing module configuration, rejects temporary data paths whose parent chain
+  crosses a reparse point, and creates no output directory or file before
+  authentication, consent, ownership and running-runtime validation;
+- an isolated production `thendock.exe ui --no-runtime` rejects anonymous
+  `/healthz` with `401 session_required`, accepts only its own current session,
+  exposes runtime state through the authenticated readback, and its arguments,
+  readiness file, URLs and captured logs do not contain either secret.
 
 These are contract and lifecycle checks. Their numeric values are synthetic and
 must never be reported as Windows resource measurements.
 
 ## Authorized real measurement
 
-The following script is for a separately authorized, dedicated Windows desktop.
-It refuses to run without explicit authorization, requires the isolated
-`thendock.exe` process and its loopback readiness file, requires a temporary
-data directory with an existing explicit recording consent, samples each toggle
-cycle and restores the original module configuration in `finally`.
+The trusted launcher below is for a separately authorized, dedicated Windows
+desktop. It refuses to run without explicit authorization, requires a temporary
+data directory that already has explicit recording consent and a
+`manage,search_metadata` grant for the selected synthetic UI principal, and
+never grants either permission itself. It generates a new bearer/CSRF pair in
+memory, starts the isolated `thendock.exe ui --session-stdin`, and hands the
+same session only through redirected stdin pipes to the UI and the measurement
+child. The launcher validates the ReadyFile loopback origin, executable path,
+and listener PID before use. Its DataDir must be an existing child of the
+Windows temp root with no reparse point in that path or its ancestors; output
+directory validation is non-creating and the child creates it only after all
+authentication, consent and running-runtime checks pass. It never puts credentials in arguments,
+environment variables, files, URLs, report fields, or captured output.
 
 ```powershell
-pwsh -NoProfile -File scripts/measure-module-lifecycle.ps1 `
+pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
   -AuthorizedDedicatedEnvironment `
   -ThendockExe C:\isolated\thendock.exe `
   -DataDir C:\isolated\temp-data `
-  -ProcessId 12345 `
-  -ReadyFile C:\isolated\ready.txt `
-  -OutputDirectory C:\isolated\module-evidence
+  -OutputDirectory C:\isolated\module-evidence `
+  -AgentId module-measurement
 ```
+
+`scripts/measure-module-lifecycle.ps1` is the lower-level sampling child and
+requires `-SessionStdin`; it reads the launcher JSON from its stdin pipe, uses
+the authenticated pooled `/healthz` connection for runtime/module/capture
+buffer readback, samples each toggle cycle, and restores the original module
+configuration in `finally`. A direct invocation without `-SessionStdin`, with
+credentials in parameters/files/URLs, or with a wrong, stale, or unrelated
+instance session must fail without changing configuration or creating output.
+The launcher tries the authenticated `/api/window/close` route on cleanup; if
+that grant is unavailable, it terminates only the run-owned UI process tree and
+reports `session_cleanup=run_owned_process_termination`.
 
 For each selected module, the report records closed baseline, enabled, stable,
 disabled and repeated enable/close phases. Each phase uses
@@ -167,6 +194,7 @@ must be exercised separately.
 | Adapter/MCP gating and idle MCP cancellation | `PASS` | Synthetic API calls and blocked stub reader |
 | Battery/load recovery preserving user-disabled modules | `PASS` | Deterministic clock and resource signals |
 | Real per-module process-tree measurement | `FAIL` | Authorized Windows 11 isolated virtual desktop, candidate `3f40bcd`: 6 modules, 48/48 raw phases complete; after module isolation and a persistent health connection, `ocr`/`agent_adapters`/`restore_adapters` return, while `activity` exceeds handles by 1, `screen_capture` exceeds threads by 1-2 and `mcp` exceeds threads by 1 under strict zero tolerance; a Handle64/thread-ID probe shows Activity's own handles and worker thread return exactly |
+| Authenticated module measurement transport | `PASS` (synthetic) | Isolated production `--no-runtime`: anonymous/wrong/stale/cross-instance rejection, correct instance readback, capture-buffer response contract, no configuration side effect, and no credential leak in arguments/files/URLs/logs |
 | Real OCR worker start/cancel/release | `PASS` (synthetic pixels) | Windows.Media.Ocr with installed local packs; real desktop capture remains `BLOCKED` |
 
 Do not mark the real rows as PASS from synthetic unit tests. The measurement
