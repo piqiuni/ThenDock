@@ -11,6 +11,7 @@ $measureWindowsScript = Join-Path $PSScriptRoot 'measure-windows-beta.ps1'
 $commonScript = Join-Path $PSScriptRoot 'windows-beta-common.ps1'
 $sessionHelper = Join-Path $PSScriptRoot 'thendock-runtime-session.ps1'
 $ownershipScript = Join-Path $PSScriptRoot 'module-resource-ownership.ps1'
+$ownershipWorkerScript = Join-Path $PSScriptRoot 'measure-module-ownership-diagnostic.ps1'
 $pwshPath = (Get-Process -Id $PID).Path
 $token = [guid]::NewGuid().ToString('N')
 $tempRoot = [IO.Path]::TrimEndingDirectorySeparator(
@@ -319,7 +320,7 @@ function Initialize-IsolatedUiData {
 try {
     foreach ($scriptPath in @(
         $measureScript, $sessionMeasureScript, $measureWindowsScript,
-        $commonScript, $sessionHelper, $ownershipScript
+        $commonScript, $sessionHelper, $ownershipScript, $ownershipWorkerScript
     )) {
         $tokens = $null
         $parseErrors = $null
@@ -334,6 +335,7 @@ try {
     $sessionMeasureSource = [IO.File]::ReadAllText($sessionMeasureScript)
     $helperSource = [IO.File]::ReadAllText($sessionHelper)
     $ownershipSource = [IO.File]::ReadAllText($ownershipScript)
+    $ownershipWorkerSource = [IO.File]::ReadAllText($ownershipWorkerScript)
     foreach ($requiredSnippet in @(
         'Read-ThendockSessionFromPipe',
         'Get-ThendockRuntimeHealth',
@@ -342,11 +344,15 @@ try {
         'Resolve-ThendockOutputDirectoryWithoutCreation',
         'PooledConnectionLifetime',
         'return checks still apply zero tolerance',
-        'Get-ModuleOwnershipSnapshot',
+        'Start-ModuleOwnershipDiagnosticWorker',
+        'Start-ModuleOwnershipDiagnosticRequest',
+        'Complete-ModuleOwnershipDiagnosticRequest',
         'Get-ModuleOwnershipDiagnostic',
-        'Get-ModuleStrictAggregateGate'
+        'Get-ModuleStrictAggregateGate',
+        'New-ModuleLifecycleReport'
     )) {
-        $combinedSource = "$measureSource`n$helperSource`n$ownershipSource"
+        $combinedSource =
+            "$measureSource`n$helperSource`n$ownershipSource`n$ownershipWorkerSource"
         Assert-Test $combinedSource.Contains($requiredSnippet, [StringComparison]::Ordinal) `
             "runtime session measurement lost required behavior: $requiredSnippet"
     }
@@ -396,6 +402,45 @@ try {
         $name = $parameter.Name.VariablePath.UserPath
         Assert-Test ($name -notmatch '(?i)(bearer|csrf|secret|password|token)') `
             'credential-like value was added as a trusted-launcher parameter'
+    }
+    $phaseStart = $measureSource.IndexOf(
+        'function Measure-Phase', [StringComparison]::Ordinal
+    )
+    $phaseEnd = $measureSource.IndexOf(
+        'function Get-ClosedReasons', $phaseStart, [StringComparison]::Ordinal
+    )
+    Assert-Test ($phaseStart -ge 0 -and $phaseEnd -gt $phaseStart) `
+        'could not locate Measure-Phase for cadence regression'
+    $phaseBody = $measureSource.Substring(
+        $phaseStart, $phaseEnd - $phaseStart
+    )
+    $requestStart = $phaseBody.IndexOf(
+        'Start-ModuleOwnershipDiagnosticRequest', [StringComparison]::Ordinal
+    )
+    $strictInvoke = $phaseBody.IndexOf(
+        '$strictProcess = [Diagnostics.Process]::Start($strictInfo)',
+        [StringComparison]::Ordinal
+    )
+    $responseRead = $phaseBody.IndexOf(
+        'Complete-ModuleOwnershipDiagnosticRequest', [StringComparison]::Ordinal
+    )
+    Assert-Test ($requestStart -ge 0 -and
+        $strictInvoke -gt $requestStart -and
+        $responseRead -gt $strictInvoke) `
+        'ownership diagnostic request is not overlapped with the strict phase measurement'
+    Assert-Test ($phaseBody.Contains(
+        'while (-not $strictProcess.HasExited)',
+        [StringComparison]::Ordinal
+    ) -and $phaseBody.Contains(
+        '-NoWait', [StringComparison]::Ordinal
+    )) 'ownership diagnostic completion can wait beyond the strict phase'
+    foreach ($forbidden in @(
+        'Start-Sleep', 'WaitMilliseconds',
+        'ReadLineAsync().Wait'
+    )) {
+        Assert-Test (-not $phaseBody.Contains(
+            $forbidden, [StringComparison]::Ordinal
+        )) "ownership diagnostic introduced cadence delay: $forbidden"
     }
 
     if ([string]::IsNullOrWhiteSpace($ThendockExe)) {
@@ -667,6 +712,94 @@ try {
         -not $safeOwnershipJson.Contains('T|') -and
         -not $safeOwnershipJson.Contains('H|')) `
         'safe ownership summary serialized opaque identity material'
+    Assert-Test (
+        [ThenDockModuleResourceOwnership.HandleInventory]::MaximumBufferBytes -le
+            (64 * 1024 * 1024) -and
+        [ThenDockModuleResourceOwnership.HandleInventory]::MaximumEntries -le
+            1000000 -and
+        [ThenDockModuleResourceOwnership.HandleInventory]::MaximumTypeProbesTotal -le
+            64
+    ) 'system-wide handle inventory limits were not hard-capped'
+
+    $ownershipRoot = Start-Process -FilePath $pwshPath `
+        -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 60') `
+        -PassThru -WindowStyle Hidden
+    $runningProcesses.Add($ownershipRoot)
+    $ownershipWorker = $null
+    try {
+        Start-Sleep -Milliseconds 300
+        $ownershipWorker = Start-ModuleOwnershipDiagnosticWorker -WaitForReady
+        $workerRequest = Start-ModuleOwnershipDiagnosticRequest `
+            -Worker $ownershipWorker `
+            -RootProcessId $ownershipRoot.Id `
+            -ExpectedExecutable $pwshPath `
+            -Samples 1 `
+            -SampleIntervalMilliseconds 0
+        Assert-Test ($workerRequest.ReadTask.Wait(8000)) `
+            'persistent ownership worker did not answer a bounded request'
+        $workerCompleted = Complete-ModuleOwnershipDiagnosticRequest `
+            -Request $workerRequest
+        Assert-Test ($workerCompleted.WorkerHealthy -eq $true -and
+            $workerCompleted.Snapshot.SafeSummary.status -eq 'measured') `
+            'persistent ownership worker response was not validated'
+        Stop-ModuleOwnershipDiagnosticWorker -Worker $ownershipWorker
+        $ownershipWorker = $null
+
+        $ownershipWorker = Start-ModuleOwnershipDiagnosticWorker -WaitForReady
+        $inFlight = Start-ModuleOwnershipDiagnosticRequest `
+            -Worker $ownershipWorker `
+            -RootProcessId $ownershipRoot.Id `
+            -ExpectedExecutable $pwshPath `
+            -Samples 5 `
+            -SampleIntervalMilliseconds 500
+        $nonBlocking = [Diagnostics.Stopwatch]::StartNew()
+        $incompleteResponse = Complete-ModuleOwnershipDiagnosticRequest `
+            -Request $inFlight
+        $nonBlocking.Stop()
+        Assert-Test ($incompleteResponse.WorkerHealthy -eq $false -and
+            $incompleteResponse.Snapshot.SafeSummary.status -eq
+                'unavailable:diagnostic_did_not_complete_inside_phase' -and
+            $nonBlocking.ElapsedMilliseconds -lt 500) `
+            'phase completion waited for or accepted an unfinished diagnostic'
+        Stop-ModuleOwnershipDiagnosticWorker -Worker $ownershipWorker
+        $ownershipWorker = $null
+    } finally {
+        Stop-ModuleOwnershipDiagnosticWorker -Worker $ownershipWorker
+        if (-not $ownershipRoot.HasExited) {
+            try { $ownershipRoot.Kill() } catch {}
+            [void]$ownershipRoot.WaitForExit(5000)
+        }
+    }
+
+    $reportModule = [ordered]@{
+        module = 'activity'
+        resources_returned = $false
+        ownership_diagnostic = $transientDiagnostic
+        observations = @(1, 2, 3, 4, 5, 6, 7, 8)
+    }
+    $fullReport = New-ModuleLifecycleReport `
+        -ModuleReports @($reportModule) `
+        -Failed $false `
+        -ExpectedPhaseCount 8 `
+        -OwnershipDiagnosticSamples 3 `
+        -OwnershipDiagnosticIntervalMilliseconds 125
+    $fullReportJson = $fullReport | ConvertTo-Json -Depth 16
+    Assert-Test (-not $fullReportJson.Contains('"process_id"') -and
+        -not $fullReportJson.Contains('ObjectToken') -and
+        -not $fullReportJson.Contains('HandleToken') -and
+        -not $fullReportJson.Contains('T|') -and
+        -not $fullReportJson.Contains('H|')) `
+        'full serialized lifecycle report contains raw process or handle identity'
+    Assert-Test ($fullReport.ownership_diagnostics.capture_mode -eq
+            'persistent_worker_concurrent_with_strict_phase' -and
+        $fullReport.ownership_diagnostics.completion_waits_for_worker -eq $false -and
+        $fullReport.ownership_diagnostics.object_reference_note.Contains(
+            'DuplicateHandle', [StringComparison]::Ordinal
+        ) -and
+        $fullReport.ownership_diagnostics.object_reference_note.Contains(
+            'closed', [StringComparison]::Ordinal
+        )) `
+        'report contract omitted concurrency or temporary-reference disclosure'
 
     $validA = New-TestCredential
     $allCredentials.Add($validA.BearerToken)
@@ -1025,6 +1158,10 @@ try {
         configured_state_preserved_separately = $true
         native_identity_inventory_available = $true
         sensitive_identity_material_not_serialized = $true
+        concurrent_diagnostic_does_not_extend_phase = $true
+        full_report_contains_no_raw_process_identity = $true
+        handle_inventory_work_is_hard_capped = $true
+        temporary_duplicate_reference_semantics_documented = $true
         isolated_module_topology = $true
         authenticated_session_close = $true
         unauthorized_side_effects = $false

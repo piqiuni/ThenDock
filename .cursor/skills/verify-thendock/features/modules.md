@@ -123,6 +123,9 @@ These tests use fake scheduler hooks and temporary encrypted data. They verify:
 - the module-lifecycle default remains six modules x two cycles = 48 phases;
   the strict aggregate gate rejects a missing observation and cannot be
   overridden by a component ownership diagnostic;
+- a persistent diagnostic worker receives each request immediately before the
+  unchanged strict phase window; phase completion never waits for it, and an
+  unfinished response is marked unavailable rather than extending cadence;
 - opaque in-process thread/handle identity snapshots distinguish persistent new
   identities from identities observed only transiently across the bounded
   diagnostic samples; incomplete snapshots are reported as unavailable rather
@@ -195,19 +198,28 @@ HTTP/OS timing; zero tolerance is retained and the authoritative result requires
 a quiet dedicated Windows desktop retest.
 
 Each existing phase also receives a bounded identity-continuity diagnostic. It
-does not add or remove lifecycle phases. After the strict aggregate counts are
-recorded, the measurement process takes the configured number of snapshots of
-threads (TID plus thread start time) and handles (generic OS type plus opaque
-handle/object identity) for the attributed product processes. Identities are
-compared only in memory across baseline, active, first-close and repeated-close
-observations. The report exposes safe counts and generic types such as `Event`,
-`File`, `Thread` or `Other`, plus conclusions such as
+does not add, remove or wait inside lifecycle phases. A persistent sidecar
+worker starts once before the loop; immediately before the unchanged strict
+phase measurement, it receives a request for the configured number of snapshots
+of threads (TID plus thread start time) and handles (generic OS type plus opaque
+handle/object identity) for the attributed product processes. Strict completion
+checks whether the response has already arrived and never waits; an unfinished
+response is killed and marked unavailable. Identities are compared only in
+memory across baseline, active, first-close and repeated-close observations.
+The report exposes safe counts and generic types such as `Event`, `File`,
+`Thread` or `Other`, plus conclusions such as
 `persistent_new_identity_after_repeat_close`,
 `new_identity_cleared_after_repeat_close`,
 `aggregate_difference_without_stable_new_identity` or
 `ownership_diagnostic_incomplete`. An unavailable diagnostic cannot be treated
 as clean, and no diagnostic conclusion changes the authoritative strict
 thread/handle/memory/listener/buffer gate.
+
+Handle type mapping briefly calls `DuplicateHandle`, which increments the
+kernel object reference count for the copied handle; every duplicate is closed
+before a snapshot returns. Object names and paths are never queried. The
+system-wide handle buffer, entry count and type-probe work all have fixed hard
+caps; exceeding a cap degrades only the diagnostic to unavailable.
 
 A closed phase is marked `not_returned` with explicit reasons when memory,
 threads, handles, listeners or buffered bytes exceed baseline beyond the

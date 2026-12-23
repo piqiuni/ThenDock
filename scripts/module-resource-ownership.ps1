@@ -24,8 +24,39 @@ namespace ThenDockModuleResourceOwnership
         public uint GrantedAccess;
     }
 
+    public sealed class ProcessRow
+    {
+        public int Id;
+        public int ParentId;
+        public string Name;
+        public long CreatedFileTime;
+    }
+
     public static class HandleInventory
     {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME
+        {
+            public uint Low;
+            public uint High;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct HandleEntry
         {
@@ -76,13 +107,110 @@ namespace ThenDockModuleResourceOwnership
         [DllImport("kernel32.dll")]
         private static extern IntPtr GetCurrentProcess();
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(
+            uint flags,
+            uint processId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32FirstW(
+            IntPtr snapshot,
+            ref PROCESSENTRY32W entry);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32NextW(
+            IntPtr snapshot,
+            ref PROCESSENTRY32W entry);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(
+            IntPtr process,
+            out FILETIME creation,
+            out FILETIME exit,
+            out FILETIME kernel,
+            out FILETIME user);
+
+        private const uint ThreadSnapshotProcesses = 0x00000002;
+        private const uint ProcessQueryLimitedInformation = 0x1000;
         private const uint ProcessDupHandle = 0x0040;
         private const uint DuplicateSameAccess = 0x00000002;
         private const int SystemExtendedHandleInformation = 64;
         private const int ObjectTypeInformation = 2;
         private const uint StatusInfoLengthMismatch = 0xC0000004;
+        public const int InitialBufferBytes = 1024 * 1024;
+        public const int MaximumBufferBytes = 64 * 1024 * 1024;
+        public const int MaximumTypeBufferBytes = 1024 * 1024;
+        public const long MaximumEntries = 1000000;
+        public const int MaximumTypeProbesPerType = 2;
+        public const int MaximumTypeProbesTotal = 64;
         private static readonly Dictionary<ushort, string> TypeNameCache =
             new Dictionary<ushort, string>();
+
+        public static ProcessRow[] SnapshotProcesses()
+        {
+            IntPtr snapshot = CreateToolhelp32Snapshot(
+                ThreadSnapshotProcesses,
+                0);
+            if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            var rows = new List<ProcessRow>();
+            try
+            {
+                PROCESSENTRY32W entry = new PROCESSENTRY32W();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                if (!Process32FirstW(snapshot, ref entry))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                do
+                {
+                    long created = 0;
+                    IntPtr process = OpenProcess(
+                        ProcessQueryLimitedInformation,
+                        false,
+                        unchecked((int)entry.th32ProcessID));
+                    if (process != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            FILETIME creation;
+                            FILETIME exit;
+                            FILETIME kernel;
+                            FILETIME user;
+                            if (GetProcessTimes(
+                                process,
+                                out creation,
+                                out exit,
+                                out kernel,
+                                out user))
+                            {
+                                created = ((long)creation.High << 32) |
+                                    (long)creation.Low;
+                            }
+                        }
+                        finally
+                        {
+                            CloseHandle(process);
+                        }
+                    }
+                    rows.Add(new ProcessRow
+                    {
+                        Id = unchecked((int)entry.th32ProcessID),
+                        ParentId = unchecked((int)entry.th32ParentProcessID),
+                        Name = entry.szExeFile,
+                        CreatedFileTime = created
+                    });
+                }
+                while (Process32NextW(snapshot, ref entry));
+            }
+            finally
+            {
+                CloseHandle(snapshot);
+            }
+            return rows.ToArray();
+        }
 
         private static string NormalizeTypeName(string name)
         {
@@ -151,7 +279,14 @@ namespace ThenDockModuleResourceOwnership
                             out returnLength);
                         if (unchecked((uint)status) == StatusInfoLengthMismatch)
                         {
-                            length = Math.Max(length * 2, returnLength + 256);
+                            long nextLength = Math.Max(
+                                (long)length * 2,
+                                (long)returnLength + 256);
+                            if (nextLength > MaximumTypeBufferBytes)
+                            {
+                                return false;
+                            }
+                            length = (int)nextLength;
                             continue;
                         }
                         if (status != 0)
@@ -188,7 +323,7 @@ namespace ThenDockModuleResourceOwnership
                 throw new ArgumentOutOfRangeException(nameof(processId));
             }
 
-            int bufferLength = 1024 * 1024;
+            int bufferLength = InitialBufferBytes;
             IntPtr buffer = IntPtr.Zero;
             int returnLength = 0;
             int status;
@@ -206,7 +341,15 @@ namespace ThenDockModuleResourceOwnership
                 }
                 Marshal.FreeHGlobal(buffer);
                 buffer = IntPtr.Zero;
-                bufferLength = Math.Max(bufferLength * 2, returnLength + 256);
+                long nextLength = Math.Max(
+                    (long)bufferLength * 2,
+                    (long)returnLength + 256);
+                if (nextLength > MaximumBufferBytes)
+                {
+                    throw new InvalidOperationException(
+                        "handle_table_buffer_limit_exceeded");
+                }
+                bufferLength = (int)nextLength;
             }
 
             if (status != 0)
@@ -223,6 +366,11 @@ namespace ThenDockModuleResourceOwnership
             try
             {
                 long count = Marshal.ReadIntPtr(buffer).ToInt64();
+                if (count < 0 || count > MaximumEntries)
+                {
+                    throw new InvalidOperationException(
+                        "handle_table_entry_limit_exceeded");
+                }
                 int firstEntryOffset = IntPtr.Size * 2;
                 int entrySize = Marshal.SizeOf(typeof(HandleEntry));
                 var entries = new List<HandleEntry>();
@@ -261,16 +409,19 @@ namespace ThenDockModuleResourceOwnership
                         }
                     }
                     var attemptedHandles = new Dictionary<ushort, int>();
+                    int totalTypeProbes = 0;
                     foreach (HandleEntry entry in entries)
                     {
                         if (normalizedTypes.ContainsKey(entry.ObjectTypeIndex) ||
                             attemptedHandles.TryGetValue(entry.ObjectTypeIndex, out int attempts) &&
-                            attempts >= 16)
+                            attempts >= MaximumTypeProbesPerType ||
+                            totalTypeProbes >= MaximumTypeProbesTotal)
                         {
                             continue;
                         }
                         attemptedHandles.TryGetValue(entry.ObjectTypeIndex, out attempts);
                         attemptedHandles[entry.ObjectTypeIndex] = attempts + 1;
+                        totalTypeProbes++;
                         string typeName;
                         if (TryReadTypeName(process, entry.Handle.ToInt64(), out typeName))
                         {
@@ -590,6 +741,179 @@ function Get-ModuleOwnershipIntersection {
     return @($result)
 }
 
+function Get-ModuleOwnershipProcessTree {
+    param(
+        [Parameter(Mandatory)][int]$RootProcessId,
+        [Parameter(Mandatory)][string]$ExpectedExecutable
+    )
+
+    $resolvedExecutable = [IO.Path]::GetFullPath($ExpectedExecutable)
+    Initialize-ModuleOwnershipNative
+    $root = Get-Process -Id $RootProcessId -ErrorAction Stop
+    if ($null -eq $root.Path -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals(
+            [IO.Path]::GetFullPath($root.Path), $resolvedExecutable
+        )) {
+        throw 'ownership_diagnostic_root_identity_invalid'
+    }
+
+    $processes = foreach ($row in @(
+        [ThenDockModuleResourceOwnership.HandleInventory]::SnapshotProcesses()
+    )) {
+        [pscustomobject]@{
+            Id = [int]$row.Id
+            ParentId = [int]$row.ParentId
+            Name = [string]$row.Name
+            CreatedFileTime = [long]$row.CreatedFileTime
+        }
+    }
+    $attribution = Get-ProcessTreeAttribution `
+        -Processes @($processes) `
+        -RootIds @($RootProcessId)
+    $included = [Collections.Generic.HashSet[int]]::new()
+    foreach ($id in @($attribution.IncludedIds)) {
+        [void]$included.Add([int]$id)
+    }
+    if (-not $included.Contains($RootProcessId)) {
+        throw 'ownership_diagnostic_root_not_attributed'
+    }
+    return @(
+        $processes | Where-Object { $included.Contains([int]$_.Id) }
+    )
+}
+
+function Start-ModuleOwnershipDiagnosticWorker {
+    param([switch]$WaitForReady)
+    $script = Join-Path $PSScriptRoot 'measure-module-ownership-diagnostic.ps1'
+    $pwsh = (Get-Process -Id $PID).Path
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $pwsh
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($argument in @('-NoProfile', '-NonInteractive', '-File', $script)) {
+        [void]$info.ArgumentList.Add($argument)
+    }
+    if ($WaitForReady) {
+        [void]$info.ArgumentList.Add('-ReadyHandshake')
+    }
+    $process = [Diagnostics.Process]::Start($info)
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if ($WaitForReady) {
+        $readyTask = $process.StandardOutput.ReadLineAsync()
+        if (-not $readyTask.Wait(15000)) {
+            try { $process.Kill() } catch {}
+            try { $process.Dispose() } catch {}
+            throw 'ownership_diagnostic_worker_start_timeout'
+        }
+        $ready = $readyTask.GetAwaiter().GetResult() | ConvertFrom-Json
+        if ($ready.schema_version -ne 1 -or
+            $ready.kind -ne 'thendock.module_ownership_worker_ready') {
+            try { $process.Kill() } catch {}
+            try { $process.Dispose() } catch {}
+            throw 'ownership_diagnostic_worker_handshake_invalid'
+        }
+    }
+    return [pscustomobject]@{
+        Process = $process
+        Stdout = $process.StandardOutput
+        Stdin = $process.StandardInput
+        Stderr = $stderr
+    }
+}
+
+function Start-ModuleOwnershipDiagnosticRequest {
+    param(
+        [Parameter(Mandatory)][object]$Worker,
+        [Parameter(Mandatory)][int]$RootProcessId,
+        [Parameter(Mandatory)][string]$ExpectedExecutable,
+        [ValidateRange(1, 5)][int]$Samples = 3,
+        [ValidateRange(0, 1000)][int]$SampleIntervalMilliseconds = 125
+    )
+
+    $request = [ordered]@{
+        schema_version = 1
+        root_process_id = $RootProcessId
+        expected_executable = [IO.Path]::GetFullPath($ExpectedExecutable)
+        samples = $Samples
+        sample_interval_milliseconds = $SampleIntervalMilliseconds
+    } | ConvertTo-Json -Compress
+    $Worker.Stdin.WriteLine($request)
+    $Worker.Stdin.Flush()
+    return [pscustomobject]@{
+        Worker = $Worker
+        ReadTask = $Worker.Stdout.ReadLineAsync()
+        Started = [Diagnostics.Stopwatch]::StartNew()
+    }
+}
+
+function Complete-ModuleOwnershipDiagnosticRequest {
+    param([Parameter(Mandatory)][object]$Request)
+
+    $Request.Started.Stop()
+    if (-not $Request.ReadTask.IsCompleted) {
+        return [pscustomobject]@{
+            Snapshot = New-UnavailableModuleOwnershipSnapshot `
+                -Reason 'diagnostic_did_not_complete_inside_phase'
+            WorkerHealthy = $false
+        }
+    }
+    try {
+        $line = $Request.ReadTask.GetAwaiter().GetResult()
+        if ([string]::IsNullOrWhiteSpace($line)) {
+            throw 'empty response'
+        }
+        $raw = $line | ConvertFrom-Json
+        if ($raw.schema_version -ne 1 -or
+            $raw.kind -ne 'thendock.module_ownership_snapshot' -or
+            $null -eq $raw.PSObject.Properties['diagnostic_complete'] -or
+            $raw.diagnostic_complete -isnot [bool]) {
+            throw 'invalid snapshot'
+        }
+        $snapshot = [pscustomobject]@{
+            DiagnosticComplete = [bool]$raw.diagnostic_complete
+            SampleCount = [int]$raw.sample_count
+            ThreadStableKeys = @($raw.thread_stable_keys | ForEach-Object { [string]$_ })
+            HandleStableKeys = @($raw.handle_stable_keys | ForEach-Object { [string]$_ })
+            ThreadTransientKeys = @($raw.thread_transient_keys | ForEach-Object { [string]$_ })
+            HandleTransientKeys = @($raw.handle_transient_keys | ForEach-Object { [string]$_ })
+            SafeSummary = $raw.safe_summary
+            CompletedInsidePhaseWindow = $true
+        }
+        return [pscustomobject]@{
+            Snapshot = $snapshot
+            WorkerHealthy = $true
+        }
+    } catch {
+        return [pscustomobject]@{
+            Snapshot = New-UnavailableModuleOwnershipSnapshot `
+                -Reason 'diagnostic_output_invalid'
+            WorkerHealthy = $false
+        }
+    }
+}
+
+function Stop-ModuleOwnershipDiagnosticWorker {
+    param(
+        [AllowNull()][object]$Worker,
+        [switch]$NoWait
+    )
+    if ($null -eq $Worker) {
+        return
+    }
+    try { $Worker.Stdin.Close() } catch {}
+    if ($NoWait) {
+        if (-not $Worker.Process.HasExited) {
+            try { $Worker.Process.Kill() } catch {}
+        }
+    } elseif (-not $Worker.Process.WaitForExit(1000)) {
+        try { $Worker.Process.Kill() } catch {}
+    }
+    try { $Worker.Process.Dispose() } catch {}
+}
+
 function Get-ModuleOwnershipDiagnostic {
     param(
         [Parameter(Mandatory)][object[]]$PhaseSnapshots,
@@ -814,5 +1138,60 @@ function Get-ModuleStrictAggregateGate {
         recorded_phase_count = $recordedPhaseCount
         invalid_phase_modules = @($invalidPhaseModules)
         unreturned_modules = @($unreturned)
+    }
+}
+
+function New-ModuleLifecycleReport {
+    param(
+        [AllowEmptyCollection()][object[]]$ModuleReports = @(),
+        [Parameter(Mandatory)][bool]$Failed,
+        [Parameter(Mandatory)][ValidateRange(1, 2048)][int]$ExpectedPhaseCount,
+        [Parameter(Mandatory)][ValidateRange(1, 5)][int]$OwnershipDiagnosticSamples,
+        [Parameter(Mandatory)][ValidateRange(0, 1000)]
+        [int]$OwnershipDiagnosticIntervalMilliseconds
+    )
+
+    $aggregateGate = Get-ModuleStrictAggregateGate `
+        -ModuleReports @($ModuleReports) `
+        -Failed $Failed `
+        -ExpectedPhaseCount $ExpectedPhaseCount
+    return [ordered]@{
+        schema_version = 1
+        kind = 'thendock.module_lifecycle_measurement'
+        data_origin = 'automated_harness'
+        authorized_dedicated_environment = $true
+        status = $aggregateGate.status
+        strict_aggregate_gate = $aggregateGate
+        ownership_diagnostics = [ordered]@{
+            schema_version = 1
+            diagnostic_only = $true
+            can_override_strict_aggregate = $false
+            capture_mode = 'persistent_worker_concurrent_with_strict_phase'
+            worker_startup_outside_lifecycle_phases = $true
+            completion_waits_for_worker = $false
+            identity_samples_per_phase = $OwnershipDiagnosticSamples
+            identity_sample_interval_milliseconds =
+                $OwnershipDiagnosticIntervalMilliseconds
+            stable_identity_rule = 'present_in_every_diagnostic_sample_for_the_same_phase'
+            object_reference_note = 'DuplicateHandle briefly increments kernel object references only to map generic handle types; every temporary handle is closed before a snapshot returns, and object names or paths are never resolved.'
+            output_boundary = 'safe_generic_os_type_counts_only_no_pids_object_addresses_handle_values'
+        }
+        generated_at = [DateTimeOffset]::UtcNow.ToString('o')
+        process_attribution = [ordered]@{
+            included = 'product root process and descendant processes'
+            excluded_os_hosts = @('conhost.exe', 'OpenConsole.exe')
+            per_observation_field = 'excluded_os_host_processes'
+        }
+        modules = @($ModuleReports)
+        limitations = @(
+            'Each phase is measured by scripts/measure-windows-beta.ps1 and supplemented with thread, handle, listener and buffered-frame counters.'
+            'Windows console hosts (conhost.exe and OpenConsole.exe) are excluded from product resource attribution and listed per observation; thresholds are unchanged.'
+            'Unrelated modules are disabled while one module is measured; screen_capture retains only its required activity prerequisite.'
+            'The isolated measurement client reuses one loopback HTTP connection so its own connection churn is not attributed to the product process; return checks still apply zero tolerance.'
+            'Object-identity diagnostics run in a persistent sidecar process concurrently with each unchanged strict phase window and never wait for completion; missing diagnostics are unavailable and cannot override the strict aggregate gate.'
+            'Handle type mapping briefly duplicates handles into the sidecar and closes every copy before returning; no object name or path is queried or serialized.'
+            'A zero resident delta only describes the resident process; on-demand work must be exercised separately.'
+            'This script never grants consent and must only run on a separately authorized isolated Windows desktop.'
+        )
     }
 }
