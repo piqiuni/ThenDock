@@ -19,6 +19,8 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) "then-dock-module-selftest-$toke
 $capturedOutput = [Collections.Generic.List[string]]::new()
 $runningProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()
 $allCredentials = [Collections.Generic.List[string]]::new()
+$junctionParent = $null
+$junctionTargetRoot = $null
 
 function Assert-Test {
     param([bool]$Condition, [string]$Message)
@@ -312,6 +314,8 @@ try {
         'Read-ThendockSessionFromPipe',
         'Get-ThendockRuntimeHealth',
         'Get-ThendockReadyEndpoint',
+        'Resolve-ThendockIsolatedDataDirectory',
+        'Resolve-ThendockOutputDirectoryWithoutCreation',
         'PooledConnectionLifetime',
         'return checks still apply zero tolerance'
     )) {
@@ -325,6 +329,12 @@ try {
         'module lifecycle measurement still opens per-request health connections'
     Assert-Test (-not $measureSource.Contains('Invoke-RestMethod', [StringComparison]::Ordinal)) `
         'module lifecycle measurement contains an unauthenticated legacy HTTP probe'
+    Assert-Test (-not $measureSource.Contains(
+        'Resolve-SafeDirectoryPath', [StringComparison]::Ordinal
+    )) 'module lifecycle measurement lost non-creating output validation'
+    Assert-Test (-not $sessionMeasureSource.Contains(
+        'Resolve-SafeDirectoryPath', [StringComparison]::Ordinal
+    )) 'trusted session launcher still creates OutputDirectory before child validation'
     foreach ($header in @('Authorization', 'Origin', 'x-thendock-csrf')) {
         Assert-Test $helperSource.Contains($header, [StringComparison]::Ordinal) `
             "session HTTP client does not set the required $header header"
@@ -334,7 +344,9 @@ try {
         '.StandardInput.Write($SessionJson)',
         "'--session-stdin'",
         "windows-beta-common.ps1",
-        'measure-module-lifecycle.ps1'
+        'measure-module-lifecycle.ps1',
+        'Resolve-ThendockIsolatedDataDirectory',
+        'Resolve-ThendockOutputDirectoryWithoutCreation'
     )) {
         Assert-Test $sessionMeasureSource.Contains(
             $requiredSnippet, [StringComparison]::Ordinal
@@ -406,6 +418,15 @@ try {
 
     . $commonScript
     . $sessionHelper
+    $prospectiveOutput = Join-Path $scratch 'validated-without-creation'
+    $normalizedOutput = Resolve-ThendockOutputDirectoryWithoutCreation `
+        -Path $prospectiveOutput
+    Assert-Test ([StringComparer]::OrdinalIgnoreCase.Equals(
+        $normalizedOutput, [IO.Path]::GetFullPath($prospectiveOutput)
+    )) 'non-creating output validation changed the requested path'
+    Assert-Test (-not (Test-Path -LiteralPath $prospectiveOutput)) `
+        'non-creating output validation created the output directory'
+
     $syntheticProcesses = @(
         [pscustomobject]@{ Id = 10; ParentId = 1; Name = 'thendock.exe'; CreatedFileTime = 100L }
         [pscustomobject]@{ Id = 11; ParentId = 10; Name = 'conhost.exe'; CreatedFileTime = 110L }
@@ -511,7 +532,36 @@ try {
         'unknown:capture_status_unavailable') `
         'no-runtime probe fabricated a capture buffer value'
 
+    $moduleStateA = Get-ModuleStateText -Executable $ThendockExe -DataDirectory $dataA
     $moduleStateB = Get-ModuleStateText -Executable $ThendockExe -DataDirectory $dataB
+    $wrongPidOutput = Join-Path $scratch 'wrong-pid-output'
+    $wrongPidResult = Invoke-Measurement `
+        -Executable $ThendockExe -DataDirectory $dataA `
+        -OutputDirectory $wrongPidOutput `
+        -ProcessId $PID -ReadyFile $readyA `
+        -SessionJson $validA.Json
+    Assert-Test ($wrongPidResult.ExitCode -eq 2) `
+        'measurement accepted a root PID that is not the isolated ThenDock process'
+    Assert-Test ($wrongPidResult.Stderr.Contains(
+        'measurement_process_identity_invalid', [StringComparison]::Ordinal
+    )) 'wrong root PID did not return a fixed rejection reason'
+    Assert-Test (-not (Test-Path -LiteralPath $wrongPidOutput)) `
+        'wrong root PID rejection created output'
+
+    $wrongListenerOutput = Join-Path $scratch 'wrong-listener-output'
+    $wrongListenerResult = Invoke-Measurement `
+        -Executable $ThendockExe -DataDirectory $dataA `
+        -OutputDirectory $wrongListenerOutput `
+        -ProcessId $uiA.Process.Id -ReadyFile $readyB `
+        -SessionJson $validA.Json
+    Assert-Test ($wrongListenerResult.ExitCode -eq 2) `
+        'measurement accepted a listener owned by another isolated UI'
+    Assert-Test ($wrongListenerResult.Stderr.Contains(
+        'ready_listener_not_owned', [StringComparison]::Ordinal
+    )) 'wrong or unowned listener did not return a fixed rejection reason'
+    Assert-Test (-not (Test-Path -LiteralPath $wrongListenerOutput)) `
+        'wrong or unowned listener rejection created output'
+
     $invalidSessionSwitch = Invoke-Measurement `
         -Executable $ThendockExe -DataDirectory $dataB `
         -OutputDirectory (Join-Path $scratch 'invalid-switch-output') `
@@ -540,6 +590,9 @@ try {
     Assert-Test ($malformedResult.Stderr.Contains(
         'session_stdin_weak_credential', [StringComparison]::Ordinal
     )) 'malformed one-time session returned an unstable public reason'
+    Assert-Test (-not (Test-Path -LiteralPath (
+        Join-Path $scratch 'malformed-output'
+    ))) 'malformed one-time session created output'
 
     $wrongResult = Invoke-Measurement `
         -Executable $ThendockExe -DataDirectory $dataB `
@@ -551,6 +604,9 @@ try {
     Assert-Test ($wrongResult.Stderr.Contains(
         'runtime_readback_unauthorized', [StringComparison]::Ordinal
     )) 'wrong one-time session did not fail with the fixed unauthorized reason'
+    Assert-Test (-not (Test-Path -LiteralPath (
+        Join-Path $scratch 'wrong-output'
+    ))) 'wrong one-time session created output'
 
     $crossResult = Invoke-Measurement `
         -Executable $ThendockExe -DataDirectory $dataB `
@@ -562,6 +618,9 @@ try {
     Assert-Test ($crossResult.Stderr.Contains(
         'runtime_readback_unauthorized', [StringComparison]::Ordinal
     )) 'cross-instance session returned an unstable rejection reason'
+    Assert-Test (-not (Test-Path -LiteralPath (
+        Join-Path $scratch 'cross-output'
+    ))) 'cross-instance one-time session created output'
 
     $validResult = Invoke-Measurement `
         -Executable $ThendockExe -DataDirectory $dataB `
@@ -577,8 +636,11 @@ try {
         Join-Path $scratch 'valid-output'
     ))) 'no-runtime rejection wrote a measurement report before validation'
     Assert-Test ((Get-ModuleStateText -Executable $ThendockExe `
+        -DataDirectory $dataA) -eq $moduleStateA) `
+        'rejected requests changed instance A module configuration'
+    Assert-Test ((Get-ModuleStateText -Executable $ThendockExe `
         -DataDirectory $dataB) -eq $moduleStateB) `
-        'rejected or no-runtime requests changed encrypted module configuration'
+        'rejected or no-runtime requests changed instance B module configuration'
 
     $uiExpired = Start-NoRuntimeUi `
         -Executable $ThendockExe -DataDirectory $dataExpired `
@@ -596,6 +658,93 @@ try {
     Assert-Test ($expiredProbe.Stderr.Contains(
         'measurement_process_unavailable', [StringComparison]::Ordinal
     )) 'expired one-time session did not report its fixed stale-instance reason'
+    $expiredMeasureOutput = Join-Path $scratch 'expired-output'
+    $expiredMeasure = Invoke-Measurement `
+        -Executable $ThendockExe -DataDirectory $dataExpired `
+        -OutputDirectory $expiredMeasureOutput `
+        -ProcessId $expiredPid -ReadyFile $readyExpired `
+        -SessionJson $validA.Json
+    Assert-Test ($expiredMeasure.ExitCode -eq 2) `
+        'expired UI instance was accepted by the measurement entry'
+    Assert-Test ($expiredMeasure.Stderr.Contains(
+        'measurement_process_unavailable', [StringComparison]::Ordinal
+    )) 'expired measurement instance returned an unstable rejection reason'
+    Assert-Test (-not (Test-Path -LiteralPath $expiredMeasureOutput)) `
+        'expired UI rejection created output'
+
+    $junctionTargetRoot = Join-Path $repoRoot "tmp\module-measure-junction-$token"
+    $junctionData = Join-Path $junctionTargetRoot 'data'
+    [void][IO.Directory]::CreateDirectory($junctionData)
+    $outsideDataOutput = Join-Path $scratch 'outside-data-output'
+    $outsideDataResult = Invoke-Measurement `
+        -Executable $ThendockExe -DataDirectory $junctionData `
+        -OutputDirectory $outsideDataOutput `
+        -ProcessId $uiA.Process.Id -ReadyFile $readyA `
+        -SessionJson $validA.Json
+    Assert-Test ($outsideDataResult.ExitCode -eq 2) `
+        'measurement accepted a DataDir outside the Windows temp root'
+    Assert-Test ($outsideDataResult.Stderr.Contains(
+        'isolated_data_directory_outside_temp', [StringComparison]::Ordinal
+    )) 'outside DataDir did not return a fixed rejection reason'
+    Assert-Test (-not (Test-Path -LiteralPath $outsideDataOutput)) `
+        'outside DataDir rejection created output'
+
+    $junctionParent = Join-Path $scratch 'redirected-parent'
+    [void](New-Item -ItemType Junction -Path $junctionParent -Target $junctionTargetRoot)
+    $reparseData = Join-Path $junctionParent 'data'
+    $reparseOutput = Join-Path $scratch 'reparse-output'
+    $reparseResult = Invoke-Measurement `
+        -Executable $ThendockExe -DataDirectory $reparseData `
+        -OutputDirectory $reparseOutput `
+        -ProcessId $uiA.Process.Id -ReadyFile $readyA `
+        -SessionJson $validA.Json
+    Assert-Test ($reparseResult.ExitCode -eq 2) `
+        'measurement followed a temp-parent junction outside the isolated root'
+    Assert-Test ($reparseResult.Stderr.Contains(
+        'isolated_data_directory', [StringComparison]::Ordinal
+    )) 'reparse-point DataDir did not return a fixed rejection reason'
+    Assert-Test (-not (Test-Path -LiteralPath $reparseOutput)) `
+        'reparse-point DataDir rejection created output'
+
+    $reparseWrapperOutput = Join-Path $scratch 'reparse-wrapper-output'
+    $reparseWrapper = Start-RedirectedProcess `
+        -FileName $pwshPath `
+        -Arguments @(
+            '-NoProfile', '-NonInteractive', '-File', $sessionMeasureScript,
+            '-AuthorizedDedicatedEnvironment',
+            '-OutputDirectory', $reparseWrapperOutput,
+            '-ThendockExe', $ThendockExe,
+            '-DataDir', $reparseData
+        ) `
+        -StandardInput '' `
+        -TimeoutSeconds 20
+    Assert-Test ($reparseWrapper.ExitCode -eq 2) `
+        'trusted session launcher followed a temp-parent junction'
+    Assert-Test ($reparseWrapper.Stderr.Contains(
+        'isolated_data_directory', [StringComparison]::Ordinal
+    )) 'trusted session launcher did not return a fixed reparse rejection'
+    Assert-Test (-not (Test-Path -LiteralPath $reparseWrapperOutput)) `
+        'trusted session launcher created output before child validation'
+
+    Remove-Item -LiteralPath $junctionParent -Force
+    Assert-Test (-not (Test-Path -LiteralPath $junctionParent)) `
+        'synthetic junction cleanup failed'
+    $junctionParent = $null
+    $verifiedTargetParent = [IO.Path]::TrimEndingDirectorySeparator(
+        [IO.Path]::GetFullPath((Join-Path $repoRoot 'tmp'))
+    )
+    $verifiedTarget = [IO.Path]::TrimEndingDirectorySeparator(
+        [IO.Path]::GetFullPath($junctionTargetRoot)
+    )
+    if ([StringComparer]::OrdinalIgnoreCase.Equals(
+            (Split-Path -Parent $verifiedTarget), $verifiedTargetParent) -and
+        [IO.Path]::GetFileName($verifiedTarget) -eq "module-measure-junction-$token" -and
+        (Test-Path -LiteralPath $verifiedTarget)) {
+        Remove-Item -LiteralPath $verifiedTarget -Recurse -Force
+    }
+    $junctionTargetRoot = $null
+    Assert-Test (-not (Test-Path -LiteralPath $verifiedTarget)) `
+        'synthetic junction target cleanup failed'
 
     $closeClient = New-ThendockRuntimeHttpClient `
         -Session $validA -Origin $originA
@@ -652,6 +801,11 @@ try {
         wrong_session_exit = 3
         cross_instance_exit = 3
         expired_instance_exit = 2
+        wrong_root_pid_rejected = $true
+        wrong_listener_rejected = $true
+        data_directory_outside_temp_rejected = $true
+        data_directory_reparse_rejected = $true
+        launcher_prevalidation_output_created = $false
         module_configuration_side_effects = $false
         credential_leak_detected = $false
         os_host_attribution_excluded = @($attribution.ExcludedHostNames)
@@ -667,6 +821,30 @@ try {
         if (-not $process.HasExited) {
             try { $process.Kill() } catch {}
             [void]$process.WaitForExit(5000)
+        }
+    }
+    if ($null -ne $junctionParent -and
+        (Test-Path -LiteralPath $junctionParent)) {
+        try {
+            Remove-Item -LiteralPath $junctionParent -Force
+        } catch {}
+    }
+    if ($null -ne $junctionTargetRoot) {
+        $repoTempRoot = [IO.Path]::TrimEndingDirectorySeparator(
+            [IO.Path]::GetFullPath((Join-Path $repoRoot 'tmp'))
+        )
+        $junctionTarget = [IO.Path]::TrimEndingDirectorySeparator(
+            [IO.Path]::GetFullPath($junctionTargetRoot)
+        )
+        if ([StringComparer]::OrdinalIgnoreCase.Equals(
+                (Split-Path -Parent $junctionTarget), $repoTempRoot) -and
+            [IO.Path]::GetFileName($junctionTarget) -eq
+                "module-measure-junction-$token" -and
+            (Test-Path -LiteralPath $junctionTarget)) {
+            $targetItem = Get-Item -LiteralPath $junctionTarget -Force
+            if (($targetItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                Remove-Item -LiteralPath $junctionTarget -Recurse -Force
+            }
         }
     }
     $full = [IO.Path]::GetFullPath($scratch)

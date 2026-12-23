@@ -112,8 +112,10 @@ These tests use fake scheduler hooks and temporary encrypted data. They verify:
 - the PowerShell measurement entry has valid syntax, rejects unauthorized calls
   and invalid targets with exit code 2, requires an in-memory one-time session
   over a controlled stdin pipe, rejects malformed/wrong/cross-instance/expired
-  sessions without changing module configuration, and creates no output before
-  validation;
+  sessions plus wrong root PIDs and listeners owned by another instance without
+  changing module configuration, rejects temporary data paths whose parent chain
+  crosses a reparse point, and creates no output directory or file before
+  authentication, consent, ownership and running-runtime validation;
 - an isolated production `thendock.exe ui --no-runtime` rejects anonymous
   `/healthz` with `401 session_required`, accepts only its own current session,
   exposes runtime state through the authenticated readback, and its arguments,
@@ -132,7 +134,10 @@ never grants either permission itself. It generates a new bearer/CSRF pair in
 memory, starts the isolated `thendock.exe ui --session-stdin`, and hands the
 same session only through redirected stdin pipes to the UI and the measurement
 child. The launcher validates the ReadyFile loopback origin, executable path,
-and listener PID before use. It never puts credentials in arguments,
+and listener PID before use. Its DataDir must be an existing child of the
+Windows temp root with no reparse point in that path or its ancestors; output
+directory validation is non-creating and the child creates it only after all
+authentication, consent and running-runtime checks pass. It never puts credentials in arguments,
 environment variables, files, URLs, report fields, or captured output.
 
 ```powershell

@@ -315,27 +315,32 @@ if ($BaselineSeconds -lt $SampleIntervalSeconds -or $ActiveSeconds -lt $SampleIn
 
 try {
     $resolvedExe = [IO.Path]::GetFullPath($ThendockExe)
-    $resolvedData = [IO.Path]::GetFullPath($DataDir)
-    $tempRoot = [IO.Path]::TrimEndingDirectorySeparator(
-        [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-    ) + [IO.Path]::DirectorySeparatorChar
     if (-not (Test-Path -LiteralPath $resolvedExe -PathType Leaf) -or
         [IO.Path]::GetFileName($resolvedExe) -ine 'thendock.exe') {
-        Stop-Measurement 'ThendockExe must name the built thendock.exe' 2
+        Stop-Measurement 'measurement_executable_invalid' 2
     }
-    if (-not $resolvedData.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
-        Stop-Measurement 'DataDir must be a dedicated temporary directory for this measurement' 2
+    $resolvedData = Resolve-ThendockIsolatedDataDirectory -Path $DataDir
+    try {
+        $target = Get-Process -Id $ProcessId -ErrorAction Stop
+    } catch {
+        Stop-Measurement 'measurement_process_unavailable' 2
     }
-    $target = Get-Process -Id $ProcessId -ErrorAction Stop
     if ($null -eq $target.Path -or
         -not ([StringComparer]::OrdinalIgnoreCase.Equals(
             [IO.Path]::GetFullPath($target.Path), $resolvedExe))) {
-        Stop-Measurement 'ProcessId must be the isolated ThenDock process' 2
+        Stop-Measurement 'measurement_process_identity_invalid' 2
     }
+    $output = Resolve-ThendockOutputDirectoryWithoutCreation -Path $OutputDirectory
     $ThendockExe = $resolvedExe
     $DataDir = $resolvedData
 } catch {
-    [Console]::Error.WriteLine('error: measurement inputs failed safety validation.')
+    $explicitCode = $_.Exception.Data['exit_code']
+    $reason = if ($null -ne $explicitCode) {
+        $_.Exception.Message
+    } else {
+        'measurement_inputs_invalid'
+    }
+    [Console]::Error.WriteLine("error: $reason")
     exit 2
 }
 
@@ -401,9 +406,16 @@ try {
 }
 
 try {
-    $output = Resolve-SafeDirectoryPath -Path $OutputDirectory
+    $output = Resolve-ThendockOutputDirectoryWithoutCreation -Path $output
     $rawDirectory = Join-Path $output 'raw'
     [void][IO.Directory]::CreateDirectory($rawDirectory)
+    $validatedRaw = Resolve-ThendockOutputDirectoryWithoutCreation `
+        -Path $rawDirectory
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals(
+            $validatedRaw, $rawDirectory
+        )) {
+        Stop-Measurement 'output_directory_invalid' 2
+    }
 } catch {
     [Console]::Error.WriteLine('error: measurement output directory could not be created')
     Close-MeasurementSessionClient

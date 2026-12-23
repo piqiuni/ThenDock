@@ -198,18 +198,15 @@ $measurementExit = 3
 $token = [guid]::NewGuid().ToString('N')
 try {
     $resolvedExe = [IO.Path]::GetFullPath($ThendockExe)
-    $resolvedData = [IO.Path]::GetFullPath($DataDir)
     $tempRoot = [IO.Path]::TrimEndingDirectorySeparator(
         [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     ) + [IO.Path]::DirectorySeparatorChar
     if (-not (Test-Path -LiteralPath $resolvedExe -PathType Leaf) -or
         [IO.Path]::GetFileName($resolvedExe) -ine 'thendock.exe') {
-        Stop-IsolatedSession 'ThendockExe must name the built thendock.exe' 2
+        Stop-IsolatedSession 'measurement_executable_invalid' 2
     }
-    if (-not $resolvedData.StartsWith(
-            $tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
-        Stop-IsolatedSession 'DataDir must be a temporary isolated directory' 2
-    }
+    $resolvedData = Resolve-ThendockIsolatedDataDirectory -Path $DataDir
+    $output = Resolve-ThendockOutputDirectoryWithoutCreation -Path $OutputDirectory
     $scratch = Join-Path ([IO.Path]::GetTempPath()) (
         "then-dock-measurement-session-$token"
     )
@@ -229,7 +226,6 @@ try {
     $healthClient = New-ThendockRuntimeHttpClient `
         -Session $credential `
         -Origin $endpoint.Origin
-    $output = Resolve-SafeDirectoryPath -Path $OutputDirectory
     $measureScript = Join-Path $PSScriptRoot 'measure-module-lifecycle.ps1'
     $child = Start-MeasurementChild `
         -MeasureScript $measureScript `

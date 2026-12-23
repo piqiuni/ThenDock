@@ -165,6 +165,98 @@ function Get-ThendockLoopbackOrigin {
     return $trimmed
 }
 
+function Test-ThendockStrictChildPath {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Root
+    )
+    try {
+        $rootFull = [IO.Path]::TrimEndingDirectorySeparator(
+            [IO.Path]::GetFullPath($Root)
+        )
+        $pathFull = [IO.Path]::TrimEndingDirectorySeparator(
+            [IO.Path]::GetFullPath($Path)
+        )
+        $relative = [IO.Path]::GetRelativePath($rootFull, $pathFull)
+    } catch {
+        return $false
+    }
+    if ([string]::IsNullOrEmpty($relative) -or
+        $relative -eq '.' -or
+        [IO.Path]::IsPathRooted($relative)) {
+        return $false
+    }
+    return @($relative -split '[\\/]')[0] -ne '..'
+}
+
+function Resolve-ThendockOutputDirectoryWithoutCreation {
+    param([Parameter(Mandatory)][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Stop-ThendockRuntimeSession 'output_directory_invalid' 2
+    }
+    try {
+        $directory = [IO.Path]::GetFullPath($Path)
+        $probePath = Join-Path $directory '.then-dock-path-probe.json'
+        $resolvedProbe = Resolve-SafeOutputPath -Path $probePath
+        $resolvedDirectory = Split-Path -Parent $resolvedProbe
+    } catch {
+        Stop-ThendockRuntimeSession 'output_directory_invalid' 2
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedDirectory) -or
+        -not [StringComparer]::OrdinalIgnoreCase.Equals(
+            $resolvedDirectory, $directory
+        )) {
+        Stop-ThendockRuntimeSession 'output_directory_invalid' 2
+    }
+    return $resolvedDirectory
+}
+
+function Resolve-ThendockIsolatedDataDirectory {
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        $resolved = Resolve-ThendockOutputDirectoryWithoutCreation -Path $Path
+        $tempRoot = [IO.Path]::TrimEndingDirectorySeparator(
+            [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+        )
+    } catch {
+        Stop-ThendockRuntimeSession 'isolated_data_directory_invalid' 2
+    }
+    if (-not (Test-ThendockStrictChildPath -Path $resolved -Root $tempRoot)) {
+        Stop-ThendockRuntimeSession 'isolated_data_directory_outside_temp' 2
+    }
+    if (-not (Test-Path -LiteralPath $resolved -PathType Container)) {
+        Stop-ThendockRuntimeSession 'isolated_data_directory_missing' 2
+    }
+
+    # Walk through the dedicated temp root inclusive. Reparse points below or
+    # at that boundary could redirect reads and writes outside the fixture.
+    $cursor = $resolved
+    while ($true) {
+        try {
+            $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
+        } catch {
+            Stop-ThendockRuntimeSession 'isolated_data_directory_invalid' 2
+        }
+        if (-not $item.PSIsContainer -or
+            ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Stop-ThendockRuntimeSession 'isolated_data_directory_reparse_point' 2
+        }
+        if ([StringComparer]::OrdinalIgnoreCase.Equals($cursor, $tempRoot)) {
+            break
+        }
+        $parent = Split-Path -Parent $cursor
+        if ([string]::IsNullOrEmpty($parent) -or
+            [StringComparer]::OrdinalIgnoreCase.Equals($parent, $cursor) -or
+            (-not [StringComparer]::OrdinalIgnoreCase.Equals($parent, $tempRoot) -and
+                -not (Test-ThendockStrictChildPath -Path $parent -Root $tempRoot))) {
+            Stop-ThendockRuntimeSession 'isolated_data_directory_invalid' 2
+        }
+        $cursor = $parent
+    }
+    return $resolved
+}
+
 function Get-ThendockReadyEndpoint {
     param(
         [Parameter(Mandatory)][string]$ReadyFile,

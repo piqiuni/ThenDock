@@ -164,7 +164,9 @@ pwsh -NoProfile -File scripts/measure-module-lifecycle-session.ps1 `
 ```
 
 启动器校验显式授权、临时数据目录、可执行文件、回环 ReadyFile、根进程和监听端口
-归属；会话不进入参数、文件、URL、环境变量、报告或输出日志。下层
+归属。临时数据目录必须存在，且自身及到 Windows 临时根之间的父链不得经过重解析点；
+输出目录只做不创建的绝对路径校验，直到下层确认认证、记录同意和运行时均有效后才
+创建。会话不进入参数、文件、URL、环境变量、报告或输出日志。下层
 `scripts/measure-module-lifecycle.ps1` 必须带 `-SessionStdin`，从受控管道读取会话，
 再用带 Bearer、精确 Host/Origin 与 CSRF 头的持久连接读取运行时、生效模块和捕获
 缓冲字段。匿名、错误、过期及串实例请求必须失败且不产生配置副作用；关闭时优先调用
