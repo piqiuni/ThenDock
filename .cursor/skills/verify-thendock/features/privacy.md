@@ -60,6 +60,7 @@ in [PRIVACY_WINDOWS_ACCEPTANCE.md](../../../../docs/PRIVACY_WINDOWS_ACCEPTANCE.m
 Run with pwsh 7 from the checkout root:
 
 ```powershell
+pwsh -NoProfile -File scripts/test-privacy-acceptance-procedure.ps1
 pwsh -NoProfile -File scripts/verify-privacy-sentinel.ps1
 cargo test -p thendock-privacy --all-targets --locked
 cargo test -p thendock-activity --all-targets --locked
@@ -115,6 +116,15 @@ The focused tests verify:
 - The dedicated Playwright helper drives the actual DOM controls at desktop and
   mobile widths, checks refusal history visibility, and confirms grant, pause
   and resume never start a capture runtime in `--no-runtime` mode.
+- The controlled privacy acceptance launcher
+  (`scripts/start-privacy-acceptance-session.ps1`) replaces legacy bare `run`
+  instructions with an in-memory per-launch `--session-stdin` pipe session (no
+  credential parameters or exports), verifies anonymous `GET /healthz` returns
+  `401 session_required`, and keeps unauthorized live launches `BLOCKED` (exit
+  `4`). `scripts/test-privacy-acceptance-procedure.ps1` extracts and runs the
+  exact documented synthetic invocation, verifies negative stdin/auth/listener/
+  cleanup paths, and scans outputs for leaked credentials while leaving real
+  Windows lock-screen `BLOCKED`.
 - The standalone privacy journey now supplies its one-time bearer and CSRF
   tokens only through the UI child's stdin, sends them in memory with the exact
   loopback Host/Origin, and requires anonymous `/healthz` to return 401 before
@@ -131,6 +141,7 @@ The focused tests verify:
 | Controller resume guard, revoke and scheduler non-creation | `PASS` | Synthetic controller, fake clock and scheduler hooks |
 | Activity lock/pause/idle gaps and continuous switch metadata | `PASS` | Synthetic activity engine, clock and store |
 | Dual display, switch, unknown, lock, pause, mask-before-derivatives | `PASS` | Synthetic frames, encrypted blobs and in-memory metadata sink |
+| Synthetic privacy acceptance controlled-session procedure | `SYNTHETIC_PASS` | Extracts and executes the documented `scripts/start-privacy-acceptance-session.ps1 -NoRuntime -DriveSyntheticProcedure` invocation against isolated `thendock.exe`; validates `401 session_required`, pre-consent `403`, decline/history/grant/pause/resume, disabled-module & denied/paused restart persistence, manual-pause guard, negative stdin/auth/listener/authz guards, cleanup isolation, and zero credential leaks; real lock-screen remains `BLOCKED` |
 | Synthetic privacy sentinel and independent thumbnail readback | `PASS` | Production masking/capture/encrypted-blob/SQLite/search/OCR-index path in a fresh temporary store; fresh key/store reopen reads original plus thumbnail and public observation/evidence, protected search hits are zero, negative all-black thumbnail and in-memory-only paths fail; actual SQLite/blob/key/log outputs are scanned, paused/lock/unlock/disabled contexts create no output; production OCR worker and runtime log sink remain `BLOCKED` |
 | Existing pause/resume/OCR/search UI unit suites | `PASS` | Isolated UI server and synthetic stores |
 | Resource-governor recovery preserves a user-disabled module | `PASS` | Synthetic policy clock and signals |
