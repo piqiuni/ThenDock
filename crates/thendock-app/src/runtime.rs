@@ -26,9 +26,10 @@ use thendock_resource::{
     ModuleAvailability, ModuleStateSnapshot, ModuleStateSource, ResourceModule, ResourcePolicy,
 };
 use thendock_ui::{
-    OcrStatusProvider, ThemePreference, TrayControl, UiHealthProvider, UiLifecycle,
-    UiModuleProvider, UiResourceStats, UiRuntimeResourceStats, UiServer, UiServerConfig,
-    UiServerOptions, UiService, UiSessionSecret, UiSettingsStore, WindowClosePolicy,
+    OcrStatusProvider, QuickSearchController, ThemePreference, TrayControl, UiHealthProvider,
+    UiLifecycle, UiModuleProvider, UiResourceStats, UiRuntimeResourceStats, UiServer,
+    UiServerConfig, UiServerOptions, UiService, UiSessionSecret, UiSettingsStore, UiShellCommand,
+    UiShellHost, WindowClosePolicy,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -44,6 +45,7 @@ use crate::grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 use crate::keyring;
 use crate::modules::ModuleController;
 use crate::ocr::{production_ocr_engine, ProductionOcrService};
+use crate::quick_search::register_quick_search_hotkey;
 use crate::runtime_support::{
     build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
 };
@@ -891,16 +893,35 @@ impl AppRuntime {
         }
 
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let ui_entry: Arc<dyn TrayUiEntry> = Arc::new(ScheduledUiEntry {
+        let ui_entry = Arc::new(ScheduledUiEntry {
             host: session_host.clone(),
             handle: tokio::runtime::Handle::current(),
         });
-        let host = driver.make_host(ui_entry, shutdown_tx.clone());
+        let host = driver.make_host(
+            ui_entry.clone() as Arc<dyn TrayUiEntry>,
+            shutdown_tx.clone(),
+        );
         let controller = Arc::new(NativeTrayController::new(
             tray_control,
             host,
             DEFAULT_TIMED_PAUSE,
         ));
+        let quick_search = Arc::new(QuickSearchController::new(
+            ui_entry.clone() as Arc<dyn UiShellHost>
+        ));
+        let _hotkey_registration = match driver.hotkey_registrar() {
+            Some(registrar) => match register_quick_search_hotkey(registrar.as_ref(), quick_search)
+            {
+                Ok(registration) => Some(registration),
+                Err(error) => {
+                    let _ = self.runtime_scheduler.stop();
+                    guard.disarm();
+                    let _ = self.application.shutdown();
+                    bail!("failed to register quick-search hotkey: {error}");
+                }
+            },
+            None => None,
+        };
         let tray_session = match driver.spawn(controller, shutdown_tx.clone()) {
             Ok(session) => session,
             Err(error) => {
@@ -1079,6 +1100,19 @@ impl TrayUiEntry for ScheduledUiEntry {
         response
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| CoreError::Unavailable("ui_session_open_timed_out".into()))?
+    }
+}
+
+impl UiShellHost for ScheduledUiEntry {
+    fn dispatch(&self, command: UiShellCommand) -> CoreResult<()> {
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        let host = self.host.clone();
+        self.handle.spawn(async move {
+            let _ = reply.send(host.dispatch(command).await);
+        });
+        response
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| CoreError::Unavailable("ui_shell_command_timeout".into()))?
     }
 }
 
@@ -1305,6 +1339,9 @@ mod tests {
     };
     use thendock_mcp::GrantStore;
     use thendock_resource::ResourceSignals;
+    use thendock_ui::{
+        GlobalHotkey, GlobalHotkeyRegistrar, HotkeyCallback, HotkeyError, HotkeyRegistration,
+    };
 
     use crate::scheduler::{
         ActivityFactory, CaptureContextProvider, CaptureFactory, RuntimeSchedulerConfig,
@@ -1503,6 +1540,7 @@ mod tests {
     struct ScriptedTrayDriver {
         host: Arc<ScriptedTrayHost>,
         commands: Vec<NativeTrayCommand>,
+        registrar: Option<Arc<RecordingHotkeyRegistrar>>,
     }
 
     impl TrayDriver for ScriptedTrayDriver {
@@ -1538,6 +1576,61 @@ mod tests {
                 Ok(())
             });
             Ok(Box::new(ScriptedTraySession { join }))
+        }
+
+        fn hotkey_registrar(&self) -> Option<Arc<dyn GlobalHotkeyRegistrar>> {
+            self.registrar
+                .clone()
+                .map(|registrar| registrar as Arc<dyn GlobalHotkeyRegistrar>)
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingHotkeyRegistrar {
+        registered: Mutex<Vec<GlobalHotkey>>,
+        callback: Mutex<Option<HotkeyCallback>>,
+        unregistered: Arc<AtomicUsize>,
+    }
+
+    struct RecordingHotkeyRegistration {
+        unregistered: Arc<AtomicUsize>,
+        active: AtomicBool,
+    }
+
+    impl HotkeyRegistration for RecordingHotkeyRegistration {
+        fn unregister(&self) -> Result<(), HotkeyError> {
+            if self.active.swap(false, Ordering::SeqCst) {
+                self.unregistered.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+
+        fn is_active(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for RecordingHotkeyRegistration {
+        fn drop(&mut self) {
+            let _ = self.unregister();
+        }
+    }
+
+    impl GlobalHotkeyRegistrar for RecordingHotkeyRegistrar {
+        fn register(
+            &self,
+            hotkey: GlobalHotkey,
+            callback: HotkeyCallback,
+        ) -> Result<Box<dyn HotkeyRegistration>, HotkeyError> {
+            self.registered
+                .lock()
+                .expect("registered lock")
+                .push(hotkey);
+            *self.callback.lock().expect("callback lock") = Some(callback);
+            Ok(Box::new(RecordingHotkeyRegistration {
+                unregistered: Arc::clone(&self.unregistered),
+                active: AtomicBool::new(true),
+            }))
         }
     }
 
@@ -1626,6 +1719,7 @@ mod tests {
                 NativeTrayCommand::Open,
                 NativeTrayCommand::Exit,
             ],
+            registrar: None,
         };
         Arc::new(runtime)
             .serve_native_tray_with_driver(
@@ -1673,6 +1767,46 @@ mod tests {
             std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err(),
             "native tray exit must release the UI listener"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_tray_registers_and_unregisters_the_global_quick_search_hotkey() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (runtime, _) = test_runtime(&temp);
+        let host = Arc::new(ScriptedTrayHost::default());
+        let ui_state = Arc::new(ScriptedUiState::default());
+        let registrar = Arc::new(RecordingHotkeyRegistrar::default());
+        let driver = ScriptedTrayDriver {
+            host: host.clone(),
+            commands: vec![NativeTrayCommand::Exit],
+            registrar: Some(registrar.clone()),
+        };
+        Arc::new(runtime)
+            .serve_native_tray_with_driver(
+                UiRunRequest {
+                    bind: "127.0.0.1:0".parse().expect("loopback"),
+                    ui_agent_id: "local-user".to_owned(),
+                    requested_theme: None,
+                    ready_file: None,
+                    options: UiRunOptions {
+                        duration: None,
+                        runtime_enabled: true,
+                        json_status: false,
+                        diagnostic_browser: false,
+                    },
+                },
+                &driver,
+                Arc::new(ScriptedUiLauncher { state: ui_state }),
+            )
+            .await
+            .expect("scripted native tray with quick-search hotkey");
+
+        assert_eq!(
+            *registrar.registered.lock().expect("registered lock"),
+            vec![GlobalHotkey::quick_search()]
+        );
+        assert!(registrar.callback.lock().expect("callback lock").is_some());
+        assert_eq!(registrar.unregistered.load(Ordering::SeqCst), 1);
     }
 
     #[test]

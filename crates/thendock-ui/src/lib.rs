@@ -17,7 +17,10 @@ pub mod settings;
 pub mod shell;
 pub mod timeline;
 
-pub use assets::{APP_JS, INDEX_HTML, STYLES_CSS};
+pub use assets::{
+    APP_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML, QUICK_SEARCH_JS,
+    SHELL_BRIDGE_JS, STYLES_CSS,
+};
 pub use demo::{MemoryBlobStore, MemoryContextStore};
 pub use hotkey::{
     platform_hotkey_registrar, GlobalHotkey, GlobalHotkeyRegistrar, HotkeyCallback, HotkeyError,
@@ -38,7 +41,7 @@ pub use server::{
     canonical_evidence_path, EvidenceDetail, SessionSnapshot, UiHealthProvider, UiServer,
     UiServerConfig, UiServerError, UiServerOptions, UiService,
 };
-pub use session::{UiSessionLaunch, UiSessionSecret};
+pub use session::{UiPresentation, UiSessionLaunch, UiSessionSecret};
 pub use settings::UiSettingsStore;
 pub use shell::{
     QuickSearchActivation, QuickSearchController, QuickSearchTarget, UiShellCommand, UiShellHost,

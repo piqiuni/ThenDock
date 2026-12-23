@@ -9,7 +9,9 @@ use thendock_privacy::{
     EncryptedRecordingConsentStore, RecordingConsentState as StoredConsentState,
     RecordingController,
 };
-use thendock_ui::{RecordingConsentState, TrayControl};
+use thendock_ui::{
+    platform_hotkey_registrar, GlobalHotkeyRegistrar, RecordingConsentState, TrayControl,
+};
 use tokio::sync::watch;
 
 pub(crate) const DEFAULT_TIMED_PAUSE: Duration = Duration::from_secs(15 * 60);
@@ -120,6 +122,10 @@ pub(crate) trait TrayDriver: Send + Sync {
         controller: Arc<NativeTrayController>,
         shutdown: watch::Sender<bool>,
     ) -> Result<Box<dyn TraySession>, String>;
+
+    fn hotkey_registrar(&self) -> Option<Arc<dyn GlobalHotkeyRegistrar>> {
+        None
+    }
 }
 
 pub(crate) trait TrayUiEntry: Send + Sync {
@@ -326,6 +332,10 @@ impl TrayDriver for NativeTrayDriver {
         Ok(Box::new(platform::NativeTrayHandle::spawn(
             controller, shutdown,
         )?))
+    }
+
+    fn hotkey_registrar(&self) -> Option<Arc<dyn GlobalHotkeyRegistrar>> {
+        Some(platform_hotkey_registrar())
     }
 }
 
