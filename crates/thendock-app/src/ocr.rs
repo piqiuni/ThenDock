@@ -1401,6 +1401,16 @@ mod tests {
     use thendock_capture::EvidenceSink;
     use thendock_core::{ContextStore, DeleteFilter, SearchQuery, VisualEvidence};
 
+    // Production OCR tests spawn local workers with tight convergence bounds;
+    // serialize them so unrelated tests cannot starve worker scheduling.
+    static OCR_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial_ocr_test() -> std::sync::MutexGuard<'static, ()> {
+        OCR_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     struct FakeOcrEngine {
         delay_nanos: AtomicU64,
         calls: AtomicUsize,
@@ -1572,6 +1582,7 @@ mod tests {
 
     #[test]
     fn production_ocr_does_not_treat_prefilled_text_as_recognition_and_clear_restores_it() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(80)));
         let service = service(&runtime, engine.clone(), Duration::from_millis(0));
@@ -1650,6 +1661,7 @@ mod tests {
 
     #[test]
     fn enabled_empty_ocr_wakes_for_new_captured_evidence_without_restart() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(5)));
         let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
@@ -1701,6 +1713,7 @@ mod tests {
 
     #[test]
     fn dropping_enabled_service_releases_idle_worker_and_engine() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(5)));
         let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
@@ -1723,6 +1736,7 @@ mod tests {
 
     #[test]
     fn disabled_ocr_does_not_enqueue_new_capture_and_reenable_catches_up() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(5)));
         let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
@@ -1789,6 +1803,7 @@ mod tests {
 
     #[test]
     fn concurrent_enable_and_capture_enqueues_the_new_evidence_exactly_once() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(20)));
         let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
@@ -1843,6 +1858,7 @@ mod tests {
 
     #[test]
     fn progress_cancel_and_restart_resume_only_remaining_ocr_items() {
+        let _serial = serial_ocr_test();
         let (temp, config, runtime) = fixture();
         let now = chrono::Utc::now();
         seed_evidence(&runtime, "ocr-new", now, None);
@@ -1909,6 +1925,7 @@ mod tests {
 
     #[test]
     fn external_module_disable_cancels_inflight_ocr_and_releases_worker_and_engine() {
+        let _serial = serial_ocr_test();
         let (_temp, config, runtime) = fixture();
         seed_evidence(&runtime, "ocr-blocked", chrono::Utc::now(), None);
         let engine = Arc::new(FakeOcrEngine::new(Duration::from_secs(30)));
@@ -1983,6 +2000,7 @@ mod tests {
 
     #[test]
     fn manual_delete_and_retention_cascade_remove_ocr_text_index_and_eligibility() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         let now = chrono::Utc::now();
         let recent = seed_evidence(&runtime, "ocr-recent", now, None);
@@ -2057,6 +2075,7 @@ mod tests {
 
     #[test]
     fn imported_or_unmasked_evidence_is_never_admitted_to_production_ocr() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         let now = chrono::Utc::now();
         runtime
@@ -2094,6 +2113,7 @@ mod tests {
 
     #[test]
     fn tampered_ocr_provenance_fails_closed_before_recognition() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         seed_evidence(&runtime, "ocr-tampered", chrono::Utc::now(), None);
         let connection =
@@ -2125,6 +2145,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn runtime_module_observer_enables_persisted_ocr_without_an_http_request() {
+        let _serial = serial_ocr_test();
         let (_temp, _config, runtime) = fixture();
         seed_evidence_bytes(
             &runtime,
@@ -2166,6 +2187,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn production_runtime_replaces_disabled_ocr_placeholder_with_local_system_ocr() {
+        let _serial = serial_ocr_test();
         let (_temp, config, runtime) = fixture();
         let installed = windows_ocr::installed_language_tags().expect("installed OCR languages");
         let has_english = installed
@@ -2308,6 +2330,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_ocr_reads_synthetic_english_and_chinese_images_locally() {
+        let _serial = serial_ocr_test();
         let english = include_bytes!("../tests/fixtures/ocr-english.png");
         let chinese = include_bytes!("../tests/fixtures/ocr-chinese.png");
         let (_temp, cancellation) = enabled_cancellation();
