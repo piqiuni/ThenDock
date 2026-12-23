@@ -133,8 +133,9 @@ aggregate `report.md` is generated from the same data.
 
 The CI profile currently runs `search` (deterministic UTC text smoke),
 `local-date` (Asia/Shanghai default/reset plus UTC boundary), `timeline-search`
-(granularity, filters, cross-day records, real synthetic PNG selection,
-intentional missing-image isolation and independent CLI readback), `settings`
+(granularity, filters, cross-day records, dense same-lane collision layout,
+cancelled/out-of-order query responses, safe gap rendering, real synthetic PNG
+selection, intentional missing-image isolation and independent CLI readback), `settings`
 (application theme, graceful close, new-port and abnormal recovery) and
 `settings-empty` (fresh-directory close/restart). `Quick` remains the short
 `search` profile; `native-shell` proves the read-only native session bridge,
