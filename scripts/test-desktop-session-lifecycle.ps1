@@ -643,6 +643,50 @@ Start-Sleep -Seconds 45
     Assert-Test ($mainSource.Contains('cross_app_foreground_not_verified', [StringComparison]::Ordinal)) `
         'verify-desktop-session-lifecycle.ps1 must still enforce external foreground check for hotkey_open'
 
+    foreach ($snippet in @(
+        'Initialize-IsolatedTrayGrant',
+        "'grant'",
+        "'--bootstrap-admin'",
+        "'--agent-id', 'verify'",
+        "'manage,search_metadata'"
+    )) {
+        Assert-Test ($mainSource.Contains($snippet, [StringComparison]::Ordinal)) `
+            "verify-desktop-session-lifecycle.ps1 missing isolated grant bootstrap: $snippet"
+    }
+    Assert-Test (-not $mainSource.Contains('consent --grant', [StringComparison]::Ordinal) -and
+        -not $mainSource.Contains("'consent'", [StringComparison]::Ordinal)) `
+        'verify-desktop-session-lifecycle.ps1 must keep recording consent undecided'
+
+    $zombieChild = Start-Process -FilePath (Get-Process -Id $PID).Path `
+        -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') `
+        -WindowStyle Hidden -PassThru
+    try {
+        $zombieIdentity = Get-DesktopRootIdentity -ProcessId $zombieChild.Id
+        if ([string]::IsNullOrEmpty($zombieIdentity)) {
+            # If the child exited before creation time could be queried, test with a brief sleep.
+            $zombieChild.Dispose()
+            $zombieChild = Start-Process -FilePath (Get-Process -Id $PID).Path `
+                -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Milliseconds 600') `
+                -WindowStyle Hidden -PassThru
+            $zombieIdentity = Get-DesktopRootIdentity -ProcessId $zombieChild.Id
+        }
+        Assert-Test (-not [string]::IsNullOrEmpty($zombieIdentity)) `
+            'failed to capture identity of short-lived zombie child'
+        Assert-Test ($zombieChild.WaitForExit(10000)) `
+            'short-lived zombie child did not exit'
+        $zombieStop = Stop-DesktopOwnedIdentities -Identities @($zombieIdentity) -Force
+        Assert-Test ($zombieStop.already_gone -eq 1 -and $zombieStop.stopped -eq 0) `
+            "zombie handle was not treated as already_exited (already_gone=$($zombieStop.already_gone) stopped=$($zombieStop.stopped))"
+    } finally {
+        if ($null -ne $zombieChild) {
+            if (-not $zombieChild.HasExited) {
+                try { $zombieChild.Kill($true) } catch {}
+                [void]$zombieChild.WaitForExit(5000)
+            }
+            $zombieChild.Dispose()
+        }
+    }
+
     $result = [ordered]@{
         schema_version = 1
         kind = 'thendock.desktop_session_lifecycle_selftest'

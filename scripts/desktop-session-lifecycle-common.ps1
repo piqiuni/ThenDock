@@ -92,6 +92,9 @@ public static class ThenDockDesktopLifecycleNative
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
 
@@ -131,6 +134,8 @@ public static class ThenDockDesktopLifecycleNative
     private const uint TH32CS_SNAPPROCESS = 0x00000002;
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const uint PROCESS_TERMINATE = 0x0001;
+    private const uint SYNCHRONIZE = 0x00100000;
+    private const uint WAIT_OBJECT_0 = 0x00000000;
     private const int GWL_EXSTYLE = -20;
     private const uint GW_OWNER = 4;
     private const long WS_EX_TOOLWINDOW = 0x00000080;
@@ -224,7 +229,7 @@ public static class ThenDockDesktopLifecycleNative
             };
         }
         IntPtr process = OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
             false,
             unchecked((uint)processId));
         if (process == IntPtr.Zero)
@@ -261,6 +266,14 @@ public static class ThenDockDesktopLifecycleNative
                 {
                     Terminated = false,
                     Outcome = "identity_mismatch"
+                };
+            }
+            if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+            {
+                return new ThenDockDesktopLifecycleTermination
+                {
+                    Terminated = false,
+                    Outcome = "already_exited"
                 };
             }
             if (!TerminateProcess(process, 1))
@@ -1109,7 +1122,7 @@ function Stop-DesktopOwnedIdentity {
         $CreatedFileTime
     )
     if ($result.Outcome -in @(
-        'terminated', 'process_not_found', 'identity_mismatch'
+        'terminated', 'already_exited', 'process_not_found', 'identity_mismatch'
     )) {
         return $result
     }
@@ -1139,6 +1152,7 @@ function Stop-DesktopOwnedIdentities {
             -CreatedFileTime ([long]$match.Groups[2].Value)
         switch ($result.Outcome) {
             'terminated' { $summary.stopped++ }
+            'already_exited' { $summary.already_gone++ }
             'process_not_found' { $summary.already_gone++ }
             'identity_mismatch' { $summary.identity_mismatches_rejected++ }
             default { throw 'unexpected_identity_bound_process_stop_outcome' }
