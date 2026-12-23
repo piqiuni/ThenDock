@@ -26,7 +26,7 @@ function Assert-NoSensitiveText {
     param([string]$Text, [string]$Label)
     foreach ($field in @(
         '"window_title"', '"command_line"', '"bearer"', '"csrf"',
-        '"executable_path"', '"profile_directory"', '"process_id"'
+        '"executable_path"', '"profile_directory"', '"process_id"', '"title"'
     )) {
         Assert-Test ($Text.IndexOf($field, [StringComparison]::OrdinalIgnoreCase) -lt 0) `
             "$Label contains forbidden field $field"
@@ -184,6 +184,49 @@ try {
             -ExpectTrayRoot $true -ColdBaseline $cold.Report
     ) 'missing_metric:process_identities'
 
+    $emptyGpu = Get-DesktopGpuMemoryFromDataset `
+        -Rows @() -ProcessIds @(101) -DatasetAvailable
+    Assert-Test (
+        $emptyGpu.status -eq 'unknown:gpu_process_memory_dataset_empty' -and
+        $null -eq $emptyGpu.dedicated_vram_mb
+    ) 'empty GPU counter dataset must be unknown, not measured zero'
+    $emptyGpuObservation = New-Snapshot -VramStatus $emptyGpu.status
+    $emptyGpuObservation.Report.dedicated_vram_mb = $null
+    $emptyGpuObservation.Report.shared_gpu_memory_mb = $null
+    Assert-FailureCode @(
+        Get-DesktopClosedFailures -Observation $emptyGpuObservation `
+            -ExpectTrayRoot $true -ColdBaseline $cold.Report
+    ) 'missing_metric:dedicated_vram'
+
+    $noOwnedGpu = Get-DesktopGpuMemoryFromDataset -Rows @() -ProcessIds @()
+    Assert-Test (
+        $noOwnedGpu.status -eq 'not_applicable:no_owned_processes' -and
+        $noOwnedGpu.dedicated_vram_mb -eq 0.0
+    ) 'no-owned-process GPU zero must be explicitly labeled'
+    $noOwned = New-Snapshot `
+        -TrayAlive $false -OwnedProcesses 0 -MemoryMb 0.0 -HandleCount 0 `
+        -VramMb 0.0 -VramStatus 'not_applicable:no_owned_processes'
+    $noOwnedFailures = @(
+        Get-DesktopClosedFailures -Observation $noOwned `
+            -ExpectTrayRoot $false -ColdBaseline $cold.Report
+    )
+    Assert-Test ($noOwnedFailures.Count -eq 0) `
+        'explicit no-owned-process GPU zero was rejected'
+
+    $nonMatchingGpu = Get-DesktopGpuMemoryFromDataset `
+        -Rows @([pscustomobject]@{
+            Name = 'pid_999_luid_0x0_0x0_phys_0_eng_0_engtype_3D'
+            DedicatedUsage = 4096
+            SharedUsage = 4096
+        }) `
+        -ProcessIds @(101) `
+        -DatasetAvailable
+    Assert-Test (
+        $nonMatchingGpu.status -eq 'measured' -and
+        $nonMatchingGpu.dedicated_vram_mb -eq 0.0 -and
+        $nonMatchingGpu.shared_gpu_memory_mb -eq 0.0
+    ) 'present GPU dataset with no matching row must remain measured zero'
+
     $openGood = New-Snapshot `
         -OwnedProcesses 4 -UiProcesses 1 -WebviewProcesses 2 -MainWindows 1 `
         -Listeners 1 -Profiles 1 -MemoryMb 140.0 -UiIdentities @('101:2')
@@ -192,6 +235,12 @@ try {
             -ExpectedMainWindows 1 -ExpectedQuickSearchWindows 0 -RequireWebView2
     )
     Assert-Test ($openGoodFailures.Count -eq 0) 'valid open observation was rejected'
+    $serializedProbe = [ordered]@{
+        before = $cold.Report
+        opened = $openGood.Report
+        closed = $cold.Report
+    } | ConvertTo-Json -Depth 16
+    Assert-NoSensitiveText -Text $serializedProbe -Label 'sanitized lifecycle snapshots'
     $missingWebview = New-Snapshot `
         -OwnedProcesses 2 -UiProcesses 1 -WebviewProcesses 0 -MainWindows 1 `
         -Listeners 1 -Profiles 1 -UiIdentities @('101:2')
@@ -265,6 +314,16 @@ Start-Sleep -Seconds 45
     foreach ($identity in $beforeCrash.Identities) {
         $syntheticIdentities.Add($identity)
     }
+    $identityParts = $rootIdentity.Split(':', 2)
+    $rejectedStop = Stop-DesktopOwnedIdentity `
+        -ProcessId $root.Id `
+        -CreatedFileTime ([long]$identityParts[1] + 1L)
+    Start-Sleep -Milliseconds 250
+    Assert-Test (
+        $rejectedStop.Outcome -eq 'identity_mismatch' -and
+        -not $rejectedStop.Terminated -and
+        -not $root.HasExited
+    ) 'identity reuse was not rejected before termination'
     [void](Stop-DesktopOwnedIdentities -Identities @($rootIdentity) -Force)
     Start-Sleep -Milliseconds 500
     $afterCrash = Get-DesktopOwnedProcessSet `
@@ -357,8 +416,14 @@ Start-Sleep -Seconds 45
             'temporary_profile', 'memory_budget', 'dedicated_vram'
         )
         missing_metric_rejected = $true
+        empty_gpu_dataset_rejected = $true
+        no_owned_process_gpu_zero_labeled = $true
+        present_gpu_dataset_no_match_measured_zero = $true
         non_loopback_rejected = $true
         wrong_exit_rejected = $true
+        identity_reuse_rejected_before_termination = $true
+        cleanup_limited_to_explicit_identity = $true
+        raw_window_titles_not_serialized = $true
         known_orphan_detectable_after_parent_crash = $true
         bounded_profile_cleanup = $true
         unauthorized_exit_code = $blockedExit

@@ -79,12 +79,22 @@ non-loopback listener, a missing WebView2 child, a wrong process exit, more than
 200 MB private working set, failure to return near-zero dedicated VRAM, or any
 residual window/process/listener/temporary profile fails the report. Cleanup can
 remove only identities and temporary profile directories observed as belonging
-to this run; it never kills by process name.
+to this run; it never kills by process name or PID alone. Each termination opens
+one Win32 process handle, verifies its creation time against the expected
+identity on that handle, and only then calls `TerminateProcess` on that same
+handle. A reused PID is rejected without affecting the unrelated process.
 
 For a reproducible binary verdict, the dedicated-VRAM gate treats at most 1 MiB
 absolute and at most 1 MiB above the cold tray baseline as near zero. The report
 also keeps exact per-phase values and does not turn an unavailable GPU counter
-into zero.
+into zero. When any owned process exists, an empty `GPUProcessMemory` counter
+result is `unknown` and fails. A present counter dataset with no row for an
+owned PID is a measured zero; the no-owned-process case is separately labeled
+`not_applicable:no_owned_processes`.
+
+Raw window titles and window handles are used only in memory for fixed-role
+classification and close targeting. Serialized observations contain role counts
+only; no title text or handle value is written to the report.
 
 Static review of the current production `UiProcessChildLauncher` found that it
 does not assign the UI child tree to a Job Object. A tray-host crash can

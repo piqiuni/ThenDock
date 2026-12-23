@@ -33,6 +33,12 @@ public sealed class ThenDockDesktopLifecycleWindowRow
     public string Title;
 }
 
+public sealed class ThenDockDesktopLifecycleTermination
+{
+    public bool Terminated;
+    public string Outcome;
+}
+
 public static class ThenDockDesktopLifecycleNative
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -83,6 +89,9 @@ public static class ThenDockDesktopLifecycleNative
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
 
@@ -118,6 +127,7 @@ public static class ThenDockDesktopLifecycleNative
 
     private const uint TH32CS_SNAPPROCESS = 0x00000002;
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint PROCESS_TERMINATE = 0x0001;
     private const int GWL_EXSTYLE = -20;
     private const uint GW_OWNER = 4;
     private const long WS_EX_TOOLWINDOW = 0x00000080;
@@ -196,6 +206,78 @@ public static class ThenDockDesktopLifecycleNative
             CloseHandle(snapshot);
         }
         return rows.ToArray();
+    }
+
+    public static ThenDockDesktopLifecycleTermination TerminateProcessByIdentity(
+        int processId,
+        long expectedCreationFileTime)
+    {
+        if (processId <= 0 || expectedCreationFileTime <= 0)
+        {
+            return new ThenDockDesktopLifecycleTermination
+            {
+                Terminated = false,
+                Outcome = "invalid_identity"
+            };
+        }
+        IntPtr process = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            unchecked((uint)processId));
+        if (process == IntPtr.Zero)
+        {
+            int error = Marshal.GetLastWin32Error();
+            string outcome = error == 87
+                ? "process_not_found"
+                : (error == 5 ? "access_denied" : "open_failed");
+            return new ThenDockDesktopLifecycleTermination
+            {
+                Terminated = false,
+                Outcome = outcome
+            };
+        }
+        try
+        {
+            FILETIME creation;
+            FILETIME exit;
+            FILETIME kernel;
+            FILETIME user;
+            if (!GetProcessTimes(process, out creation, out exit, out kernel, out user))
+            {
+                return new ThenDockDesktopLifecycleTermination
+                {
+                    Terminated = false,
+                    Outcome = "identity_unavailable"
+                };
+            }
+            long actualCreation =
+                ((long)creation.High << 32) | (long)creation.Low;
+            if (actualCreation != expectedCreationFileTime)
+            {
+                return new ThenDockDesktopLifecycleTermination
+                {
+                    Terminated = false,
+                    Outcome = "identity_mismatch"
+                };
+            }
+            if (!TerminateProcess(process, 1))
+            {
+                return new ThenDockDesktopLifecycleTermination
+                {
+                    Terminated = false,
+                    Outcome = "terminate_failed"
+                };
+            }
+            return new ThenDockDesktopLifecycleTermination
+            {
+                Terminated = true,
+                Outcome = "terminated"
+            };
+        }
+        finally
+        {
+            CloseHandle(process);
+        }
     }
 
     private static string WindowClassName(IntPtr hwnd)
@@ -402,6 +484,52 @@ function Get-DesktopTemporaryProfileNameSet {
     return @($names | Sort-Object)
 }
 
+function Get-DesktopGpuMemoryFromDataset {
+    param(
+        [AllowEmptyCollection()][object[]]$Rows = @(),
+        [AllowEmptyCollection()][int[]]$ProcessIds = @(),
+        [switch]$DatasetAvailable
+    )
+
+    if ($ProcessIds.Count -eq 0) {
+        return [ordered]@{
+            dedicated_vram_mb = 0.0
+            shared_gpu_memory_mb = 0.0
+            status = 'not_applicable:no_owned_processes'
+        }
+    }
+    if (-not $DatasetAvailable) {
+        return [ordered]@{
+            dedicated_vram_mb = $null
+            shared_gpu_memory_mb = $null
+            status = 'unknown:gpu_process_memory_unavailable'
+        }
+    }
+    if (@($Rows).Count -eq 0) {
+        return [ordered]@{
+            dedicated_vram_mb = $null
+            shared_gpu_memory_mb = $null
+            status = 'unknown:gpu_process_memory_dataset_empty'
+        }
+    }
+
+    $wanted = [Collections.Generic.HashSet[int]]::new([int[]]$ProcessIds)
+    $dedicated = 0.0
+    $shared = 0.0
+    foreach ($row in @($Rows)) {
+        if ([string]$row.Name -notmatch '^pid_(\d+)_') { continue }
+        $id = [int]$Matches[1]
+        if (-not $wanted.Contains($id)) { continue }
+        $dedicated += [double]$row.DedicatedUsage
+        $shared += [double]$row.SharedUsage
+    }
+    return [ordered]@{
+        dedicated_vram_mb = [Math]::Round($dedicated / 1MB, 3)
+        shared_gpu_memory_mb = [Math]::Round($shared / 1MB, 3)
+        status = 'measured'
+    }
+}
+
 function Get-DesktopResourceMetrics {
     param([AllowEmptyCollection()][int[]]$ProcessIds = @())
 
@@ -412,7 +540,7 @@ function Get-DesktopResourceMetrics {
         shared_gpu_memory_mb = 0.0
         process_handle_status = 'measured'
         private_working_set_status = 'measured'
-        dedicated_vram_status = 'measured'
+        dedicated_vram_status = 'not_applicable:no_owned_processes'
     }
     if ($ProcessIds.Count -eq 0) { return $result }
 
@@ -451,27 +579,18 @@ function Get-DesktopResourceMetrics {
     }
 
     try {
-        $wanted = [Collections.Generic.HashSet[int]]::new([int[]]$ProcessIds)
         $rows = @(
             Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory `
                 -ErrorAction Stop
         )
-        $dedicated = 0.0
-        $shared = 0.0
-        foreach ($row in $rows) {
-            if ([string]$row.Name -notmatch '^pid_(\d+)_') { continue }
-            $id = [int]$Matches[1]
-            if (-not $wanted.Contains($id)) { continue }
-            $dedicated += [double]$row.DedicatedUsage
-            $shared += [double]$row.SharedUsage
-        }
-        $result.dedicated_vram_mb = [Math]::Round($dedicated / 1MB, 3)
-        $result.shared_gpu_memory_mb = [Math]::Round($shared / 1MB, 3)
+        $gpu = Get-DesktopGpuMemoryFromDataset `
+            -Rows $rows -ProcessIds $ProcessIds -DatasetAvailable
     } catch {
-        $result.dedicated_vram_mb = $null
-        $result.shared_gpu_memory_mb = $null
-        $result.dedicated_vram_status = 'unknown:gpu_process_memory_unavailable'
+        $gpu = Get-DesktopGpuMemoryFromDataset -Rows @() -ProcessIds $ProcessIds
     }
+    $result.dedicated_vram_mb = $gpu.dedicated_vram_mb
+    $result.shared_gpu_memory_mb = $gpu.shared_gpu_memory_mb
+    $result.dedicated_vram_status = $gpu.status
     return $result
 }
 
@@ -644,7 +763,13 @@ function Get-DesktopMetricFailures {
         'listeners', 'temporary_profiles', 'handles',
         'private_working_set', 'dedicated_vram', 'process_identities'
     )) {
-        if ($Observation.Report.metric_status.$name -ne 'measured') {
+        $status = [string]$Observation.Report.metric_status.$name
+        $noProcessGpu = (
+            $name -eq 'dedicated_vram' -and
+            [int]$Observation.Report.owned_process_count -eq 0 -and
+            $status -eq 'not_applicable:no_owned_processes'
+        )
+        if ($status -ne 'measured' -and -not $noProcessGpu) {
             $reasons.Add("missing_metric:$name")
         }
     }
@@ -820,39 +945,53 @@ function Assert-DesktopExpectedExitCode {
     }
 }
 
+function Stop-DesktopOwnedIdentity {
+    param(
+        [Parameter(Mandatory)][int]$ProcessId,
+        [Parameter(Mandatory)][long]$CreatedFileTime
+    )
+    Initialize-ThenDockDesktopLifecycleNative
+    $result = [ThenDockDesktopLifecycleNative]::TerminateProcessByIdentity(
+        $ProcessId,
+        $CreatedFileTime
+    )
+    if ($result.Outcome -in @(
+        'terminated', 'process_not_found', 'identity_mismatch'
+    )) {
+        return $result
+    }
+    throw "identity_bound_process_stop_failed:$($result.Outcome)"
+}
+
 function Stop-DesktopOwnedIdentities {
     param(
         [AllowEmptyCollection()][string[]]$Identities = @(),
         [switch]$Force
     )
-    Initialize-ThenDockDesktopLifecycleNative
-    $rows = @([ThenDockDesktopLifecycleNative]::SnapshotProcesses())
-    $byIdentity = @{}
-    foreach ($row in $rows) {
-        if ($row.CreatedFileTime -gt 0) {
-            $byIdentity[(Get-DesktopProcessIdentity -Id $row.Id -CreatedFileTime $row.CreatedFileTime)] = $row
-        }
+    if (-not $Force) {
+        throw 'bounded_cleanup_requires_explicit_force'
     }
-    $stopped = 0
+    $summary = [ordered]@{
+        stopped = 0
+        already_gone = 0
+        identity_mismatches_rejected = 0
+    }
     foreach ($identity in @($Identities | Sort-Object -Unique)) {
-        if (-not $byIdentity.ContainsKey($identity)) { continue }
-        $row = $byIdentity[$identity]
-        try {
-            $process = Get-Process -Id ([int]$row.Id) -ErrorAction Stop
-            if ($Force) {
-                $process.Kill()
-                $stopped++
-            } else {
-                if ($process.CloseMainWindow()) { $stopped++ }
-            }
-        } catch {
-            $current = Get-DesktopRootIdentity -ProcessId ([int]$row.Id)
-            if ($null -ne $current -and $current -ceq $identity) {
-                throw "failed to stop run-owned process identity"
-            }
+        $match = [regex]::Match([string]$identity, '^([1-9][0-9]*):([1-9][0-9]*)$')
+        if (-not $match.Success) {
+            throw 'invalid_run_owned_process_identity'
+        }
+        $result = Stop-DesktopOwnedIdentity `
+            -ProcessId ([int]$match.Groups[1].Value) `
+            -CreatedFileTime ([long]$match.Groups[2].Value)
+        switch ($result.Outcome) {
+            'terminated' { $summary.stopped++ }
+            'process_not_found' { $summary.already_gone++ }
+            'identity_mismatch' { $summary.identity_mismatches_rejected++ }
+            default { throw 'unexpected_identity_bound_process_stop_outcome' }
         }
     }
-    return $stopped
+    return [pscustomobject]$summary
 }
 
 function Remove-DesktopNewProfileDirectories {

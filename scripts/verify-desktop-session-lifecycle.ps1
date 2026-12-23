@@ -315,6 +315,7 @@ $harnessCleanup = [ordered]@{
     profiles_removed = 0
     temporary_data_removed = $false
     final_cleanup_processes_stopped = 0
+    cleanup_identity_mismatches_rejected = 0
 }
 
 try {
@@ -1019,11 +1020,15 @@ try {
         if ($null -ne $trayProcess -and -not $trayProcess.HasExited -and
             -not [string]::IsNullOrEmpty($rootIdentity)) {
             $stoppedRoot = Stop-DesktopOwnedIdentities -Identities @($rootIdentity) -Force
-            $harnessCleanup.final_cleanup_processes_stopped += [int]$stoppedRoot
+            $harnessCleanup.final_cleanup_processes_stopped += [int]$stoppedRoot.stopped
+            $harnessCleanup.cleanup_identity_mismatches_rejected +=
+                [int]$stoppedRoot.identity_mismatches_rejected
         }
         if ($allKnown.Count -gt 0) {
             $stoppedKnown = Stop-DesktopOwnedIdentities -Identities $allKnown -Force
-            $harnessCleanup.final_cleanup_processes_stopped += [int]$stoppedKnown
+            $harnessCleanup.final_cleanup_processes_stopped += [int]$stoppedKnown.stopped
+            $harnessCleanup.cleanup_identity_mismatches_rejected +=
+                [int]$stoppedKnown.identity_mismatches_rejected
             Start-Sleep -Milliseconds 500
         }
     } catch {
