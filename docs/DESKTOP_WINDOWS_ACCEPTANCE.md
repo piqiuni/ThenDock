@@ -24,13 +24,19 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
    保持暂停。验证手动暂停、15 分钟定时暂停/恢复和重新打开后的状态一致性。
 4. **OCR：** 默认关闭；开启后显示合成索引进度，取消/关闭会释放处理状态并同步清理
    派生文本。记录实际 OCR 结果，不能用按钮状态代替。
-5. **截图与关闭：** 选择合成加密证据，确认解密 PNG 在 WebView2 内显示；切换到无图或
+5. **模块与资源：** 打开模块面板，确认 8 个模块的配置态与生效态。关闭 `activity` 后
+   `screen_capture` 必须显示依赖阻塞；显式恢复默认可重新生效。使用隔离损坏夹具确认
+   `fail_closed` 告警、开关禁用与显式重置，并核对资源面板不显示本机路径或错误文本。
+6. **快捷搜索：** 在另一应用位于前台时按 `Ctrl+Alt+K`，确认出现独立置顶搜索窗；输入
+   中文短词、文件名、网址和带标点报错，验证 ↑/↓、Enter 打开主窗口并定位对应 Observation
+   或 VisualEvidence、Esc 关闭且释放浮窗。再次触发不得创建第二个浮窗或 UI 进程。
+7. **截图与关闭：** 选择合成加密证据，确认解密 PNG 在 WebView2 内显示；切换到无图或
    缺失记录后旧画面消失。分别使用窗口关闭按钮、系统关闭和托盘 Exit；普通关闭必须使
    `thendock-ui.exe` 退出、临时 WebView2 数据目录清理、会话监听在有界时间内关闭，
    后台 scheduler 在按钮/系统关闭路径保持运行。
-6. **排障浏览器隔离：** 仅显式 `--diagnostic-browser` 才打开隔离 Chromium Profile；
+8. **排障浏览器隔离：** 仅显式 `--diagnostic-browser` 才打开隔离 Chromium Profile；
    关闭窗口后监听释放，且不进入默认产品入口。
-7. **资源与清理：** 连续开关 20 次，记录进程树私有工作集、线程/句柄和端口；关闭后
+9. **资源与清理：** 连续开关 20 次，记录进程树私有工作集、线程/句柄和端口；关闭后
    应回到纯 `thendock.exe` 托盘基线。移除本轮计划任务、窗口和进程，并确认无凭据写入
    报告或磁盘。
 
@@ -38,7 +44,7 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
 
 2026-12-23 的本地与 CI 合成证据：
 
-- `PASS`：`thendock-ui` session 单测、`thendock-ui-webview` 4 个单测、两 crate 严格
+- `PASS`：`thendock-ui` session 单测、`thendock-ui-webview` 5 个单测、三 crate 严格
   Clippy、`thendock-ui` 全量测试。
 - `PASS`：`native-shell` 真实 Edge 页面回归（无 Playwright context HTTP 头）；验证
   Bearer/CSRF 请求头、URL 不含凭据、只读桥、认证 blob 截图与 revoke、主题/关闭 IPC。
@@ -46,7 +52,10 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
   settings-empty 继续通过；`timeline-search` 另验证 96/24/1 桶 UTC 边界、同轨密集
   卡片无重叠且逐项可点、timeline/search 中止与迟到响应丢弃，以及 Gap 固定安全原因
   不泄露任意详情。
+- `PASS`：`modules-quick-search` 合成 E2E、模块/资源面板依赖与 `fail_closed` 显式重置、
+  独立快捷搜索页认证、中文/路径/标点结果、方向键选择、Enter 目标 IPC 与 Esc 关闭；
+  Rust 测试覆盖生产托盘热键注册/注销与同一 UI 会话命令复用。
 - `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
-  原生关闭、主题栏、数据目录清理或 20 次资源回落通过。
+  原生关闭、主题栏、数据目录清理、跨应用全局热键或 20 次资源回落通过。
 
 任何未执行项保持 `BLOCKED`，不得以合成旅程或打包成功关闭真实桌面验收。

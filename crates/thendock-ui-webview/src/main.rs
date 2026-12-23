@@ -157,6 +157,7 @@ fn parse_ipc_message(message: &str, role: WindowRole) -> Option<IpcAction> {
         (WindowRole::QuickSearch, payload) if payload.starts_with('{') => {
             serde_json::from_str::<QuickSearchTarget>(payload)
                 .ok()
+                .filter(|target| target.validate().is_ok())
                 .map(IpcAction::SelectTarget)
         }
         _ => None,
@@ -478,6 +479,11 @@ mod tests {
             Some(IpcAction::SelectTarget(QuickSearchTarget::Observation { observation_id }))
                 if observation_id == "obs-7"
         ));
+        assert!(parse_ipc_message(
+            r#"{"kind":"observation","observation_id":"bad\nidentifier"}"#,
+            WindowRole::QuickSearch,
+        )
+        .is_none());
         assert!(parse_ipc_message("token:inside-message", WindowRole::Main).is_none());
     }
 

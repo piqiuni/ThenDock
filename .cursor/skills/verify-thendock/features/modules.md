@@ -56,13 +56,16 @@ All four routes are merged into the on-demand session's protected router and
 carry the same ephemeral Bearer, Host, Origin, CSRF and CSP checks as the other
 management APIs.
 
-`UiShellCommand` and `QuickSearchController` define the host-side
-`Ctrl+Alt+K` seam. Repeated activation emits `FocusQuickSearch` while open,
-Enter emits one `ShowMain` command carrying a validated Observation or
-VisualEvidence target, and Escape emits `CloseQuickSearch` once. The host
-implementing `UiShellHost` must reuse the single on-demand UI session/process.
-These protocol tests do not claim that the native overlay or real global hotkey
-has been implemented; those remain part of the independent desktop App work.
+The independent WebView2 App renders all eight config/effective states,
+dependency blocks, policy reasons and runtime counters in its module/resources
+panel. It also registers `Ctrl+Alt+K` on the resident native tray, reuses the
+single on-demand UI session, opens a separate always-on-top quick-search window,
+and forwards a validated Observation or VisualEvidence target to the main window
+after keyboard selection. Repeated activation focuses the same window; Escape
+closes and releases it. Credentials remain on stdin and are never placed in
+command lines, URLs or IPC payloads. Real global hotkey delivery and WebView2
+window behavior remain `BLOCKED` until the authorized desktop is reachable; see
+[modules and native quick search](modules-quick-search.md).
 
 ## Synthetic verification
 

@@ -14,7 +14,7 @@ pub enum QuickSearchTarget {
 }
 
 impl QuickSearchTarget {
-    fn validate(&self) -> CoreResult<()> {
+    pub fn validate(&self) -> CoreResult<()> {
         let (field, value) = match self {
             Self::Observation { observation_id } => ("observation_id", observation_id),
             Self::VisualEvidence { evidence_id } => ("evidence_id", evidence_id),

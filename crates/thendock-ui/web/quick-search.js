@@ -143,10 +143,7 @@
     timer = setTimeout(search, 120);
   });
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      window.ipc?.postMessage("close-quick-search");
-    } else if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown") {
       event.preventDefault();
       if (hits.length) choose((selected + 1) % hits.length, false);
     } else if (event.key === "ArrowUp") {
@@ -155,6 +152,12 @@
     } else if (event.key === "Enter") {
       event.preventDefault();
       choose(selected, true);
+    }
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      window.ipc?.postMessage("close-quick-search");
     }
   });
   window.addEventListener("DOMContentLoaded", () => {

@@ -73,12 +73,12 @@ impl OnDemandUiHost {
         if let Some(session) = active.as_mut() {
             if !session.join.is_finished() && session.child.is_running() {
                 if session.child.supports_commands() {
-                    match session
+                    if session
                         .child
                         .send_command(&UiShellCommand::ShowMain { target: None })
+                        .is_ok()
                     {
-                        Ok(()) => return Ok(UiSessionOpen::Focused),
-                        Err(_) => {}
+                        return Ok(UiSessionOpen::Focused);
                     }
                 } else {
                     session.child.focus()?;

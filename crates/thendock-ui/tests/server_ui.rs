@@ -445,7 +445,13 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
         .text()
         .await
         .expect("index body");
-    assert!(html.contains("ThenDock") && html.contains("id=\"ocr-toggle\""));
+    assert!(
+        html.contains("ThenDock")
+            && html.contains("id=\"ocr-toggle\"")
+            && html.contains("id=\"open-modules\"")
+            && html.contains("/modules-panel.js")
+            && html.contains("/shell-bridge.js")
+    );
     let css = client
         .get(format!("{base}/styles.css"))
         .send()
@@ -457,6 +463,39 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
         .await
         .expect("css body");
     assert!(css.contains("prefers-color-scheme: dark"));
+    let modules_js = client
+        .get(format!("{base}/modules-panel.js"))
+        .send()
+        .await
+        .expect("modules panel response")
+        .error_for_status()
+        .expect("modules panel status")
+        .text()
+        .await
+        .expect("modules panel body");
+    assert!(modules_js.contains("/api/modules/toggle") && modules_js.contains("fail_closed"));
+    let quick_html = client
+        .get(format!("{base}/quick-search.html"))
+        .send()
+        .await
+        .expect("quick search response")
+        .error_for_status()
+        .expect("quick search status")
+        .text()
+        .await
+        .expect("quick search body");
+    assert!(quick_html.contains("id=\"quick-input\"") && quick_html.contains("/quick-search.js"));
+    let quick_js = client
+        .get(format!("{base}/quick-search.js"))
+        .send()
+        .await
+        .expect("quick search script response")
+        .error_for_status()
+        .expect("quick search script status")
+        .text()
+        .await
+        .expect("quick search script body");
+    assert!(quick_js.contains("/api/quick-search") && quick_js.contains("close-quick-search"));
 
     let query = [
         ("from", at(15, 0, 0).to_rfc3339()),
