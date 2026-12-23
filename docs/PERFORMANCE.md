@@ -15,7 +15,8 @@
 生产模块生命周期和合成验证入口见
 [模块功能地图](.cursor/skills/verify-thendock/features/modules.md)。真实逐模块
 采样只允许在另行授权的专用 Windows 桌面执行
-`scripts/measure-module-lifecycle.ps1 -AuthorizedDedicatedEnvironment ...`。
+`scripts/measure-module-lifecycle-session.ps1 -AuthorizedDedicatedEnvironment ...`。
+启动器复用受控一次性 UI 会话，凭据只经受控管道传递。
 该脚本复用进程树私有工作集、归一化 CPU 与写盘增量采样，并补充线程、句柄、
 监听、捕获缓冲和模块生效状态；合成测试的数值不得填入真实测量报告。
 
@@ -49,6 +50,17 @@ Windows 11 运行仍为 `FAIL`：`ocr`、`agent_adapters`、`restore_adapters` �
 `activity` 两轮均为 `185 -> 211 -> 185` handles，各 handle 类型归零，启用时
 新增的线程 ID 均退出。该分项证据说明 Activity 自有对象已释放，但不能替代严格
 聚合门禁，也不能据此关闭 #31。
+
+随后 `/healthz` 统一进入一次性 UI 会话的 Bearer/Host/Origin 保护层，旧探针的匿名
+请求因此返回 `401 session_required`。测量入口已恢复为只经受控 stdin 管道接收本轮
+会话，HTTP 客户端在内存中携带一次性 Bearer、Origin 与 CSRF 头，并继续复用同一
+连接；ReadyFile 还必须与目标可执行路径及其根 PID 拥有的监听端口一致。受信任的
+`scripts/measure-module-lifecycle-session.ps1` 在内存中生成会话并分别通过管道交给
+隔离 UI 与测量子进程，凭据不进入参数、文件、URL、环境变量、报告或日志。
+`scripts/test-module-lifecycle.ps1` 用隔离生产 `thendock.exe ui --no-runtime` 验证
+匿名、错误、串实例和过期会话被拒绝，正确会话可读回实例状态与捕获缓冲字段，拒绝
+过程不修改模块配置。该结果只证明测量传输和清理，不能替代当前候选的授权实机测量；
+修复后的六模块零容差重测仍为 `BLOCKED`，#31 不得据此关闭。
 
 ## Alpha 候选包门禁
 

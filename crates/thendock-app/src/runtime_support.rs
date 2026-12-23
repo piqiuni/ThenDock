@@ -799,7 +799,20 @@ mod tests {
             .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
             .expect("locked context");
         assert_eq!(locked.recording_state, RecordingState::Locked);
+        let paused_while_locked = inventory
+            .capture_context(RecordingState::Paused, ChronoDuration::minutes(5), now)
+            .expect("paused context while locked");
+        assert_eq!(paused_while_locked.recording_state, RecordingState::Paused);
 
+        inventory.update_sample(ProviderSample {
+            foreground: None,
+            last_input_at: Some(now),
+            locked: Some(false),
+        });
+        let paused_after_unlock = inventory
+            .capture_context(RecordingState::Paused, ChronoDuration::minutes(5), now)
+            .expect("paused context after unlock");
+        assert_eq!(paused_after_unlock.recording_state, RecordingState::Paused);
         inventory.update_sample(ProviderSample {
             foreground: None,
             last_input_at: Some(now - ChronoDuration::minutes(6)),

@@ -10,6 +10,7 @@ state, durable consent, scan records/blobs and inspect the bounded runtime.
 - `pause`, `resume`, `lock`, `idle`, `no-runtime`.
 - Privacy masking before original PNG, thumbnail, OCR input and persistence.
 - Fail-closed handling of excluded or uncertain windows on every display.
+- Synthetic privacy sentinel and independent encrypted-thumbnail readback.
 
 ## How to get to it
 
@@ -59,6 +60,7 @@ in [PRIVACY_WINDOWS_ACCEPTANCE.md](../../../../docs/PRIVACY_WINDOWS_ACCEPTANCE.m
 Run with pwsh 7 from the checkout root:
 
 ```powershell
+pwsh -NoProfile -File scripts/verify-privacy-sentinel.ps1
 cargo test -p thendock-privacy --all-targets --locked
 cargo test -p thendock-activity --all-targets --locked
 cargo test -p thendock-capture --all-targets --locked
@@ -67,6 +69,7 @@ cargo test -p thendock-app --lib --locked
 cargo test -p thendock-resource --all-targets --locked
 cargo test -p thendock-app --test alpha_privacy_consent --locked -- --test-threads=1
 cargo test --workspace --all-targets --locked
+npm ci --prefix ./tests/e2e --ignore-scripts --no-audit --no-fund
 node .cursor/skills/verify-thendock/scripts/privacy.cjs
 ```
 
@@ -89,11 +92,34 @@ The focused tests verify:
   window to visibility `unknown`, locks and pauses. Masked original PNG,
   thumbnail, OCR input, metadata and serialized gaps contain no sentinel;
   excluded/uncertain frames create no blob or evidence.
+- The standalone synthetic sentinel drops the capture key provider and blob
+  store, reloads the wrapped key, and independently decodes both encrypted
+  original and thumbnail. It requires the sensitive region to be opaque black
+  and the public region to retain its non-black marker in both images, so an
+  all-black derivative is a negative failure rather than a pass.
+- The sentinel verifies paused, locked, unlocked-still-paused, excluded,
+  uncertain and display-disabled contexts create no output, the OCR boundary
+  receives only the masked public frame, and structured metadata contains no
+  marker. It then persists a synthetic public observation, masked evidence,
+  gaps and OCR-index eligibility through production
+  `EncryptedSqliteContextStore`, drops key/store instances, reopens them, and
+  requires public observation/visual search hits with zero protected-marker
+  hits. The raw scan covers the actual SQLite database, encrypted blobs, key
+  file and any generated log file. An in-memory-only negative test must fail
+  the reopened persistence gate. Production Windows OCR worker and runtime log
+  sink are explicitly `BLOCKED`. The same command runs the scheduler
+  pause/lock/unlock precedence regression and the user-disabled module recovery
+  regression. It does not add an HTTP endpoint or plaintext export.
 - Existing encrypted storage remains unchanged when UI consent is exercised
   with `--no-runtime`.
 - The dedicated Playwright helper drives the actual DOM controls at desktop and
   mobile widths, checks refusal history visibility, and confirms grant, pause
   and resume never start a capture runtime in `--no-runtime` mode.
+- The standalone privacy journey now supplies its one-time bearer and CSRF
+  tokens only through the UI child's stdin, sends them in memory with the exact
+  loopback Host/Origin, and requires anonymous `/healthz` to return 401 before
+  reading the protected health state with the session. Credentials are absent
+  from arguments, URLs, environment variables, logs and evidence.
 
 ## Local results
 
@@ -105,15 +131,16 @@ The focused tests verify:
 | Controller resume guard, revoke and scheduler non-creation | `PASS` | Synthetic controller, fake clock and scheduler hooks |
 | Activity lock/pause/idle gaps and continuous switch metadata | `PASS` | Synthetic activity engine, clock and store |
 | Dual display, switch, unknown, lock, pause, mask-before-derivatives | `PASS` | Synthetic frames, encrypted blobs and in-memory metadata sink |
+| Synthetic privacy sentinel and independent thumbnail readback | `PASS` | Production masking/capture/encrypted-blob/SQLite/search/OCR-index path in a fresh temporary store; fresh key/store reopen reads original plus thumbnail and public observation/evidence, protected search hits are zero, negative all-black thumbnail and in-memory-only paths fail; actual SQLite/blob/key/log outputs are scanned, paused/lock/unlock/disabled contexts create no output; production OCR worker and runtime log sink remain `BLOCKED` |
 | Existing pause/resume/OCR/search UI unit suites | `PASS` | Isolated UI server and synthetic stores |
 | Resource-governor recovery preserves a user-disabled module | `PASS` | Synthetic policy clock and signals |
-| Playwright `privacy.cjs`: explicit refusal/grant, pause/resume, desktop/mobile | `PASS` | Isolated Edge, `--no-runtime`, synthetic data; scratch cleaned |
+| Playwright `privacy.cjs`: explicit refusal/grant, pause/resume, desktop/mobile | `PASS` | Isolated Edge, `--no-runtime`, synthetic data; one-time session supplied over stdin, anonymous `/healthz` rejected with 401, authenticated origin-bound health read succeeded; scratch cleaned |
 | Complete Rust workspace/all targets | `PASS` | Three consecutive clean rounds; one explicit long benchmark remains ignored |
 | Project skill search smoke | `FAIL` | Shared baseline UTC/default-date defect tracked by A01; run reported `cleaned: true` |
 | Real Windows record/search/image/restart, explicit consent, pause and OCR | `PASS` | Authorized Windows 11 isolated virtual-desktop runs (cross-process consent report on candidate `0f4b2d9`; earlier record/OCR reports were not candidate-bound); synthetic target only |
 | Real Windows privacy sentinel and policy masking | `PASS` | Authorized run on candidate `3f40bcd`: stored 1707×1067 evidence masked 100% on the sensitive half, public OCR marker hit once, private marker absent from search and plaintext data/logs |
 | Real Windows lock/unlock gap boundary | `BLOCKED` | No guaranteed remote unlock path; no lock action was attempted |
-| Real thumbnail independent decode | `SKIPPED` | Authorized UI does not expose encrypted thumbnail content; shared production capture regression verifies mask-before-thumbnail derivation |
+| Real thumbnail independent decode | `BLOCKED` | Authorized UI does not expose encrypted thumbnail content; synthetic independent readback now covers the production derivation path, but no candidate-bound real encrypted thumbnail was read from an authorized dedicated environment |
 
 ## Gotchas
 

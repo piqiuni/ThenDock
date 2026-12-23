@@ -55,7 +55,7 @@ HTTP 管理端口，每次 Open 才创建独立会话并拉起或聚焦唯一 `t
 
 独立 App 壳层的合成与实机边界见 [Windows 独立桌面 App 验收](docs/DESKTOP_WINDOWS_ACCEPTANCE.md)。当前真实 WebView2 窗口交互受远端环境不可达影响，保持 `BLOCKED`。
 
-自动化的模块启停与回落见[模块验证地图](.cursor/skills/verify-thendock/features/modules.md)。真实逐模块测量只允许在另行授权的专用 Windows 桌面执行 `scripts/measure-module-lifecycle.ps1 -AuthorizedDedicatedEnvironment ...`；当前仓库不包含该实机结果。
+自动化的模块启停与回落见[模块验证地图](.cursor/skills/verify-thendock/features/modules.md)。真实逐模块测量只允许在另行授权的专用 Windows 桌面通过 `scripts/measure-module-lifecycle-session.ps1 -AuthorizedDedicatedEnvironment ...` 执行；启动器只在内存生成一次性会话，并经受控 stdin 管道交给隔离 UI 与测量子进程。当前仓库不包含该实机结果。
 
 ## 开源状态
 

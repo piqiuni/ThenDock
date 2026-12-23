@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use thendock_core::{
@@ -10,11 +11,11 @@ use thendock_core::{
     SourceRef, WindowBounds,
 };
 use thendock_restore::{
-    evidence_git_head, file_metadata_evidence, parse_editor_position, AppKind, CommandSpec,
-    EditorPosition, EditorSessionInspector, EditorSessionState, EditorWindowState, FileKind,
-    FileMetadata, FileProbe, FileProbeResult, InstallationInfo, InstallationProbe, LaunchOutcome,
-    OpenEditorFile, ProbedVersion, ProcessLauncher, RestoreEngine, StaticDisplayTopology,
-    VSCodeAdapter, VersionProbe,
+    evidence_content_hash, evidence_git_head, file_metadata_evidence, parse_editor_position,
+    AppKind, CommandSpec, EditorPosition, EditorSessionInspector, EditorSessionState,
+    EditorWindowState, FileKind, FileMetadata, FileProbe, FileProbeResult, InstallationInfo,
+    InstallationProbe, LaunchOutcome, OpenEditorFile, ProbedVersion, ProcessLauncher,
+    RestoreEngine, StaticDisplayTopology, VSCodeAdapter, VersionProbe,
 };
 
 struct FakeInstallation(InstallationInfo);
@@ -43,6 +44,8 @@ impl InstallationProbe for FakeInstallation {
 struct FakeFs {
     entries: Mutex<HashMap<PathBuf, FileMetadata>>,
     errors: Mutex<HashMap<PathBuf, String>>,
+    hash_errors: Mutex<HashMap<PathBuf, String>>,
+    omit_hashes: Mutex<HashSet<PathBuf>>,
     git_heads: Mutex<HashMap<PathBuf, String>>,
 }
 
@@ -86,6 +89,17 @@ impl FakeFs {
             .unwrap()
             .insert(path.into(), message.into());
     }
+
+    fn set_hash_error(&self, path: &str, message: &str) {
+        self.hash_errors
+            .lock()
+            .unwrap()
+            .insert(path.into(), message.into());
+    }
+
+    fn omit_content_hash(&self, path: &str) {
+        self.omit_hashes.lock().unwrap().insert(path.into());
+    }
 }
 
 impl FileProbe for FakeFs {
@@ -109,6 +123,9 @@ impl VersionProbe for FakeFs {
         if let Some(message) = self.errors.lock().unwrap().get(path).cloned() {
             return Err(CoreError::Unavailable(message));
         }
+        if let Some(message) = self.hash_errors.lock().unwrap().get(path).cloned() {
+            return Err(CoreError::Unavailable(message));
+        }
         let Some(metadata) = self.entries.lock().unwrap().get(path).cloned() else {
             return Ok(ProbedVersion::default());
         };
@@ -119,9 +136,19 @@ impl VersionProbe for FakeFs {
             .get(path)
             .cloned()
             .map(|commit| evidence_git_head(&commit, None));
+        let content_hash = (!self.omit_hashes.lock().unwrap().contains(path)).then(|| {
+            evidence_content_hash(&format!(
+                "{:064x}",
+                metadata.size.wrapping_add(
+                    metadata
+                        .modified_at
+                        .map_or(0, |time| time.timestamp_millis() as u64)
+                )
+            ))
+        });
         Ok(ProbedVersion {
             metadata: Some(file_metadata_evidence(&metadata)),
-            content_hash: None,
+            content_hash,
             git_head,
         })
     }
@@ -178,6 +205,7 @@ struct FakeEditorInspector {
     fail_inspect: Mutex<Option<String>>,
     place_error: Mutex<Option<String>>,
     focus_calls: AtomicUsize,
+    focused_windows: Mutex<Vec<String>>,
     placements: Mutex<Vec<(String, WindowBounds)>>,
 }
 
@@ -188,6 +216,7 @@ impl FakeEditorInspector {
             fail_inspect: Mutex::new(None),
             place_error: Mutex::new(None),
             focus_calls: AtomicUsize::new(0),
+            focused_windows: Mutex::new(Vec::new()),
             placements: Mutex::new(Vec::new()),
         }
     }
@@ -229,8 +258,12 @@ impl EditorSessionInspector for FakeEditorInspector {
         Ok(self.state.lock().unwrap().clone())
     }
 
-    fn focus_window(&self, _window: &EditorWindowState) -> CoreResult<()> {
+    fn focus_window(&self, window: &EditorWindowState) -> CoreResult<()> {
         self.focus_calls.fetch_add(1, Ordering::SeqCst);
+        self.focused_windows
+            .lock()
+            .unwrap()
+            .push(window.window_id.clone());
         Ok(())
     }
 
@@ -308,6 +341,7 @@ fn adapter(
         file_probe,
         version_probe,
     )
+    .with_new_window_verification(Duration::from_millis(50), Duration::from_millis(1))
 }
 
 fn display(
@@ -340,6 +374,54 @@ fn file_record(size: u64, mtime_ms: i64) -> (FileMetadata, serde_json::Value) {
     };
     let evidence = file_metadata_evidence(&metadata);
     (metadata, serde_json::to_value(evidence).unwrap())
+}
+
+fn write_synthetic_lines(path: &Path, line_count: u32) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut content = String::new();
+    for line in 1..=line_count {
+        content.push_str(&format!("synthetic editor line {line}\n"));
+    }
+    std::fs::write(path, content).unwrap();
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn assert_required_hash_failure(path: &str, configure: impl FnOnce(&FakeFs)) {
+    let fs = Arc::new(FakeFs::default());
+    fs.add_file(path, 10, 1_700_000_000_000);
+    configure(&fs);
+    let launcher = Arc::new(RecordingLauncher::default());
+    let inspector = Arc::new(FakeEditorInspector::new());
+    let mut observation = base_observation("required-hash");
+    observation.restore = Some(RestoreTarget {
+        kind: "file".into(),
+        value: path.into(),
+        ..RestoreTarget::default()
+    });
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
+    ]);
+
+    let plan = engine.build_plan(&[observation]);
+    assert_eq!(plan.items[0].disposition, RestoreDisposition::Unavailable);
+    assert!(
+        plan.items[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("content hash required"),
+        "unexpected reason: {:?}",
+        plan.items[0].reason
+    );
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+    assert_eq!(report.results[0].status, RestoreStatus::Skipped);
+    assert!(!report.results[0].verified);
+    assert_eq!(launcher.attempts(), 0);
 }
 
 #[test]
@@ -381,24 +463,31 @@ fn parse_editor_position_accepts_strings_objects_and_rejects_invalid_values() {
 #[test]
 fn preview_keeps_workspace_profile_remote_files_positions_and_is_side_effect_free() {
     let fs = Arc::new(FakeFs::default());
-    let root = "C:/synthetic/ws";
-    let main = "C:/synthetic/ws/src/main.rs";
-    let readme = "C:/synthetic/ws/README.md";
-    fs.add_dir(root);
-    fs.add_file(main, 10, 1_700_000_000_000);
-    fs.add_file(readme, 4, 1_700_000_000_000);
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("ws");
+    let main_path = root_path.join("src").join("main.rs");
+    let readme_path = root_path.join("README.md");
+    std::fs::create_dir_all(&root_path).unwrap();
+    write_synthetic_lines(&main_path, 12);
+    write_synthetic_lines(&readme_path, 3);
+    let root = path_text(&root_path);
+    let main = path_text(&main_path);
+    let readme = path_text(&readme_path);
+    fs.add_dir(&root);
+    fs.add_file(&main, 10, 1_700_000_000_000);
+    fs.add_file(&readme, 4, 1_700_000_000_000);
     let (_, main_v) = file_record(10, 1_700_000_000_000);
     let (_, readme_v) = file_record(4, 1_700_000_000_000);
     let mut observation = base_observation("workspace");
     observation.restore = Some(RestoreTarget {
         kind: "workspace".into(),
-        value: root.into(),
+        value: root.clone(),
         profile: Some("Work".into()),
         remote_target: Some("ssh-remote+dev".into()),
         metadata: serde_json::json!({
             "files": [
-                {"path": main, "position": "12:4", "version": main_v},
-                {"path": readme, "position": {"line": 3, "column": 2}, "version": readme_v}
+                {"path": main.clone(), "position": "12:4", "version": main_v},
+                {"path": readme.clone(), "position": {"line": 3, "column": 2}, "version": readme_v}
             ]
         }),
         ..RestoreTarget::default()
@@ -414,12 +503,8 @@ fn preview_keeps_workspace_profile_remote_files_positions_and_is_side_effect_fre
     assert!(item.proposed_action.contains("--profile Work"));
     assert!(item.proposed_action.contains("--remote ssh-remote+dev"));
     assert!(item.proposed_action.contains("--reuse-window"));
-    assert!(item
-        .proposed_action
-        .contains("C:/synthetic/ws/src/main.rs:12:4"));
-    assert!(item
-        .proposed_action
-        .contains("C:/synthetic/ws/README.md:3:2"));
+    assert!(item.proposed_action.contains(&format!("{main}:12:4")));
+    assert!(item.proposed_action.contains(&format!("{readme}:3:2")));
     let state: serde_json::Value =
         serde_json::from_str(item.current_state.as_deref().unwrap()).unwrap();
     assert_eq!(state["files"].as_array().unwrap().len(), 2);
@@ -440,17 +525,22 @@ fn preview_keeps_workspace_profile_remote_files_positions_and_is_side_effect_fre
 #[test]
 fn matching_window_reuses_open_files_and_restores_changed_position() {
     let fs = Arc::new(FakeFs::default());
-    let root = "C:/synthetic/ws";
-    let main = "C:/synthetic/ws/src/main.rs";
-    fs.add_dir(root);
-    fs.add_file(main, 10, 1_700_000_000_000);
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("ws");
+    let main_path = root_path.join("src").join("main.rs");
+    std::fs::create_dir_all(&root_path).unwrap();
+    write_synthetic_lines(&main_path, 12);
+    let root = path_text(&root_path);
+    let main = path_text(&main_path);
+    fs.add_dir(&root);
+    fs.add_file(&main, 10, 1_700_000_000_000);
     let (_, main_v) = file_record(10, 1_700_000_000_000);
-    let path = PathBuf::from(main);
+    let path = main_path.clone();
     let inspector = Arc::new(FakeEditorInspector::new());
     inspector.add_window(EditorWindowState {
         window_id: "win-1".into(),
         profile: Some("Work".into()),
-        workspace_root: Some(PathBuf::from(root)),
+        workspace_root: Some(root_path.clone()),
         workspace_file: None,
         open_files: vec![OpenEditorFile {
             path: path.clone(),
@@ -477,9 +567,9 @@ fn matching_window_reuses_open_files_and_restores_changed_position() {
     observation.restore = Some(RestoreTarget {
         profile: Some("Work".into()),
         metadata: serde_json::json!({
-            "files": [{"path": main, "position": "12:4", "version": main_v}]
+            "files": [{"path": main.clone(), "position": "12:4", "version": main_v}]
         }),
-        ..workspace_target(root)
+        ..workspace_target(&root)
     });
     let engine = RestoreEngine::new(vec![
         Arc::new(adapter(launcher.clone(), inspector.clone(), &fs)) as Arc<dyn RestoreAdapter>,
@@ -520,24 +610,31 @@ fn matching_window_reuses_open_files_and_restores_changed_position() {
 #[test]
 fn launch_reuses_window_and_restores_workspace_file_and_position_then_verifies() {
     let fs = Arc::new(FakeFs::default());
-    let root = "C:/synthetic/ws";
-    let main = "C:/synthetic/ws/src/main.rs";
-    fs.add_dir(root);
-    fs.add_file(main, 10, 1_700_000_000_000);
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("ws");
+    let main_path = root_path.join("src").join("main.rs");
+    std::fs::create_dir_all(&root_path).unwrap();
+    write_synthetic_lines(&main_path, 12);
+    let root = path_text(&root_path);
+    let main = path_text(&main_path);
+    fs.add_dir(&root);
+    fs.add_file(&main, 10, 1_700_000_000_000);
     let (_, main_v) = file_record(10, 1_700_000_000_000);
     let launcher = Arc::new(RecordingLauncher::default());
     let inspector = Arc::new(FakeEditorInspector::new());
     let callback_inspector = inspector.clone();
     let added = Arc::new(AtomicUsize::new(0));
+    let callback_root = root_path.clone();
+    let callback_file = main_path.clone();
     launcher.set_on_launch(Arc::new(move |_spec| {
         if added.fetch_add(1, Ordering::SeqCst) == 0 {
             callback_inspector.add_window(EditorWindowState {
                 window_id: "launched-window".into(),
                 profile: Some("Work".into()),
-                workspace_root: Some(PathBuf::from(root)),
+                workspace_root: Some(callback_root.clone()),
                 workspace_file: None,
                 open_files: vec![OpenEditorFile {
-                    path: PathBuf::from(main),
+                    path: callback_file.clone(),
                     position: Some(EditorPosition {
                         line: 12,
                         column: 4,
@@ -550,9 +647,9 @@ fn launch_reuses_window_and_restores_workspace_file_and_position_then_verifies()
     observation.restore = Some(RestoreTarget {
         profile: Some("Work".into()),
         metadata: serde_json::json!({
-            "files": [{"path": main, "position": "12:4", "version": main_v}]
+            "files": [{"path": main.clone(), "position": "12:4", "version": main_v}]
         }),
-        ..workspace_target(root)
+        ..workspace_target(&root)
     });
     let engine = RestoreEngine::new(vec![
         Arc::new(adapter(launcher.clone(), inspector.clone(), &fs)) as Arc<dyn RestoreAdapter>,
@@ -567,19 +664,24 @@ fn launch_reuses_window_and_restores_workspace_file_and_position_then_verifies()
     let workspace_args = arg_strings(&commands[0]);
     assert!(workspace_args.contains(&"--profile".into()));
     assert!(workspace_args.contains(&"Work".into()));
-    assert!(workspace_args.contains(&"--reuse-window".into()));
+    assert!(workspace_args.contains(&"--new-window".into()));
+    assert!(!workspace_args.contains(&"--reuse-window".into()));
     let file_args = arg_strings(&commands[1]);
+    assert!(file_args.contains(&"--reuse-window".into()));
     assert!(file_args.contains(&"--goto".into()));
     assert!(file_args.contains(&format!("{main}:12:4")));
-    assert_eq!(inspector.focus_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(inspector.focus_calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn changed_metadata_and_git_head_warn_and_open_current_version() {
     let fs = Arc::new(FakeFs::default());
-    let main = "C:/synthetic/ws/src/main.rs";
-    fs.add_file(main, 9, 1_700_000_002_000);
-    fs.set_git_head(main, "2222222222222222222222222222222222222222");
+    let temp = tempfile::tempdir().unwrap();
+    let main_path = temp.path().join("ws").join("src").join("main.rs");
+    write_synthetic_lines(&main_path, 8);
+    let main = path_text(&main_path);
+    fs.add_file(&main, 9, 1_700_000_002_000);
+    fs.set_git_head(&main, "2222222222222222222222222222222222222222");
     let (historical_meta, _) = file_record(5, 1_700_000_000_000);
     let historical = file_metadata_evidence(&historical_meta);
     let mut observation = base_observation("changed");
@@ -590,7 +692,7 @@ fn changed_metadata_and_git_head_warn_and_open_current_version() {
     });
     observation.restore = Some(RestoreTarget {
         kind: "file".into(),
-        value: main.into(),
+        value: main.clone(),
         position: Some(serde_json::json!("8:2")),
         ..RestoreTarget::default()
     });
@@ -609,15 +711,13 @@ fn changed_metadata_and_git_head_warn_and_open_current_version() {
     assert!(diff.summary.contains("current on-disk version"));
     assert!(diff.summary.contains("nothing is overwritten"));
     assert!(item.reason.as_deref().unwrap().contains("Git HEAD changed"));
-    assert!(item
-        .proposed_action
-        .contains("C:/synthetic/ws/src/main.rs:8:2"));
+    assert!(item.proposed_action.contains(&format!("{main}:8:2")));
     let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
     assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
     assert_eq!(launcher.attempts(), 1);
     assert!(launcher.commands()[0]
         .display_command()
-        .contains("C:/synthetic/ws/src/main.rs:8:2"));
+        .contains(&format!("{main}:8:2")));
 }
 
 #[test]
@@ -642,6 +742,23 @@ fn missing_file_is_skipped_while_available_workspace_and_files_restore() {
     });
     let launcher = Arc::new(RecordingLauncher::default());
     let inspector = Arc::new(FakeEditorInspector::new());
+    let callback_inspector = inspector.clone();
+    let callback_root = PathBuf::from(root);
+    let callback_file = PathBuf::from(valid);
+    let launches = Arc::new(AtomicUsize::new(0));
+    launcher.set_on_launch(Arc::new(move |_spec| {
+        match launches.fetch_add(1, Ordering::SeqCst) {
+            0 => callback_inspector.add_window(EditorWindowState {
+                window_id: "new-partial-window".into(),
+                profile: None,
+                workspace_root: Some(callback_root.clone()),
+                workspace_file: None,
+                open_files: Vec::new(),
+            }),
+            1 => callback_inspector.set_open_file("new-partial-window", &callback_file, None),
+            _ => panic!("unexpected third Visual Studio Code launch"),
+        }
+    }));
     let engine = RestoreEngine::new(vec![
         Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
     ]);
@@ -747,6 +864,89 @@ fn confirmation_revalidates_target_and_skips_file_removed_after_preview() {
 }
 
 #[test]
+fn confirmation_rejects_file_changed_after_preview_without_launching() {
+    let fs = Arc::new(FakeFs::default());
+    let root = "C:/synthetic/ws";
+    let main = "C:/synthetic/ws/src/main.rs";
+    fs.add_dir(root);
+    fs.add_file(main, 10, 1_700_000_000_000);
+    let mut observation = base_observation("changed-after-preview");
+    observation.restore = Some(RestoreTarget {
+        metadata: serde_json::json!({
+            "files": [{"path": main, "position": "12:4"}]
+        }),
+        ..workspace_target(root)
+    });
+    let launcher = Arc::new(RecordingLauncher::default());
+    let inspector = Arc::new(FakeEditorInspector::new());
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
+    ]);
+    let plan = engine.build_plan(&[observation]);
+    assert_eq!(plan.items[0].disposition, RestoreDisposition::Reopenable);
+
+    fs.add_file(main, 11, 1_700_000_001_000);
+    assert!(matches!(
+        FileProbe::probe(&*fs, Path::new(main)),
+        Ok(FileProbeResult::Present(metadata)) if metadata.size == 11
+    ));
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+
+    assert!(!report.results[0].verified);
+    assert!(
+        report.results[0]
+            .message
+            .to_ascii_lowercase()
+            .contains("preview"),
+        "unexpected confirmation result: {}; preview state: {}",
+        report.results[0].message,
+        plan.items[0].current_state.as_deref().unwrap_or_default()
+    );
+    assert_eq!(launcher.attempts(), 0);
+}
+
+#[test]
+fn required_content_hash_missing_or_failing_degrades_before_launch() {
+    assert_required_hash_failure("C:/synthetic/missing-hash.rs", |fs| {
+        fs.omit_content_hash("C:/synthetic/missing-hash.rs");
+    });
+    assert_required_hash_failure("C:/synthetic/failed-hash.rs", |fs| {
+        fs.set_hash_error(
+            "C:/synthetic/failed-hash.rs",
+            "synthetic required content hash failure",
+        );
+    });
+}
+
+#[test]
+fn content_hash_failure_after_preview_blocks_confirmation_without_launch() {
+    let path = "C:/synthetic/hash-lost-after-preview.rs";
+    let fs = Arc::new(FakeFs::default());
+    fs.add_file(path, 10, 1_700_000_000_000);
+    let launcher = Arc::new(RecordingLauncher::default());
+    let inspector = Arc::new(FakeEditorInspector::new());
+    let mut observation = base_observation("hash-lost-after-preview");
+    observation.restore = Some(RestoreTarget {
+        kind: "file".into(),
+        value: path.into(),
+        ..RestoreTarget::default()
+    });
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
+    ]);
+    let plan = engine.build_plan(&[observation]);
+    assert_eq!(plan.items[0].disposition, RestoreDisposition::Reopenable);
+
+    fs.set_hash_error(path, "synthetic hash unavailable at confirmation");
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+
+    assert_eq!(report.results[0].status, RestoreStatus::Skipped);
+    assert!(!report.results[0].verified);
+    assert!(report.results[0].message.contains("content hash required"));
+    assert_eq!(launcher.attempts(), 0);
+}
+
+#[test]
 fn later_launch_step_failure_is_unknown_and_verified_before_reporting() {
     let fs = Arc::new(FakeFs::default());
     let root = "C:/synthetic/ws";
@@ -764,6 +964,17 @@ fn later_launch_step_failure_is_unknown_and_verified_before_reporting() {
     let launcher = Arc::new(RecordingLauncher::default());
     launcher.set_fail_contains("main.rs");
     let inspector = Arc::new(FakeEditorInspector::new());
+    let callback_inspector = inspector.clone();
+    let callback_root = PathBuf::from(root);
+    launcher.set_on_launch(Arc::new(move |_spec| {
+        callback_inspector.add_window(EditorWindowState {
+            window_id: "new-workspace-only-window".into(),
+            profile: None,
+            workspace_root: Some(callback_root.clone()),
+            workspace_file: None,
+            open_files: Vec::new(),
+        });
+    }));
     let engine = RestoreEngine::new(vec![
         Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
     ]);
@@ -932,6 +1143,27 @@ fn unreadable_file_probe_error_is_explained_and_skipped() {
     });
     let launcher = Arc::new(RecordingLauncher::default());
     let inspector = Arc::new(FakeEditorInspector::new());
+    let callback_inspector = inspector.clone();
+    let callback_root = PathBuf::from(root);
+    let callback_file = PathBuf::from(valid);
+    let launches = Arc::new(AtomicUsize::new(0));
+    launcher.set_on_launch(Arc::new(move |_spec| {
+        match launches.fetch_add(1, Ordering::SeqCst) {
+            0 => callback_inspector.add_window(EditorWindowState {
+                window_id: "new-unreadable-skipped-window".into(),
+                profile: None,
+                workspace_root: Some(callback_root.clone()),
+                workspace_file: None,
+                open_files: Vec::new(),
+            }),
+            1 => callback_inspector.set_open_file(
+                "new-unreadable-skipped-window",
+                &callback_file,
+                None,
+            ),
+            _ => panic!("unexpected third Visual Studio Code launch"),
+        }
+    }));
     let engine = RestoreEngine::new(vec![
         Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
     ]);
@@ -954,15 +1186,18 @@ fn unreadable_file_probe_error_is_explained_and_skipped() {
 #[test]
 fn editor_inspector_outage_is_best_effort_and_never_claims_verification() {
     let fs = Arc::new(FakeFs::default());
-    let main = "C:/synthetic/ws/src/main.rs";
-    fs.add_file(main, 10, 1_700_000_000_000);
+    let temp = tempfile::tempdir().unwrap();
+    let main_path = temp.path().join("ws").join("src").join("main.rs");
+    write_synthetic_lines(&main_path, 2);
+    let main = path_text(&main_path);
+    fs.add_file(&main, 10, 1_700_000_000_000);
     let launcher = Arc::new(RecordingLauncher::default());
     let inspector = Arc::new(FakeEditorInspector::new());
     inspector.set_fail_inspect("synthetic editor inspector outage");
     let mut observation = base_observation("degraded");
     observation.restore = Some(RestoreTarget {
         kind: "file".into(),
-        value: main.into(),
+        value: main,
         position: Some(serde_json::json!("2:1")),
         ..RestoreTarget::default()
     });
@@ -979,6 +1214,328 @@ fn editor_inspector_outage_is_best_effort_and_never_claims_verification() {
     let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
     assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
     assert!(!report.results[0].verified);
-    assert!(report.results[0].message.contains("not verified"));
+    assert!(report.results[0]
+        .message
+        .contains("could not be uniquely verified"));
     assert_eq!(launcher.attempts(), 1);
+}
+
+#[test]
+fn same_named_files_are_bound_to_the_recorded_workspace_not_the_basename() {
+    let fs = Arc::new(FakeFs::default());
+    let temp = tempfile::tempdir().unwrap();
+    let root_a = temp.path().join("workspace-a");
+    let root_b = temp.path().join("workspace-b");
+    let file_a = root_a.join("src").join("main.rs");
+    let file_b = root_b.join("src").join("main.rs");
+    write_synthetic_lines(&file_a, 2);
+    write_synthetic_lines(&file_b, 2);
+    let root_a_text = path_text(&root_a);
+    let root_b_text = path_text(&root_b);
+    let file_a_text = path_text(&file_a);
+    let file_b_text = path_text(&file_b);
+    fs.add_dir(&root_a_text);
+    fs.add_dir(&root_b_text);
+    fs.add_file(&file_a_text, 10, 1_700_000_000_000);
+    fs.add_file(&file_b_text, 10, 1_700_000_000_000);
+
+    let inspector = Arc::new(FakeEditorInspector::new());
+    inspector.add_window(EditorWindowState {
+        window_id: "workspace-b-window".into(),
+        profile: None,
+        workspace_root: Some(root_b),
+        workspace_file: None,
+        open_files: vec![OpenEditorFile {
+            path: file_b,
+            position: Some(EditorPosition { line: 2, column: 2 }),
+        }],
+    });
+    inspector.add_window(EditorWindowState {
+        window_id: "workspace-a-window".into(),
+        profile: None,
+        workspace_root: Some(root_a.clone()),
+        workspace_file: None,
+        open_files: vec![OpenEditorFile {
+            path: file_a,
+            position: Some(EditorPosition { line: 2, column: 2 }),
+        }],
+    });
+    let mut observation = base_observation("same-basename");
+    observation.restore = Some(RestoreTarget {
+        metadata: serde_json::json!({
+            "files": [{"path": file_a_text, "position": "2:2"}]
+        }),
+        ..workspace_target(&root_a_text)
+    });
+    let launcher = Arc::new(RecordingLauncher::default());
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector.clone(), &fs)) as Arc<dyn RestoreAdapter>,
+    ]);
+
+    let plan = engine.build_plan(&[observation]);
+    assert!(plan.items[0]
+        .current_state
+        .as_deref()
+        .unwrap()
+        .contains("\"existing_window_id\":\"workspace-a-window\""));
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+    assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
+    assert!(report.results[0].verified);
+    assert_eq!(launcher.attempts(), 0);
+    assert_eq!(inspector.focus_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ambiguous_multi_window_matches_open_a_new_window_without_touching_either() {
+    let fs = Arc::new(FakeFs::default());
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("src").join("main.rs");
+    write_synthetic_lines(&file, 4);
+    let file_text = path_text(&file);
+    fs.add_file(&file_text, 10, 1_700_000_000_000);
+    let inspector = Arc::new(FakeEditorInspector::new());
+    for window_id in ["duplicate-one", "duplicate-two"] {
+        inspector.add_window(EditorWindowState {
+            window_id: window_id.into(),
+            profile: None,
+            workspace_root: None,
+            workspace_file: None,
+            open_files: vec![OpenEditorFile {
+                path: file.clone(),
+                position: Some(EditorPosition { line: 2, column: 2 }),
+            }],
+        });
+    }
+    let mut observation = base_observation("ambiguous");
+    observation.restore = Some(RestoreTarget {
+        kind: "file".into(),
+        value: file_text,
+        position: Some(serde_json::json!("2:2")),
+        ..RestoreTarget::default()
+    });
+    let launcher = Arc::new(RecordingLauncher::default());
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector.clone(), &fs)) as Arc<dyn RestoreAdapter>,
+    ]);
+
+    let plan = engine.build_plan(&[observation]);
+    assert!(plan.items[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("Multiple matching Visual Studio Code windows"));
+    assert!(plan.items[0]
+        .current_state
+        .as_deref()
+        .unwrap()
+        .contains("\"reuse_mode\":\"new_window_ambiguous\""));
+    assert!(plan.items[0].proposed_action.contains("--new-window"));
+    assert!(!plan.items[0].proposed_action.contains("--reuse-window"));
+
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+    assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
+    assert!(!report.results[0].verified);
+    assert!(report.results[0].message.contains("multiple windows"));
+    assert_eq!(launcher.attempts(), 1);
+    let args = arg_strings(&launcher.commands()[0]);
+    assert!(args.contains(&"--new-window".into()));
+    assert!(!args.contains(&"--reuse-window".into()));
+    assert_eq!(inspector.focus_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn ambiguous_windows_wait_for_and_verify_a_new_window_before_reuse_launch() {
+    let fs = Arc::new(FakeFs::default());
+    let temp = tempfile::tempdir().unwrap();
+    let file_a = temp.path().join("src").join("a.rs");
+    let file_b = temp.path().join("src").join("b.rs");
+    write_synthetic_lines(&file_a, 4);
+    write_synthetic_lines(&file_b, 4);
+    let file_a_text = path_text(&file_a);
+    let file_b_text = path_text(&file_b);
+    fs.add_file(&file_a_text, 10, 1_700_000_000_000);
+    fs.add_file(&file_b_text, 10, 1_700_000_000_000);
+    let inspector = Arc::new(FakeEditorInspector::new());
+    for window_id in ["duplicate-one", "duplicate-two"] {
+        inspector.add_window(EditorWindowState {
+            window_id: window_id.into(),
+            profile: None,
+            workspace_root: None,
+            workspace_file: None,
+            open_files: vec![OpenEditorFile {
+                path: file_a.clone(),
+                position: Some(EditorPosition { line: 2, column: 2 }),
+            }],
+        });
+    }
+    let launcher = Arc::new(RecordingLauncher::default());
+    let launch_inspector = inspector.clone();
+    let launch_a = file_a.clone();
+    let launch_b = file_b.clone();
+    let launches = Arc::new(AtomicUsize::new(0));
+    launcher.set_on_launch(Arc::new(move |_spec| {
+        match launches.fetch_add(1, Ordering::SeqCst) {
+            0 => launch_inspector.add_window(EditorWindowState {
+                window_id: "verified-new".into(),
+                profile: None,
+                workspace_root: None,
+                workspace_file: None,
+                open_files: vec![OpenEditorFile {
+                    path: launch_a.clone(),
+                    position: Some(EditorPosition { line: 2, column: 2 }),
+                }],
+            }),
+            1 => {
+                assert_eq!(launch_inspector.focus_calls.load(Ordering::SeqCst), 1);
+                launch_inspector.set_open_file(
+                    "verified-new",
+                    &launch_b,
+                    Some(EditorPosition { line: 2, column: 2 }),
+                );
+            }
+            _ => panic!("unexpected third Visual Studio Code launch"),
+        }
+    }));
+    let mut observation = base_observation("ambiguous-multi-target");
+    observation.restore = Some(RestoreTarget {
+        kind: "file".into(),
+        value: file_a_text.clone(),
+        position: Some(serde_json::json!("2:2")),
+        metadata: serde_json::json!({
+            "files": [
+                {"path": file_a_text, "position": "2:2"},
+                {"path": file_b_text, "position": "2:2"}
+            ]
+        }),
+        ..RestoreTarget::default()
+    });
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector.clone(), &fs)) as Arc<dyn RestoreAdapter>,
+    ]);
+
+    let plan = engine.build_plan(&[observation]);
+    assert!(plan.items[0]
+        .current_state
+        .as_deref()
+        .unwrap()
+        .contains("\"reuse_mode\":\"new_window_ambiguous\""));
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+
+    assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
+    assert!(report.results[0].verified);
+    assert_eq!(launcher.attempts(), 2);
+    let commands = launcher.commands();
+    let first = arg_strings(&commands[0]);
+    let second = arg_strings(&commands[1]);
+    assert!(first.contains(&"--new-window".into()));
+    assert!(!first.contains(&"--reuse-window".into()));
+    assert!(second.contains(&"--reuse-window".into()));
+    assert!(!second.contains(&"--new-window".into()));
+    assert_eq!(
+        inspector.focused_windows.lock().unwrap().as_slice(),
+        &["verified-new".to_owned(), "verified-new".to_owned()]
+    );
+}
+
+#[test]
+fn unverified_new_window_withholds_every_reuse_launch() {
+    let fs = Arc::new(FakeFs::default());
+    let temp = tempfile::tempdir().unwrap();
+    let file_a = temp.path().join("src").join("a.rs");
+    let file_b = temp.path().join("src").join("b.rs");
+    write_synthetic_lines(&file_a, 4);
+    write_synthetic_lines(&file_b, 4);
+    let file_a_text = path_text(&file_a);
+    let file_b_text = path_text(&file_b);
+    fs.add_file(&file_a_text, 10, 1_700_000_000_000);
+    fs.add_file(&file_b_text, 10, 1_700_000_000_000);
+    let inspector = Arc::new(FakeEditorInspector::new());
+    let launcher = Arc::new(RecordingLauncher::default());
+    let mut observation = base_observation("new-window-not-verified");
+    observation.restore = Some(RestoreTarget {
+        kind: "file".into(),
+        value: file_a_text.clone(),
+        position: Some(serde_json::json!("2:2")),
+        metadata: serde_json::json!({
+            "files": [
+                {"path": file_a_text, "position": "2:2"},
+                {"path": file_b_text, "position": "2:2"}
+            ]
+        }),
+        ..RestoreTarget::default()
+    });
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
+    ]);
+
+    let plan = engine.build_plan(&[observation]);
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+
+    assert_eq!(report.results[0].status, RestoreStatus::Unknown);
+    assert!(!report.results[0].verified);
+    assert!(report.results[0]
+        .message
+        .contains("No reuse command was sent"));
+    assert_eq!(launcher.attempts(), 1);
+    let commands = launcher.commands();
+    assert_eq!(commands.len(), 1);
+    let args = arg_strings(&commands[0]);
+    assert!(args.contains(&"--new-window".into()));
+    assert!(!args.contains(&"--reuse-window".into()));
+}
+
+#[test]
+fn out_of_bounds_position_opens_only_the_object_and_never_claims_location() {
+    let fs = Arc::new(FakeFs::default());
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("src").join("main.rs");
+    write_synthetic_lines(&file, 2);
+    let file_text = path_text(&file);
+    fs.add_file(&file_text, 10, 1_700_000_000_000);
+    let inspector = Arc::new(FakeEditorInspector::new());
+    let callback_inspector = inspector.clone();
+    let callback_file = file.clone();
+    let launcher = Arc::new(RecordingLauncher::default());
+    launcher.set_on_launch(Arc::new(move |_spec| {
+        callback_inspector.add_window(EditorWindowState {
+            window_id: "opened-at-safe-default".into(),
+            profile: None,
+            workspace_root: None,
+            workspace_file: None,
+            open_files: vec![OpenEditorFile {
+                path: callback_file.clone(),
+                position: Some(EditorPosition { line: 1, column: 1 }),
+            }],
+        });
+    }));
+    let mut observation = base_observation("out-of-bounds");
+    observation.restore = Some(RestoreTarget {
+        kind: "file".into(),
+        value: file_text,
+        position: Some(serde_json::json!("99:1")),
+        ..RestoreTarget::default()
+    });
+    let engine = RestoreEngine::new(vec![
+        Arc::new(adapter(launcher.clone(), inspector, &fs)) as Arc<dyn RestoreAdapter>
+    ]);
+
+    let plan = engine.build_plan(&[observation]);
+    assert!(plan.items[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("outside the current file"));
+    assert!(!plan.items[0].proposed_action.contains("--goto"));
+    let state: serde_json::Value =
+        serde_json::from_str(plan.items[0].current_state.as_deref().unwrap()).unwrap();
+    assert_eq!(state["files"][0]["position_status"], "out_of_bounds");
+
+    let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
+    assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
+    assert!(!report.results[0].verified);
+    assert!(report.results[0]
+        .message
+        .contains("could not be independently verified"));
+    assert_eq!(launcher.attempts(), 1);
+    assert!(!arg_strings(&launcher.commands()[0]).contains(&"--goto".into()));
 }

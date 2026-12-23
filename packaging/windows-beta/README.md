@@ -17,13 +17,16 @@
 - `acceptance-harness.md`：Windows 采集、转换、已实测判定、代理指标与隐私边界说明。
 - `clean-windows11-acceptance-checklist.md`：干净 Windows 11 安装/启动/退出/卸载人工清单；所有结果仍为“未实测”。
 - `scripts/measure-windows-beta.ps1`、`scripts/convert-windows-beta-measurement.ps1`：进程树采集脱敏 JSON 与 `BenchmarkDataset` 转换。
-- `scripts/measure-module-lifecycle.ps1`：仅在另行授权且确认专用 Windows 桌面后运行，逐模块记录关闭、开启、稳定、关闭和循环阶段；未授权时在任何数据读写前拒绝执行。真实逐模块结果当前为 `BLOCKED`。
+- `scripts/measure-module-lifecycle-session.ps1` / `measure-module-lifecycle.ps1`：仅在另行授权且确认专用 Windows 桌面后运行；启动器在内存生成一次性会话并经受控 stdin 管道启动隔离 UI 与测量子进程，下层逐模块记录关闭、开启、稳定、关闭和循环阶段。未授权时在任何数据读写前拒绝执行，真实逐模块结果当前为 `BLOCKED`。
 - `scripts/check-windows-beta-release.ps1`：绑定同一候选 ZIP SHA、revision、campaign、脱敏设备别名和模块配置摘要，强制五个场景各至少 8 小时，并从原始样本复核内存/CPU/GPU 和分类月增。
-- `scripts/check-windows11-clean-release.ps1`：合并被动阶段证据与人工 attestation，校验候选包和安装器哈希；当前没有安装器和专用干净镜像时保持 `BLOCKED`。
+- `scripts/check-windows11-clean-release.ps1`：合并被动阶段证据与人工 attestation，校验候选包和安装器哈希；安装器包虽可构建，但没有获准专用干净镜像上的真实执行证据时仍保持 `BLOCKED`。
 - `scripts/test-windows-beta-release-gates.ps1`：只用明确标记的合成夹具验证上述门禁正反例，输出 `SYNTHETIC_PASS`，永不声明真实验收。
 - `scripts/check-windows11-beta-acceptance.ps1`：安装包哈希、进程状态、卸载残留与系统预检（只做被动检查）。
 - `scripts/windows-beta-common.ps1`、`scripts/test-windows-beta-acceptance-harness.ps1`：共享写前校验与短时合成进程冒烟。
 - `scripts/verify-windows-beta-package.ps1`、`scripts/test-windows-beta-package-verifier.ps1`：包哈希/清单/构建元数据、隔离 `doctor` 冒烟及反例测试。
+- `scripts/build-windows-installer.ps1`、`scripts/thendock-windows-setup.ps1`、`scripts/thendock-windows-installer-common.ps1`：把已核验的 13 文件便携包包装成独立安装器介质，并提供默认只预览、显式 `-Apply` 才执行的安装、事务化升级与默认保留数据的卸载。安装器使用独立清单，不改变原包 verifier 契约。
+- `scripts/test-windows-installer.ps1`：在唯一 run-owned 临时根中用合成夹具验证确定性构建、清单/路径负例、真实 Windows 11/WebView2 前置检查、升级历史/配置/所有权不变量、回滚失败显式上报、受信旧版本清理、卸载数据选择和无关目录保护；传入真实候选 ZIP 时再由现有 verifier 走一次无安装的构建与只读检查。
+- `installer-delivery.md`：安装器包格式、安装/升级/卸载边界、合成证据和另行授权的干净 Windows 11 操作与读回清单。
 - `ci-and-verification.md`：GitHub Actions 自动范围、包验证检查和仍未覆盖的真实验收边界。
 
 ## 可复现打包
@@ -38,7 +41,7 @@ pwsh -NoProfile -File scripts/build-windows-beta.ps1
 
 复现构建需要相同的 Git commit、Rust 工具链（`rustc -vV` 会记入 `BUILD-INFO.json`）和锁定依赖。发布包包含上述五个真实入口、许可证、模板与能力矩阵，不包含 `UiService::demo()`、`MemoryContextStore` 或 legacy fixture 可执行文件。实测采集与干净环境验收脚本位于仓库 `scripts/`，当前 zip 不含这些长时/被动检查工具；它仍不是安装器，也不代表干净机器验收已经完成。
 
-生成 zip 后可运行包验证器和反例测试；命令、检查项与 GitHub Actions 自动范围见 [`ci-and-verification.md`](ci-and-verification.md)。Windows runner 自动通过仍不等于真实显示/应用、连续 8 小时或干净 Windows 11 验收。
+生成 zip 后可运行包验证器和反例测试，再用 `build-windows-installer.ps1` 生成独立安装器介质；命令、检查项与 GitHub Actions 自动范围见 [`ci-and-verification.md`](ci-and-verification.md) 和 [`installer-delivery.md`](installer-delivery.md)。Windows runner 自动通过仍不等于真实显示/应用、连续 8 小时或干净 Windows 11 验收。
 
 ## 首次运行与数据边界
 
@@ -110,7 +113,5 @@ pwsh -NoProfile -File scripts/test-windows-beta-acceptance-harness.ps1 `
 
 ## 干净 Windows 11 验收
 
-先读 `clean-windows11-acceptance-checklist.md`。`check-windows11-beta-acceptance.ps1` 只做被动预检、哈希、进程观测与卸载残留检查，固定输出 `clean_windows11_acceptance_claimed=false`。最终门禁
-`check-windows11-clean-release.ps1`还需要真实安装器、五份自动阶段证据和完整人工
-attestation；当前只有便携 ZIP，未在干净 Windows 11 镜像执行安装、升级、退出或
-卸载实测，因此该门禁为 `BLOCKED`，不是 PASS。
+先读 `clean-windows11-acceptance-checklist.md` 与 `installer-delivery.md`。仓库现在可以确定性构建独立安装器 ZIP，并通过合成夹具验证安装、升级、卸载与数据保护语义；`check-windows11-beta-acceptance.ps1` 仍只做被动预检、哈希、进程观测与卸载残留检查，固定输出 `clean_windows11_acceptance_claimed=false`。最终门禁
+`check-windows11-clean-release.ps1`还需要真实安装器执行、五份自动阶段证据和完整人工 attestation；当前未在获准干净 Windows 11 镜像执行安装、升级、退出或卸载实测，因此该门禁保持 `BLOCKED`，不是 PASS。安装器存在或合成自测通过都不能写成本机或干净机验收。

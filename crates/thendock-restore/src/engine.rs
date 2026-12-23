@@ -561,9 +561,23 @@ impl RestoreEngine {
                     .into(),
             ));
         }
+        if preview_contract_changed(original, &effective) {
+            return Ok(Revalidation::Fail(
+                "The target identity or version changed between preview and confirmation; nothing was executed. Preview the current target again before confirming."
+                    .into(),
+            ));
+        }
         effective.id = original.id.clone();
         Ok(Revalidation::Ready(Box::new(effective)))
     }
+}
+
+fn preview_contract_changed(original: &RestorePlanItem, current: &RestorePlanItem) -> bool {
+    // Adapters encode preview-time identity and version in this opaque contract.
+    // Drift invalidates the user's confirmation instead of silently adopting it.
+    original.current_state != current.current_state
+        || original.version_diff != current.version_diff
+        || original.proposed_action != current.proposed_action
 }
 
 impl RestoreEngine {
