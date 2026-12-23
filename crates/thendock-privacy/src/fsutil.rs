@@ -37,6 +37,22 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     result
 }
 
+/// Reads a record without treating an in-flight atomic replacement as corruption.
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        read_file_with(
+            || fs::read(path),
+            std::thread::sleep,
+            WINDOWS_IO_RETRY_POLICY,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
 fn write_and_replace(temp_path: &Path, destination: &Path, bytes: &[u8]) -> CoreResult<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -48,6 +64,13 @@ fn write_and_replace(temp_path: &Path, destination: &Path, bytes: &[u8]) -> Core
     replace_file(temp_path, destination)?;
     Ok(())
 }
+
+#[cfg(windows)]
+const WINDOWS_IO_RETRY_POLICY: IoRetryPolicy = IoRetryPolicy {
+    max_attempts: 12,
+    initial_backoff: Duration::from_millis(2),
+    max_backoff: Duration::from_millis(40),
+};
 
 #[cfg(not(windows))]
 fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
@@ -61,18 +84,12 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
 
-    const RETRY_POLICY: ReplaceRetryPolicy = ReplaceRetryPolicy {
-        max_attempts: 12,
-        initial_backoff: Duration::from_millis(2),
-        max_backoff: Duration::from_millis(40),
-    };
-
     let wide =
         |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
     let source = wide(source);
     let destination = wide(destination);
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    retry_atomic_replace(
+    retry_windows_io(
         || {
             let moved = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
             if moved == 0 {
@@ -82,39 +99,36 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
             }
         },
         std::thread::sleep,
-        RETRY_POLICY,
-        is_transient_windows_replace_error,
+        WINDOWS_IO_RETRY_POLICY,
+        is_transient_windows_io_error,
     )
 }
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy)]
-struct ReplaceRetryPolicy {
+struct IoRetryPolicy {
     max_attempts: u32,
     initial_backoff: Duration,
     max_backoff: Duration,
 }
 
 #[cfg(windows)]
-fn retry_atomic_replace<F, S, R>(
-    mut replace: F,
+fn retry_windows_io<T, F, S, R>(
+    mut operation: F,
     mut sleep: S,
-    policy: ReplaceRetryPolicy,
+    policy: IoRetryPolicy,
     retryable: R,
-) -> io::Result<()>
+) -> io::Result<T>
 where
-    F: FnMut() -> io::Result<()>,
+    F: FnMut() -> io::Result<T>,
     S: FnMut(Duration),
     R: Fn(&io::Error) -> bool,
 {
-    assert!(
-        policy.max_attempts > 0,
-        "replace retry limit must be non-zero"
-    );
+    assert!(policy.max_attempts > 0, "I/O retry limit must be non-zero");
     let mut delay = policy.initial_backoff.min(policy.max_backoff);
     for attempt in 1..=policy.max_attempts {
-        match replace() {
-            Ok(()) => return Ok(()),
+        match operation() {
+            Ok(value) => return Ok(value),
             Err(error) if attempt < policy.max_attempts && retryable(&error) => {
                 sleep(delay);
                 delay = delay
@@ -125,11 +139,20 @@ where
             Err(error) => return Err(error),
         }
     }
-    unreachable!("the final replace attempt must return success or an error")
+    unreachable!("the final I/O attempt must return success or an error")
 }
 
 #[cfg(windows)]
-fn is_transient_windows_replace_error(error: &io::Error) -> bool {
+fn read_file_with<R, S>(read: R, sleep: S, policy: IoRetryPolicy) -> io::Result<Vec<u8>>
+where
+    R: FnMut() -> io::Result<Vec<u8>>,
+    S: FnMut(Duration),
+{
+    retry_windows_io(read, sleep, policy, is_transient_windows_io_error)
+}
+
+#[cfg(windows)]
+fn is_transient_windows_io_error(error: &io::Error) -> bool {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
     };
@@ -148,8 +171,8 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    fn short_policy(max_attempts: u32) -> ReplaceRetryPolicy {
-        ReplaceRetryPolicy {
+    fn short_policy(max_attempts: u32) -> IoRetryPolicy {
+        IoRetryPolicy {
             max_attempts,
             initial_backoff: Duration::from_millis(2),
             max_backoff: Duration::from_millis(8),
@@ -165,14 +188,14 @@ mod tests {
         ]);
         let mut calls = 0;
         let mut sleeps = Vec::new();
-        retry_atomic_replace(
+        retry_windows_io(
             || {
                 calls += 1;
                 failures.pop_front().map_or(Ok(()), Err)
             },
             |delay| sleeps.push(delay),
             short_policy(5),
-            is_transient_windows_replace_error,
+            is_transient_windows_io_error,
         )
         .expect("transient replace errors should recover");
 
@@ -191,14 +214,14 @@ mod tests {
     fn non_retryable_windows_replace_error_fails_immediately() {
         let mut calls = 0;
         let mut sleeps = Vec::new();
-        let error = retry_atomic_replace(
+        let error = retry_windows_io(
             || {
                 calls += 1;
-                Err(io::Error::from_raw_os_error(2))
+                Err::<(), io::Error>(io::Error::from_raw_os_error(2))
             },
             |delay| sleeps.push(delay),
             short_policy(5),
-            is_transient_windows_replace_error,
+            is_transient_windows_io_error,
         )
         .expect_err("non-retryable errors must be returned");
 
@@ -209,25 +232,104 @@ mod tests {
 
     #[test]
     fn exhausted_windows_replace_retries_return_last_error_without_waiting_forever() {
-        let its_policy = ReplaceRetryPolicy {
+        let its_policy = IoRetryPolicy {
             max_attempts: 12,
             initial_backoff: Duration::from_millis(2),
             max_backoff: Duration::from_millis(40),
         };
         let mut calls = 0;
         let mut sleeps = Vec::new();
-        let error = retry_atomic_replace(
+        let error = retry_windows_io(
             || {
                 calls += 1;
-                Err(io::Error::from_raw_os_error(5))
+                Err::<(), io::Error>(io::Error::from_raw_os_error(5))
             },
             |delay| sleeps.push(delay),
             its_policy,
-            is_transient_windows_replace_error,
+            is_transient_windows_io_error,
         )
         .expect_err("access-denied must remain visible after bounded retries");
 
         assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(calls, 12);
+        assert_eq!(sleeps.len(), 11);
+        assert!(sleeps
+            .iter()
+            .all(|delay| *delay <= Duration::from_millis(40)));
+        assert_eq!(sleeps.last(), Some(&Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn transient_windows_read_errors_back_off_and_succeed_with_bounded_sleeps() {
+        let mut failures = VecDeque::from([
+            io::Error::from_raw_os_error(5),
+            io::Error::from_raw_os_error(32),
+            io::Error::from_raw_os_error(33),
+        ]);
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let bytes = read_file_with(
+            || {
+                calls += 1;
+                failures
+                    .pop_front()
+                    .map_or_else(|| Ok(vec![10, 20, 30]), Err)
+            },
+            |delay| sleeps.push(delay),
+            short_policy(5),
+        )
+        .expect("transient read errors should recover");
+
+        assert_eq!(bytes, vec![10, 20, 30]);
+        assert_eq!(calls, 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8)
+            ]
+        );
+    }
+
+    #[test]
+    fn non_retryable_windows_read_error_fails_immediately() {
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let error = read_file_with(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(2))
+            },
+            |delay| sleeps.push(delay),
+            short_policy(5),
+        )
+        .expect_err("not-found must not be retried");
+
+        assert_eq!(error.raw_os_error(), Some(2));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn exhausted_windows_read_retries_return_last_error_without_waiting_forever() {
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let error = read_file_with(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(32))
+            },
+            |delay| sleeps.push(delay),
+            IoRetryPolicy {
+                max_attempts: 12,
+                initial_backoff: Duration::from_millis(2),
+                max_backoff: Duration::from_millis(40),
+            },
+        )
+        .expect_err("persistent sharing violations must remain visible");
+
+        assert_eq!(error.raw_os_error(), Some(32));
         assert_eq!(calls, 12);
         assert_eq!(sleeps.len(), 11);
         assert!(sleeps

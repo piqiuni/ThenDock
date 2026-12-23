@@ -49,8 +49,9 @@ Set `CARGO_BUILD_JOBS=2` while Alpha workers compile concurrently.
 - **Windows atomic replacement:** run
   `cargo test --locked -p thendock-privacy --lib fsutil::tests -- --nocapture`.
   Require all tests to pass. The deterministic policy tests cover transient
-  access-denied, sharing-violation and lock-violation retries, immediate failure
-  for non-retryable errors, and bounded exhaustion. The real Windows file test
+  access-denied, sharing-violation and lock-violation retries for both atomic
+  replacement and encrypted-record reads, immediate failure for non-retryable
+  errors including not-found, and bounded exhaustion. The real Windows file test
   holds the destination without delete sharing, requires the original bytes and
   unique temporary-file cleanup to remain intact, then succeeds after release.
 - **Concurrent consent transitions:** run
@@ -61,7 +62,8 @@ Set `CARGO_BUILD_JOBS=2` while Alpha workers compile concurrently.
   transitions plus a final denial. Every successful save must be immediately
   visible with a new transition identifier; readers must never observe unknown,
   torn, fabricated or regressed state, and the final scheduler counts must stop
-  increasing.
+  increasing. The read path retries only the bounded Windows sharing/lock error
+  window; malformed or unauthenticated ciphertext still fails closed as unknown.
 - **Storage benchmark:** run
   `cargo test --locked -p thendock-app --release --test encrypted_store_benchmark -- --ignored --nocapture --test-threads=1`.
   This synthetic metadata benchmark reports record counts, database bytes,

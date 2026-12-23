@@ -7,7 +7,7 @@ use serde::Serialize;
 use thendock_core::{BlobStore, CoreError, CoreResult};
 
 use crate::crypto::{FieldCipher, KeyProvider};
-use crate::fsutil::{atomic_write, random_id};
+use crate::fsutil::{atomic_write, random_id, read_file};
 
 pub struct EncryptedBlobStore {
     root: PathBuf,
@@ -266,7 +266,7 @@ impl EncryptedJsonStore {
     pub fn get<T: DeserializeOwned>(&self, id: &str) -> CoreResult<T> {
         let path = self.path_for(id)?;
         let key = self.keys.current_key()?;
-        let envelope = fs::read(path).map_err(|error| {
+        let envelope = read_file(&path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 CoreError::NotFound("encrypted_record_not_found".into())
             } else {
