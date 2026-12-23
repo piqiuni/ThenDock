@@ -20,8 +20,9 @@ use windows::Win32::System::Wmi::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_NamePropertyId,
-    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_ValuePatternId, UIA_PROPERTY_ID,
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_NamePropertyId,
+    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_ValuePatternId, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::Shell::CommandLineToArgvW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -35,8 +36,8 @@ use crate::browser::{
     looks_like_url, BrowserKind, BrowserOsBackend, BrowserOsSnapshot, BrowserOsTab, BrowserOsWindow,
 };
 use crate::vscode::{
-    EditorOsBackend, EditorOsProfile, EditorOsSnapshot, EditorOsWindow, EditorWindowState,
-    OpenEditorFile,
+    EditorOsBackend, EditorOsProfile, EditorOsSnapshot, EditorOsWindow, EditorPosition,
+    EditorWindowState, OpenEditorFile,
 };
 
 /// Read-only Win32/WMI/UI Automation backend.
@@ -697,48 +698,182 @@ fn browser_uia_tabs(
     Some(tabs)
 }
 
-fn editor_uia_open_files(automation: &IUIAutomation, hwnd: usize) -> Vec<OpenEditorFile> {
+#[derive(Default)]
+struct EditorUiaReadback {
+    open_files: Vec<OpenEditorFile>,
+}
+
+fn editor_element_text_candidates(element: &IUIAutomationElement) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Ok(name) = unsafe { element.CurrentName() } {
+        candidates.push(name.to_string());
+    }
+    if let Ok(help) = unsafe { element.CurrentHelpText() } {
+        candidates.push(help.to_string());
+    }
+    if let Some(value) = element_value(element) {
+        candidates.push(value);
+    }
+    candidates
+}
+
+fn parse_editor_status_position(value: &str) -> Option<EditorPosition> {
+    let normalized = value.trim().replace(['\u{ff0c}', '\u{3001}'], ",");
+    if normalized.len() > 80 {
+        return None;
+    }
+    let (line_part, column_part) = normalized.split_once(',')?;
+    let line = parse_editor_status_component(line_part, &["line", "ln", "\u{884c}"])?;
+    let column = parse_editor_status_component(column_part, &["column", "col", "\u{5217}"])?;
+    (line > 0 && column > 0).then_some(EditorPosition { line, column })
+}
+
+fn parse_editor_status_component(value: &str, prefixes: &[&str]) -> Option<u32> {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    let mut remainder = None;
+    for prefix in prefixes {
+        if lower.starts_with(prefix) {
+            remainder = Some(value.get(prefix.len()..)?.trim());
+            break;
+        }
+    }
+    let remainder = remainder?;
+    (!remainder.is_empty() && remainder.chars().all(|ch| ch.is_ascii_digit()))
+        .then(|| remainder.parse().ok())
+        .flatten()
+}
+
+fn collect_editor_status_position(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    control_type: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+    positions: &mut Vec<EditorPosition>,
+) {
+    let Some(condition) = property_condition(
+        automation,
+        UIA_ControlTypePropertyId,
+        VARIANT::from(control_type.0),
+    ) else {
+        return;
+    };
+    let Ok(elements) = (unsafe { root.FindAll(TreeScope_Descendants, &condition) }) else {
+        return;
+    };
+    let Ok(count) = (unsafe { elements.Length() }) else {
+        return;
+    };
+    if count <= 0 || count > 512 {
+        return;
+    }
+    for index in 0..count {
+        let Ok(element) = (unsafe { elements.GetElement(index) }) else {
+            continue;
+        };
+        for candidate in editor_element_text_candidates(&element) {
+            if let Some(position) = parse_editor_status_position(&candidate) {
+                if !positions.contains(&position) {
+                    positions.push(position);
+                }
+            }
+        }
+    }
+}
+
+fn editor_uia_status_position(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+) -> Option<EditorPosition> {
+    let mut positions = Vec::new();
+    collect_editor_status_position(automation, root, UIA_TextControlTypeId, &mut positions);
+    collect_editor_status_position(automation, root, UIA_ButtonControlTypeId, &mut positions);
+    (positions.len() == 1).then(|| positions.remove(0))
+}
+
+fn assign_editor_uia_position(
+    files: &mut [OpenEditorFile],
+    selected_paths: &[PathBuf],
+    position: EditorPosition,
+) -> bool {
+    let active_path = if selected_paths.len() == 1 {
+        selected_paths.first().cloned()
+    } else if selected_paths.is_empty() && files.len() == 1 {
+        files.first().map(|file| file.path.clone())
+    } else {
+        None
+    };
+    let Some(active_path) = active_path else {
+        return false;
+    };
+    let Some(file) = files
+        .iter_mut()
+        .find(|file| path_eq(&file.path, &active_path))
+    else {
+        return false;
+    };
+    file.position = Some(position);
+    true
+}
+
+fn editor_uia_open_files(automation: &IUIAutomation, hwnd: usize) -> EditorUiaReadback {
     let Ok(root) = (unsafe { automation.ElementFromHandle(HWND(hwnd as *mut c_void)) }) else {
-        return Vec::new();
+        return EditorUiaReadback::default();
     };
     let Some(condition) = property_condition(
         automation,
         UIA_ControlTypePropertyId,
         VARIANT::from(UIA_TabItemControlTypeId.0),
     ) else {
-        return Vec::new();
+        return EditorUiaReadback::default();
     };
     let Ok(elements) = (unsafe { root.FindAll(TreeScope_Descendants, &condition) }) else {
-        return Vec::new();
+        return EditorUiaReadback::default();
     };
     let Ok(count) = (unsafe { elements.Length() }) else {
-        return Vec::new();
+        return EditorUiaReadback::default();
     };
     if count <= 0 || count > MAX_UIA_ELEMENTS {
-        return Vec::new();
+        return EditorUiaReadback::default();
     }
     let mut files = Vec::new();
+    let mut selected_paths = Vec::new();
     for index in 0..count {
         let Ok(element) = (unsafe { elements.GetElement(index) }) else {
             continue;
         };
-        let mut candidates = Vec::new();
-        if let Ok(name) = unsafe { element.CurrentName() } {
-            candidates.push(name.to_string());
-        }
-        if let Ok(help) = unsafe { element.CurrentHelpText() } {
-            candidates.push(help.to_string());
-        }
-        if let Some(value) = element_value(&element) {
-            candidates.push(value);
-        }
-        for candidate in candidates {
+        let mut tab_paths = Vec::new();
+        for candidate in editor_element_text_candidates(&element) {
             let path = PathBuf::from(candidate.trim());
             if path.is_absolute()
                 && fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
-                && !files
+                && !tab_paths
                     .iter()
-                    .any(|file: &OpenEditorFile| path_eq(&file.path, &path))
+                    .any(|existing: &PathBuf| path_eq(existing, &path))
+            {
+                tab_paths.push(path);
+            }
+        }
+        let selected = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        }
+        .ok()
+        .and_then(|pattern| unsafe { pattern.CurrentIsSelected() }.ok())
+        .is_some_and(|selected| selected.0 != 0);
+        if selected && tab_paths.len() == 1 {
+            let path = tab_paths[0].clone();
+            if !selected_paths
+                .iter()
+                .any(|existing: &PathBuf| path_eq(existing, &path))
+            {
+                selected_paths.push(path);
+            }
+        }
+        for path in tab_paths {
+            if !files
+                .iter()
+                .any(|file: &OpenEditorFile| path_eq(&file.path, &path))
             {
                 files.push(OpenEditorFile {
                     path,
@@ -747,7 +882,10 @@ fn editor_uia_open_files(automation: &IUIAutomation, hwnd: usize) -> Vec<OpenEdi
             }
         }
     }
-    files
+    if let Some(position) = editor_uia_status_position(automation, &root) {
+        assign_editor_uia_position(&mut files, &selected_paths, position);
+    }
+    EditorUiaReadback { open_files: files }
 }
 
 impl WindowsNativeOsBackend {
@@ -851,7 +989,7 @@ impl WindowsNativeOsBackend {
             let mut open_files: Vec<OpenEditorFile> = Vec::new();
             if profile_verified {
                 if let Some(uia) = uia.as_ref() {
-                    for file in editor_uia_open_files(&uia.automation, window.hwnd) {
+                    for file in editor_uia_open_files(&uia.automation, window.hwnd).open_files {
                         if !open_files
                             .iter()
                             .any(|existing| path_eq(&existing.path, &file.path))
@@ -1038,6 +1176,82 @@ impl EditorOsBackend for WindowsNativeOsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_status_readback_parses_only_bounded_english_and_chinese_coordinates() {
+        assert_eq!(
+            parse_editor_status_position("Ln 12, Col 4"),
+            Some(EditorPosition {
+                line: 12,
+                column: 4
+            })
+        );
+        assert_eq!(
+            parse_editor_status_position("Line 7, Column 2"),
+            Some(EditorPosition { line: 7, column: 2 })
+        );
+        assert_eq!(
+            parse_editor_status_position("\u{884c} 9\u{ff0c}\u{5217} 3"),
+            Some(EditorPosition { line: 9, column: 3 })
+        );
+        for invalid in [
+            "",
+            "Ln 0, Col 1",
+            "Ln 1, Col 0",
+            "prefix Ln 1, Col 2",
+            "Ln 1, Col 2 suffix",
+            "Ln -1, Col 2",
+        ] {
+            assert_eq!(parse_editor_status_position(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn editor_position_is_attached_only_to_one_uniquely_selected_tab() {
+        let first = PathBuf::from("C:/synthetic/first.rs");
+        let second = PathBuf::from("C:/synthetic/second.rs");
+        let mut files = vec![
+            OpenEditorFile {
+                path: first.clone(),
+                position: None,
+            },
+            OpenEditorFile {
+                path: second.clone(),
+                position: None,
+            },
+        ];
+        let position = EditorPosition { line: 8, column: 3 };
+
+        assert!(!assign_editor_uia_position(
+            &mut files,
+            &[first.clone(), second.clone()],
+            position
+        ));
+        assert!(files.iter().all(|file| file.position.is_none()));
+
+        assert!(assign_editor_uia_position(
+            &mut files,
+            std::slice::from_ref(&second),
+            position
+        ));
+        assert!(files[0].position.is_none());
+        assert_eq!(files[1].position, Some(position));
+
+        let mut single = vec![OpenEditorFile {
+            path: first.clone(),
+            position: None,
+        }];
+        assert!(assign_editor_uia_position(&mut single, &[], position));
+        assert_eq!(single[0].position, Some(position));
+
+        single.push(OpenEditorFile {
+            path: second,
+            position: None,
+        });
+        single[0].position = None;
+        assert!(!assign_editor_uia_position(&mut single, &[], position));
+        assert!(single.iter().all(|file| file.position.is_none()));
+    }
 
     #[test]
     fn window_locator_round_trips_and_rejects_malformed_values() {

@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +15,8 @@ use crate::installation::{AppKind, InstallationInfo, InstallationProbe, SystemIn
 use crate::launcher::{CommandSpec, ProcessLauncher, SystemProcessLauncher};
 use crate::native::{run_with_timeout, DEFAULT_INSPECTION_TIMEOUT};
 use crate::version::{
-    assess_versioned_file, FileKind, FileProbe, FileProbeResult, FileTargetCheck, SystemFileProbe,
-    SystemVersionProbe, VersionProbe,
+    assess_versioned_file, file_metadata_evidence, FileKind, FileMetadata, FileProbe,
+    FileProbeResult, FileTargetCheck, SystemFileProbe, SystemVersionProbe, VersionProbe,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,7 +207,7 @@ impl VSCodeAdapter {
             Arc::new(NativeEditorInspector::windows_system()),
             Arc::new(SystemInstallationProbe),
             Arc::new(SystemFileProbe),
-            Arc::new(SystemVersionProbe::default()),
+            Arc::new(SystemVersionProbe::default().with_content_hash(true)),
         )
     }
 
@@ -227,6 +229,61 @@ impl VSCodeAdapter {
 }
 
 impl VSCodeAdapter {
+    fn capture_fingerprint(&self, path: &Path, metadata: &FileMetadata) -> TargetFingerprint {
+        TargetFingerprint {
+            metadata: Some(file_metadata_evidence(metadata)),
+            content_hash: self
+                .version_probe
+                .probe(path)
+                .ok()
+                .and_then(|version| version.content_hash),
+        }
+    }
+
+    fn fingerprint_unavailable_or_changed(
+        &self,
+        path: &Path,
+        metadata: &FileMetadata,
+        expected: Option<&TargetFingerprint>,
+    ) -> Option<&'static str> {
+        let Some(expected) = expected else {
+            return Some("The preview did not contain a confirmable file identity; preview again.");
+        };
+        let current = self.capture_fingerprint(path, metadata);
+        (&current != expected).then_some(
+            "A recorded file changed after preview; preview the current version again before restoring.",
+        )
+    }
+
+    fn prepare_file_position(&self, file: &mut StateFile, reasons: &mut Vec<String>) {
+        let Some(position) = file.position else {
+            file.launch_position = None;
+            file.position_status = None;
+            return;
+        };
+        let validation = validate_local_position(&file.path, position);
+        file.position_status = Some(validation);
+        match validation {
+            PositionValidation::Valid => {
+                file.launch_position = Some(position);
+            }
+            PositionValidation::OutOfBounds => {
+                file.launch_position = None;
+                push_unique(
+                    reasons,
+                    "A requested editor line or column is outside the current file; the file will open without a position jump and the location cannot be verified.",
+                );
+            }
+            PositionValidation::Unavailable => {
+                file.launch_position = None;
+                push_unique(
+                    reasons,
+                    "A requested editor line or column could not be checked against the file; the file will open without a position jump and the location cannot be verified.",
+                );
+            }
+        }
+    }
+
     fn verify_item(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
         let Some(state) = parse_state(item) else {
             return Ok(item_result(
@@ -250,29 +307,47 @@ impl VSCodeAdapter {
             }
         }
         if let Some(file) = state.workspace_file.as_deref() {
-            if !matches!(
-                self.file_probe.probe(file),
-                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File
+            let metadata = match self.file_probe.probe(file) {
+                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
+                    metadata
+                }
+                _ => {
+                    return Ok(item_result(
+                        item,
+                        RestoreStatus::Unknown,
+                        "The recorded workspace file is no longer available; check Visual Studio Code before retrying.",
+                        false,
+                    ));
+                }
+            };
+            if let Some(reason) = self.fingerprint_unavailable_or_changed(
+                file,
+                &metadata,
+                state.workspace_file_fingerprint.as_ref(),
             ) {
-                return Ok(item_result(
-                    item,
-                    RestoreStatus::Unknown,
-                    "The recorded workspace file is no longer available; check Visual Studio Code before retrying.",
-                    false,
-                ));
+                return Ok(item_result(item, RestoreStatus::Unknown, reason, false));
             }
         }
         for file in &state.files {
-            if !matches!(
-                self.file_probe.probe(&file.path),
-                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File
+            let metadata = match self.file_probe.probe(&file.path) {
+                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
+                    metadata
+                }
+                _ => {
+                    return Ok(item_result(
+                        item,
+                        RestoreStatus::Unknown,
+                        "A recorded file is no longer available; check Visual Studio Code before retrying.",
+                        false,
+                    ));
+                }
+            };
+            if let Some(reason) = self.fingerprint_unavailable_or_changed(
+                &file.path,
+                &metadata,
+                file.fingerprint.as_ref(),
             ) {
-                return Ok(item_result(
-                    item,
-                    RestoreStatus::Unknown,
-                    "A recorded file is no longer available; check Visual Studio Code before retrying.",
-                    false,
-                ));
+                return Ok(item_result(item, RestoreStatus::Unknown, reason, false));
             }
         }
         let session = match self.inspector.inspect() {
@@ -294,13 +369,25 @@ impl VSCodeAdapter {
             &state.files,
         );
         match matched {
-            Some(matched) if matched.all_files_open => Ok(item_result(
+            ExistingMatchOutcome::Found(matched) if matched.all_files_open => Ok(item_result(
                 item,
                 RestoreStatus::Succeeded,
-                "Verified the matching Visual Studio Code window and recorded files.",
+                "Verified the unique matching Visual Studio Code window, recorded files, and requested positions through a fresh editor readback.",
                 true,
             )),
-            _ => Ok(item_result(
+            ExistingMatchOutcome::Found(matched) if matched.all_objects_open => Ok(item_result(
+                item,
+                RestoreStatus::Succeeded,
+                "Verified the recorded Visual Studio Code objects in the unique matching window, but the requested line or column could not be independently read back.",
+                false,
+            )),
+            ExistingMatchOutcome::Ambiguous => Ok(item_result(
+                item,
+                RestoreStatus::Unknown,
+                "Multiple Visual Studio Code windows match the recorded target; the correct window and position could not be identified without acting on an ambiguous target.",
+                false,
+            )),
+            ExistingMatchOutcome::None | ExistingMatchOutcome::Found(_) => Ok(item_result(
                 item,
                 RestoreStatus::Unknown,
                 "The matching Visual Studio Code window or files were not confirmed; check the editor before retrying.",
@@ -315,7 +402,7 @@ fn parse_state(item: &RestorePlanItem) -> Option<VSCodeExecutionState> {
         .current_state
         .as_deref()
         .and_then(|state| serde_json::from_str::<VSCodeExecutionState>(state).ok())?;
-    if state.schema > 1 {
+    if state.schema > 2 {
         return None;
     }
     let has_workspace = state.workspace_root.is_some() || state.workspace_file.is_some();
@@ -375,7 +462,14 @@ fn plan_title(observation: &Observation, request: &ParsedRequest) -> String {
 struct ExistingMatch<'a> {
     window: &'a EditorWindowState,
     workspace_matched: bool,
+    all_objects_open: bool,
     all_files_open: bool,
+}
+
+enum ExistingMatchOutcome<'a> {
+    Found(ExistingMatch<'a>),
+    Ambiguous,
+    None,
 }
 
 fn match_existing_window<'a>(
@@ -384,7 +478,7 @@ fn match_existing_window<'a>(
     workspace_root: Option<&Path>,
     workspace_file: Option<&Path>,
     files: &[StateFile],
-) -> Option<ExistingMatch<'a>> {
+) -> ExistingMatchOutcome<'a> {
     let candidates: Vec<&EditorWindowState> = session
         .windows
         .iter()
@@ -392,7 +486,7 @@ fn match_existing_window<'a>(
         .collect();
     let has_workspace = workspace_root.is_some() || workspace_file.is_some();
     if has_workspace {
-        return candidates
+        let matches = candidates
             .into_iter()
             .filter(|window| {
                 workspace_root
@@ -412,41 +506,87 @@ fn match_existing_window<'a>(
                         })
                         .unwrap_or(true)
             })
-            .map(|window| ExistingMatch {
-                workspace_matched: true,
-                all_files_open: open_files_cover(window, files),
-                window,
+            .map(|window| {
+                let all_objects_open = open_objects_cover(window, files);
+                ExistingMatch {
+                    workspace_matched: true,
+                    all_objects_open,
+                    all_files_open: all_objects_open && open_files_cover(window, files),
+                    window,
+                }
             })
-            .max_by_key(|matched| usize::from(matched.all_files_open));
-    }
-    if files.is_empty() {
-        return None;
-    }
-    candidates
-        .into_iter()
-        .map(|window| ExistingMatch {
-            window,
-            workspace_matched: false,
-            all_files_open: open_files_cover(window, files),
-        })
-        .filter(|matched| matched.all_files_open || open_file_count(matched.window, files) > 0)
-        .max_by_key(|matched| {
+            .collect();
+        return select_unique_match(matches, |matched| {
             (
                 usize::from(matched.all_files_open),
-                open_file_count(matched.window, files),
+                open_object_count(matched.window, files),
             )
+        });
+    }
+    if files.is_empty() {
+        return ExistingMatchOutcome::None;
+    }
+    let matches = candidates
+        .into_iter()
+        .filter_map(|window| {
+            let all_objects_open = open_objects_cover(window, files);
+            let object_count = open_object_count(window, files);
+            (object_count > 0).then_some(ExistingMatch {
+                window,
+                workspace_matched: false,
+                all_objects_open,
+                all_files_open: all_objects_open && open_files_cover(window, files),
+            })
         })
+        .collect();
+    select_unique_match(matches, |matched| {
+        (
+            usize::from(matched.all_files_open),
+            open_object_count(matched.window, files),
+        )
+    })
+}
+
+fn select_unique_match<'a>(
+    mut matches: Vec<ExistingMatch<'a>>,
+    score: impl Fn(&ExistingMatch<'a>) -> (usize, usize),
+) -> ExistingMatchOutcome<'a> {
+    let Some(best_score) = matches.iter().map(&score).max() else {
+        return ExistingMatchOutcome::None;
+    };
+    let mut best = matches
+        .drain(..)
+        .filter(|matched| score(matched) == best_score);
+    let Some(only) = best.next() else {
+        return ExistingMatchOutcome::None;
+    };
+    if best.next().is_some() {
+        ExistingMatchOutcome::Ambiguous
+    } else {
+        ExistingMatchOutcome::Found(only)
+    }
 }
 
 fn open_files_cover(window: &EditorWindowState, files: &[StateFile]) -> bool {
     files.iter().all(|file| open_file_matches(window, file))
 }
 
-fn open_file_count(window: &EditorWindowState, files: &[StateFile]) -> usize {
+fn open_objects_cover(window: &EditorWindowState, files: &[StateFile]) -> bool {
+    files.iter().all(|file| open_object_matches(window, file))
+}
+
+fn open_object_count(window: &EditorWindowState, files: &[StateFile]) -> usize {
     files
         .iter()
-        .filter(|file| open_file_matches(window, file))
+        .filter(|file| open_object_matches(window, file))
         .count()
+}
+
+fn open_object_matches(window: &EditorWindowState, file: &StateFile) -> bool {
+    window
+        .open_files
+        .iter()
+        .any(|open| paths_equal(&open.path, &file.path))
 }
 
 fn open_file_matches(window: &EditorWindowState, file: &StateFile) -> bool {
@@ -455,7 +595,9 @@ fn open_file_matches(window: &EditorWindowState, file: &StateFile) -> bool {
             return false;
         }
         match (file.position, open.position) {
-            (Some(expected), Some(actual)) => expected == actual,
+            (Some(expected), Some(actual)) => {
+                file.position_status == Some(PositionValidation::Valid) && expected == actual
+            }
             (Some(_), None) => false,
             (None, _) => true,
         }
@@ -471,10 +613,17 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    ReuseExisting,
+    NewWindow,
+}
+
 fn planned_commands(
     installation: &InstallationInfo,
     state: &VSCodeExecutionState,
     workspace_matched: bool,
+    mode: LaunchMode,
 ) -> Vec<CommandSpec> {
     let program = installation
         .executable
@@ -482,17 +631,32 @@ fn planned_commands(
         .unwrap_or_else(|| PathBuf::from("code"));
     let mut commands = Vec::new();
     let has_workspace = state.workspace_root.is_some() || state.workspace_file.is_some();
+    let mut fresh_window = mode == LaunchMode::NewWindow;
     if has_workspace && !workspace_matched {
         if let Some(workspace) = state
             .workspace_file
             .as_ref()
             .or(state.workspace_root.as_ref())
         {
-            commands.push(build_command(&program, state, None, workspace));
+            commands.push(build_command(
+                &program,
+                state,
+                None,
+                workspace,
+                !fresh_window,
+            ));
+            fresh_window = false;
         }
     }
     for file in &state.files {
-        commands.push(build_command(&program, state, file.position, &file.path));
+        commands.push(build_command(
+            &program,
+            state,
+            file.launch_position,
+            &file.path,
+            !fresh_window,
+        ));
+        fresh_window = false;
     }
     commands
 }
@@ -502,6 +666,7 @@ fn build_command(
     state: &VSCodeExecutionState,
     position: Option<EditorPosition>,
     path: &Path,
+    reuse_window: bool,
 ) -> CommandSpec {
     let mut spec = CommandSpec::new(program.to_path_buf());
     if let Some(profile) = state.profile.as_deref() {
@@ -510,7 +675,11 @@ fn build_command(
     if let Some(remote) = state.remote_target.as_deref() {
         spec = spec.arg_pair("--remote", remote);
     }
-    spec = spec.arg("--reuse-window");
+    spec = spec.arg(if reuse_window {
+        "--reuse-window"
+    } else {
+        "--new-window"
+    });
     if let Some(position) = position {
         let goto = format!("{}:{}:{}", path.display(), position.line, position.column);
         spec.arg_pair("--goto", goto)
@@ -572,22 +741,37 @@ impl VSCodeAdapter {
                 Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::Directory
             )
         });
-        let valid_workspace_file = state.workspace_file.clone().filter(|file| {
-            matches!(
-                self.file_probe.probe(file),
-                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File
-            )
-        });
+        let valid_workspace_file = match state.workspace_file.as_ref() {
+            Some(file) => match self.file_probe.probe(file) {
+                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
+                    if let Some(reason) = self.fingerprint_unavailable_or_changed(
+                        file,
+                        &metadata,
+                        state.workspace_file_fingerprint.as_ref(),
+                    ) {
+                        return Ok(item_result(item, RestoreStatus::Failed, reason, false));
+                    }
+                    Some(file.clone())
+                }
+                _ => None,
+            },
+            None => None,
+        };
         let mut valid_files = Vec::new();
         let mut missing_files = 0_usize;
         for file in &state.files {
-            if matches!(
-                self.file_probe.probe(&file.path),
-                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File
-            ) {
-                valid_files.push(file.clone());
-            } else {
-                missing_files += 1;
+            match self.file_probe.probe(&file.path) {
+                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
+                    if let Some(reason) = self.fingerprint_unavailable_or_changed(
+                        &file.path,
+                        &metadata,
+                        file.fingerprint.as_ref(),
+                    ) {
+                        return Ok(item_result(item, RestoreStatus::Failed, reason, false));
+                    }
+                    valid_files.push(file.clone());
+                }
+                _ => missing_files += 1,
             }
         }
         let has_workspace = valid_workspace_root.is_some() || valid_workspace_file.is_some();
@@ -609,16 +793,30 @@ impl VSCodeAdapter {
             Ok(session) => (Some(session), false),
             Err(_) => (None, true),
         };
+        let mut ambiguous_existing = false;
         let mut existing = session.as_ref().and_then(|session| {
-            match_existing_window(
+            match match_existing_window(
                 session,
                 state.profile.as_deref(),
                 state.workspace_root.as_deref(),
                 state.workspace_file.as_deref(),
                 &state.files,
-            )
+            ) {
+                ExistingMatchOutcome::Found(matched) => Some(matched),
+                ExistingMatchOutcome::Ambiguous => {
+                    ambiguous_existing = true;
+                    None
+                }
+                ExistingMatchOutcome::None => None,
+            }
         });
         let mut notes: Vec<String> = Vec::new();
+        if ambiguous_existing {
+            notes.push(
+                "multiple matching windows made reuse ambiguous; a separate new window was requested"
+                    .into(),
+            );
+        }
         if existing
             .as_ref()
             .is_some_and(|matched| matched.all_files_open)
@@ -699,7 +897,12 @@ impl VSCodeAdapter {
         let workspace_matched = existing
             .as_ref()
             .is_some_and(|matched| matched.workspace_matched);
-        let commands = planned_commands(&installation, &state, workspace_matched);
+        let launch_mode = if existing.is_some() {
+            LaunchMode::ReuseExisting
+        } else {
+            LaunchMode::NewWindow
+        };
+        let commands = planned_commands(&installation, &state, workspace_matched, launch_mode);
         if commands.is_empty() {
             return Ok(item_result(
                 item,
@@ -763,7 +966,7 @@ impl VSCodeAdapter {
             );
         }
         let refreshed = self.inspector.inspect().ok();
-        let matched = refreshed.as_ref().and_then(|session| {
+        let refreshed_match = refreshed.as_ref().map(|session| {
             match_existing_window(
                 session,
                 state.profile.as_deref(),
@@ -771,8 +974,21 @@ impl VSCodeAdapter {
                 state.workspace_file.as_deref(),
                 &state.files,
             )
-            .filter(|matched| matched.all_files_open)
         });
+        let matched = match refreshed_match.as_ref() {
+            Some(ExistingMatchOutcome::Found(matched)) if matched.all_files_open => Some(matched),
+            _ => None,
+        };
+        let objects_confirmed = matches!(
+            refreshed_match.as_ref(),
+            Some(ExistingMatchOutcome::Found(matched)) if matched.all_objects_open
+        );
+        if matches!(refreshed_match, Some(ExistingMatchOutcome::Ambiguous)) {
+            notes.push(
+                "the final readback matched multiple windows and could not identify a unique target"
+                    .into(),
+            );
+        }
         if let Some(matched) = matched.as_ref() {
             match self.place_window_for_bounds(matched.window, state.adapted_bounds) {
                 Ok(Some(note)) => notes.push(note.into()),
@@ -805,16 +1021,25 @@ impl VSCodeAdapter {
         } else {
             format!(" ({})", notes.join("; "))
         };
+        let requested_position = state.files.iter().any(|file| file.position.is_some());
         Ok(item_result(
             item,
             RestoreStatus::Succeeded,
             if verified {
                 format!(
-                    "Opened Visual Studio Code with --reuse-window and verified the recorded targets{suffix}."
+                    "Verified the unique Visual Studio Code window, recorded objects, and requested line/column positions through a fresh readback{suffix}."
+                )
+            } else if objects_confirmed && requested_position {
+                format!(
+                    "Visual Studio Code opened the recorded objects in the unique target window, but the requested line/column could not be independently verified{suffix}."
+                )
+            } else if objects_confirmed {
+                format!(
+                    "Visual Studio Code opened the recorded objects in the unique target window{suffix}."
                 )
             } else {
                 format!(
-                    "Visual Studio Code launch commands were accepted{suffix}; the window may still be starting, so the final state was not verified."
+                    "Visual Studio Code launch commands were accepted{suffix}; the final window, object, or position state could not be uniquely verified."
                 )
             },
             verified,
@@ -897,6 +1122,27 @@ struct StateFile {
     path: PathBuf,
     #[serde(default)]
     position: Option<EditorPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_position: Option<EditorPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position_status: Option<PositionValidation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<TargetFingerprint>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PositionValidation {
+    Valid,
+    OutOfBounds,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct TargetFingerprint {
+    metadata: Option<VersionEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_hash: Option<VersionEvidence>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -911,6 +1157,8 @@ struct VSCodeExecutionState {
     workspace_root: Option<PathBuf>,
     #[serde(default)]
     workspace_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_file_fingerprint: Option<TargetFingerprint>,
     #[serde(default)]
     files: Vec<StateFile>,
     #[serde(default)]
@@ -964,6 +1212,63 @@ fn json_u32(value: &serde_json::Value) -> Option<u32> {
 
 fn valid_position(line: u32, column: u32) -> Option<EditorPosition> {
     (line > 0 && column > 0).then_some(EditorPosition { line, column })
+}
+
+fn validate_local_position(path: &Path, position: EditorPosition) -> PositionValidation {
+    let Ok(file) = File::open(path) else {
+        return PositionValidation::Unavailable;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line_bytes = Vec::new();
+    let mut line_number = 0_u32;
+    let mut ended_with_newline = false;
+    loop {
+        line_bytes.clear();
+        match reader.read_until(b'\n', &mut line_bytes) {
+            Ok(0) => {
+                return if line_number == 0 {
+                    if position.line == 1 && position.column == 1 {
+                        PositionValidation::Valid
+                    } else {
+                        PositionValidation::OutOfBounds
+                    }
+                } else if ended_with_newline
+                    && position.line == line_number.saturating_add(1)
+                    && position.column == 1
+                {
+                    PositionValidation::Valid
+                } else {
+                    PositionValidation::OutOfBounds
+                };
+            }
+            Ok(_) => {
+                ended_with_newline = line_bytes.ends_with(b"\n");
+                line_number = line_number.saturating_add(1);
+                if line_number != position.line {
+                    continue;
+                }
+                let content = strip_line_ending(&line_bytes);
+                let columns = String::from_utf8_lossy(content).encode_utf16().count();
+                let max_column = columns.saturating_add(1);
+                return if usize::try_from(position.column).is_ok_and(|value| value <= max_column) {
+                    PositionValidation::Valid
+                } else {
+                    PositionValidation::OutOfBounds
+                };
+            }
+            Err(_) => return PositionValidation::Unavailable,
+        }
+    }
+}
+
+fn strip_line_ending(mut line: &[u8]) -> &[u8] {
+    if line.ends_with(b"\n") {
+        line = &line[..line.len() - 1];
+    }
+    if line.ends_with(b"\r") {
+        line = &line[..line.len() - 1];
+    }
+    line
 }
 
 fn extract_target(observation: &Observation) -> Option<RestoreTarget> {
@@ -1314,6 +1619,9 @@ impl VSCodeAdapter {
                     scan.valid_files.push(StateFile {
                         path: file.path.clone(),
                         position: file.position,
+                        launch_position: None,
+                        position_status: None,
+                        fingerprint: None,
                     });
                 }
                 FileTargetCheck::Changed { diff, .. } => {
@@ -1324,6 +1632,9 @@ impl VSCodeAdapter {
                     scan.valid_files.push(StateFile {
                         path: file.path.clone(),
                         position: file.position,
+                        launch_position: None,
+                        position_status: None,
+                        fingerprint: None,
                     });
                 }
                 FileTargetCheck::Unknown { reason, .. } => {
@@ -1338,6 +1649,9 @@ impl VSCodeAdapter {
                     scan.valid_files.push(StateFile {
                         path: file.path.clone(),
                         position: file.position,
+                        launch_position: None,
+                        position_status: None,
+                        fingerprint: None,
                     });
                 }
             }
@@ -1428,6 +1742,21 @@ impl VSCodeAdapter {
         if let Some(reason) = scan.unavailable_reason() {
             return Ok(unavailable_item(observation, &reason));
         }
+        let mut position_reasons = Vec::new();
+        for file in &mut scan.valid_files {
+            match self.file_probe.probe(&file.path) {
+                Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
+                    file.fingerprint = Some(self.capture_fingerprint(&file.path, &metadata));
+                }
+                _ => {
+                    file.fingerprint = None;
+                }
+            }
+            self.prepare_file_position(file, &mut position_reasons);
+        }
+        for reason in position_reasons {
+            push_unique(&mut scan.reasons, &reason);
+        }
         let (session, inspector_degraded) = match self.inspector.inspect() {
             Ok(session) => (Some(session), false),
             Err(_) => (None, true),
@@ -1435,7 +1764,7 @@ impl VSCodeAdapter {
         if inspector_degraded {
             push_unique(
                 &mut scan.reasons,
-                "Existing Visual Studio Code windows could not be inspected; opening with --reuse-window is best effort.",
+                "Existing Visual Studio Code windows could not be inspected; a separate new window will be requested without claiming reuse or location verification.",
             );
         }
         let valid_workspace_root = scan
@@ -1446,7 +1775,16 @@ impl VSCodeAdapter {
             .workspace_available
             .then(|| request.workspace_file.clone())
             .flatten();
-        let existing = session.as_ref().and_then(|session| {
+        let workspace_file_fingerprint =
+            valid_workspace_file
+                .as_deref()
+                .and_then(|file| match self.file_probe.probe(file) {
+                    Ok(FileProbeResult::Present(metadata)) if metadata.kind == FileKind::File => {
+                        Some(self.capture_fingerprint(file, &metadata))
+                    }
+                    _ => None,
+                });
+        let existing_outcome = session.as_ref().map(|session| {
             match_existing_window(
                 session,
                 request.profile.as_deref(),
@@ -1455,6 +1793,17 @@ impl VSCodeAdapter {
                 &scan.valid_files,
             )
         });
+        let ambiguous_existing = matches!(&existing_outcome, Some(ExistingMatchOutcome::Ambiguous));
+        if ambiguous_existing {
+            push_unique(
+                &mut scan.reasons,
+                "Multiple matching Visual Studio Code windows made reuse ambiguous; confirmation will request a separate new window without acting on one of the ambiguous windows.",
+            );
+        }
+        let existing = match existing_outcome {
+            Some(ExistingMatchOutcome::Found(matched)) => Some(matched),
+            Some(ExistingMatchOutcome::Ambiguous) | Some(ExistingMatchOutcome::None) | None => None,
+        };
         let existing_window_id = existing
             .as_ref()
             .map(|matched| matched.window.window_id.clone());
@@ -1467,14 +1816,21 @@ impl VSCodeAdapter {
             && (valid_workspace_root.is_some()
                 || valid_workspace_file.is_some()
                 || !scan.valid_files.is_empty());
+        let launch_mode = if existing.is_some() {
+            LaunchMode::ReuseExisting
+        } else {
+            LaunchMode::NewWindow
+        };
         let reuse_mode = if reuse_existing {
             "reuse_existing"
         } else if existing_window_id.is_some() {
             "reuse_window"
+        } else if ambiguous_existing {
+            "new_window_ambiguous"
         } else if inspector_degraded {
-            "best_effort_reuse_window"
+            "new_window_inspection_unavailable"
         } else {
-            "reuse_window"
+            "new_window"
         };
         let has_unknown = scan.unknown_metadata_files > 0
             || scan
@@ -1491,11 +1847,12 @@ impl VSCodeAdapter {
             "workspace_only"
         };
         let mut state = VSCodeExecutionState {
-            schema: 1,
+            schema: 2,
             profile: request.profile.clone(),
             remote_target: request.remote_target.clone(),
             workspace_root: valid_workspace_root,
             workspace_file: valid_workspace_file,
+            workspace_file_fingerprint,
             files: scan.valid_files,
             skipped_files: scan.missing_files + scan.unreadable_files,
             existing_window_id: existing_window_id.clone(),
@@ -1516,7 +1873,7 @@ impl VSCodeAdapter {
             "Reuse the existing Visual Studio Code window; the recorded targets are already open."
                 .to_owned()
         } else {
-            let commands = planned_commands(&installation, &state, workspace_matched);
+            let commands = planned_commands(&installation, &state, workspace_matched, launch_mode);
             if commands.is_empty() {
                 "Review the Visual Studio Code target before restoring.".into()
             } else {

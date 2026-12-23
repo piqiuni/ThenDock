@@ -9,7 +9,10 @@ targets in fresh temporary state.
 
 - `permission`: preview requires the shared `search_metadata` grant; confirm
   requires `restore`. Confirmation rechecks the current grant, cancels on
-  external revocation and never calls the restore backend after denial.
+  external revocation and never calls the restore backend after denial. The
+  engine also compares the opaque preview state, version diff, and proposed
+  action after revalidation; identity or version drift fails closed and requires
+  a fresh preview before execution.
 - `cancel`: an owner may explicitly cancel a pending plan with a current
   `search_metadata` grant. Preview and cancellation perform no launch. A
   cancelled or already-confirmed plan cannot be replayed.
@@ -30,8 +33,15 @@ targets in fresh temporary state.
   profile root; relative/control-character paths are rejected and the path is
   not repeated in the human-readable proposed action.
 - `vscode`: workspace, workspace file, files, profile and editor positions are
-  preserved; matching windows/files are reused; missing or removed files are
-  skipped and a later failure is verified before claiming success.
+  preserved. Preview records read-only metadata and content-hash fingerprints;
+  confirmation rejects identity or version drift instead of silently adopting a
+  changed target. Full paths, not basenames, bind same-named files to their
+  workspace. A unique matching window may be reused; ambiguous matches request
+  a separate new window without focusing or placing either candidate. The
+  Windows backend independently reads the selected UIA tab and a unique
+  English or Chinese status-bar `Ln/Col` value. Launch arguments are never
+  proof of position. Missing, out-of-bounds, unavailable, or stale positions
+  open only the available object (without `--goto`) and report `verified=false`.
 - `office`: Word reading position, Excel sheet/cell and PowerPoint slide are
   passed only after the engine's one-shot confirmation. The engine-normalized
   plan ID must still resolve the previewed action. Cancellation, a missing
@@ -75,6 +85,12 @@ Key regression names:
 - `preview_explains_dispositions_and_cancel_has_no_side_effects`
 - `chrome_and_edge_keep_browser_and_profile_identity_separate`
 - `confirmation_revalidates_target_and_skips_file_removed_after_preview`
+- `confirmation_rejects_changed_preview_identity_without_execute`
+- `confirmation_rejects_changed_preview_version_diff_without_execute`
+- `same_named_files_are_bound_to_the_recorded_workspace_not_the_basename`
+- `ambiguous_multi_window_matches_open_a_new_window_without_touching_either`
+- `out_of_bounds_position_opens_only_the_object_and_never_claims_location`
+- `editor_status_readback_parses_only_bounded_english_and_chinese_coordinates`
 - `restore_engine_confirms_word_excel_and_powerpoint_once_with_normalized_item_ids`
 - `engine_cancel_and_changed_target_never_launch_after_preview`
 - `restore_is_previewed_owned_and_confirmed`
@@ -100,6 +116,12 @@ remain `BLOCKED`.
 - `PASS` (synthetic): browser and VS Code engine tests cover identity, reuse,
   position, version changes, removed targets, isolated browser profile roots
   and confirmation replay.
+- `PASS` (synthetic, #87): VS Code tests cover immutable preview
+  identity/version confirmation, same-named files in separate workspaces,
+  ambiguous multi-window handling, out-of-bounds and unavailable positions,
+  bounded inspection timeout, and independent UIA status-bar parsing. Native
+  tests use the `NativeEditorInspector` backend contract and a temporary
+  project; no real Visual Studio Code window was launched.
 - `PASS` (real Windows, Edge 159.0.4402.72): a run-owned
   `--user-data-dir` and unique profile opened a synthetic loopback page. Native
   UIA inspection read the localized omnibox and selected tab without side
@@ -159,8 +181,12 @@ remain `BLOCKED`.
   command evaluation.
 - `PASS`: permission revocation/cancellation through the shared MCP service is
   covered by the existing production-oriented `restore_permissions` tests.
+- `BLOCKED`: real authorized Visual Studio Code position readback through the
+  Windows UIA backend. Synthetic parser and backend-contract tests do not prove
+  that the installed VS Code version exposes its selected tab and status-bar
+  coordinate exactly as expected.
 - `BLOCKED`: verified WPS Writer/Spreadsheets/Presentation, Microsoft
-  Word/Excel/PowerPoint and VS Code line/column position readback. Browser
+  Word/Excel/PowerPoint position readback. Browser
   launch/reuse is covered for Edge and Chrome; opening a document is not a
   substitute for verified Office or editor positions.
 
