@@ -64,11 +64,13 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
 - `PASS`：`modules-quick-search` 合成 E2E、模块/资源面板依赖与 `fail_closed` 显式重置、
   独立快捷搜索页认证、中文/路径/标点结果、方向键选择、Enter 目标 IPC 与 Esc 关闭；
   Rust 测试覆盖生产托盘热键注册/注销与同一 UI 会话命令复用。
-- `PASS`：本地最终集成与 `Windows Beta CI` 均运行 fmt、workspace all-targets tests、
-  严格 Clippy、九条 `Mode CI` Edge 合成旅程、`test-verify`、模块生命周期门禁自测、
-  release-gates 合成自测、13 文件/5 可执行包构建与整包 verifier。`Mode CI` 报告为
-  `status=PASS`、`selected_features=9`、`missing_required_features=[]`、
-  `cleanup.status=PASS`、`scratch_removed=true`、`evidence_retained=true`。
+- `PASS`（本地）：fmt、workspace all-targets tests、严格 Clippy、九条 `Mode CI`
+  Edge 合成旅程、`test-verify`、模块生命周期门禁自测与 release-gates 合成自测。
+  `Mode CI` 报告为 `status=PASS`、`selected_features=9`、
+  `missing_required_features=[]`、`cleanup.status=PASS`、`scratch_removed=true`、
+  `evidence_retained=true`。
+- `PASS`（Windows Beta CI）：重复上述检查，并完成 13 文件/5 可执行包构建、整包
+  verifier 与 verifier 反例测试。
 - `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
   原生关闭、主题栏、数据目录清理、跨应用全局热键或 20 次资源回落通过。
 
