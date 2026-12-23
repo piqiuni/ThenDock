@@ -407,6 +407,17 @@ try {
         'installer output does not disclose local paths or accounts'
     $testsRun++
 
+    $inspectOnly = Invoke-Setup -BundleRoot $bundleA -Arguments @(
+        '-Mode', 'Inspect',
+        '-InstallDirectory', (Join-Path $tempRoot 'inspect-without-data'),
+        '-SyntheticFixture', '-WebView2VersionOverride', '120.0.0.0'
+    )
+    Assert-Test ($inspectOnly.ExitCode -eq 0 -and
+        $inspectOnly.Json.status -ceq 'inspected' -and
+        $inspectOnly.Json.applied -eq $false) `
+        'read-only inspection does not require a data directory'
+    $testsRun++
+
     $failedFreshInstall = Join-Path $tempRoot 'failed-fresh-install'
     $failedFreshData = Join-Path $tempRoot 'failed-fresh-data'
     $freshFailure = Invoke-Setup -BundleRoot $bundleA -Arguments @(

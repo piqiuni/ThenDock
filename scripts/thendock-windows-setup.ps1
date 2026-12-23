@@ -527,7 +527,7 @@ function Initialize-InstallPlan {
     param(
         [Parameter(Mandatory)][string]$ModeName,
         [Parameter(Mandatory)][string]$InstallRoot,
-        [Parameter(Mandatory)][string]$DataRoot
+        [Parameter(Mandatory)][AllowEmptyString()][string]$DataRoot
     )
     $state = Read-InstallationState -InstallRoot $InstallRoot
     if ($ModeName -ceq 'Install') {
