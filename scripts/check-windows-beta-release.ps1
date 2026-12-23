@@ -622,7 +622,7 @@ try {
         [string](Get-PropValue $verification 'status') -cne 'pass' -or
         [string](Get-PropValue $verification 'archive_sha256') -cne $actualSha -or
         (Get-PropValue $verification 'checksum_file_verified') -ne $true -or
-        (Get-PropValue $verification 'expected_files_verified') -ne 12 -or
+        (Get-PropValue $verification 'expected_files_verified') -ne 13 -or
         (Get-PropValue $verificationDoctor 'status') -cne 'ok') {
         Stop-Gate 'candidate_package_verification_invalid' 3
     }

@@ -59,8 +59,12 @@ impl UiSessionSecret {
                 "unsupported UI session credential schema",
             ));
         }
-        let bearer_token = normalized_secret(&wire.bearer_token)?;
-        let csrf_token = normalized_secret(&wire.csrf_token)?;
+        Self::from_tokens(&wire.bearer_token, &wire.csrf_token)
+    }
+
+    fn from_tokens(bearer_token: &str, csrf_token: &str) -> io::Result<Self> {
+        let bearer_token = normalized_secret(bearer_token)?;
+        let csrf_token = normalized_secret(csrf_token)?;
         if constant_time_eq(bearer_token.as_bytes(), csrf_token.as_bytes()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -122,6 +126,42 @@ impl UiSessionLaunch {
         &self.endpoint
     }
 
+    pub fn read_stdin(reader: &mut impl Read) -> io::Result<Self> {
+        let mut input = String::new();
+        reader.take(16 * 1024).read_to_string(&mut input)?;
+        Self::from_json(&input)
+    }
+
+    pub fn from_json(input: &str) -> io::Result<Self> {
+        #[derive(Deserialize)]
+        struct LaunchWire {
+            schema_version: u32,
+            endpoint: String,
+            bearer_token: String,
+            csrf_token: String,
+        }
+
+        let wire: LaunchWire = serde_json::from_str(input)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        if wire.schema_version != SESSION_SCHEMA {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported UI session launch schema",
+            ));
+        }
+        let endpoint = validated_loopback_endpoint(&wire.endpoint)?;
+        let secret = UiSessionSecret::from_tokens(&wire.bearer_token, &wire.csrf_token)?;
+        Ok(Self { endpoint, secret })
+    }
+
+    pub fn bearer_token(&self) -> &str {
+        self.secret.bearer_token()
+    }
+
+    pub fn csrf_token(&self) -> &str {
+        self.secret.csrf_token()
+    }
+
     pub fn write_stdin(&self, writer: &mut impl Write) -> io::Result<()> {
         #[derive(Serialize)]
         struct LaunchWire<'a> {
@@ -165,6 +205,26 @@ fn normalized_secret(value: &str) -> io::Result<String> {
         ));
     }
     Ok(value.to_ascii_lowercase())
+}
+
+fn validated_loopback_endpoint(value: &str) -> io::Result<String> {
+    let port = value
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "UI session endpoint must be an explicit loopback HTTP origin",
+            )
+        })?;
+    if value != format!("http://127.0.0.1:{port}") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "UI session endpoint must not contain credentials, paths or extra syntax",
+        ));
+    }
+    Ok(value.to_owned())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -212,5 +272,44 @@ mod tests {
             "0".repeat(64)
         );
         assert!(UiSessionSecret::from_json(&reused).is_err());
+    }
+
+    #[test]
+    fn launch_round_trip_redacts_credentials_and_exposes_only_required_fields() {
+        let secret = UiSessionSecret::generate().expect("session");
+        let launch = UiSessionLaunch::new("http://127.0.0.1:45678".to_owned(), secret.clone());
+        let bearer = launch.bearer_token().to_owned();
+        let csrf = launch.csrf_token().to_owned();
+        let mut wire = Vec::new();
+        launch.write_stdin(&mut wire).expect("serialize launch");
+
+        let decoded = UiSessionLaunch::read_stdin(&mut wire.as_slice()).expect("decode launch");
+        assert_eq!(decoded.endpoint(), "http://127.0.0.1:45678");
+        assert_eq!(decoded.bearer_token(), bearer);
+        assert_eq!(decoded.csrf_token(), csrf);
+        let debug = format!("{decoded:?}");
+        assert!(debug.contains("UiSessionLaunch"));
+        assert!(!debug.contains(&bearer));
+        assert!(!debug.contains(&csrf));
+    }
+
+    #[test]
+    fn launch_json_rejects_non_loopback_or_extra_endpoint_syntax() {
+        let bearer = "a".repeat(64);
+        let csrf = "b".repeat(64);
+        for endpoint in [
+            "https://127.0.0.1:45678",
+            "http://localhost:45678",
+            "http://127.0.0.1:45678/private",
+            "http://127.0.0.1:45678?secret=value",
+            "http://user@127.0.0.1:45678",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:045678",
+        ] {
+            let wire = format!(
+                r#"{{"schema_version":1,"endpoint":"{endpoint}","bearer_token":"{bearer}","csrf_token":"{csrf}"}}"#
+            );
+            assert!(UiSessionLaunch::from_json(&wire).is_err(), "{endpoint}");
+        }
     }
 }

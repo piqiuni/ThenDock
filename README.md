@@ -21,7 +21,7 @@ ThenDock 是面向 Windows 11 的本地工作现场恢复工具，使用 Rust �
 
 ## 生产入口与本地工作上下文
 
-`thendock.exe` 是主应用入口，`thendock-cli.exe` 与 `thendock-mcp.exe` 复用同一加密存储、授权与 `ApplicationService`。数据目录通过 `THENDOCK_DATA_DIR` 隔离；Windows 默认用 DPAPI 保护主密钥，也可用 `THENDOCK_PASSPHRASE` 口令模式。用法与边界见 [Windows Beta 打包与验证](packaging/windows-beta/README.md) 和[本地工作上下文](docs/LOCAL_CONTEXT.md)。
+`thendock.exe` 是主应用入口，`thendock-cli.exe` 与 `thendock-mcp.exe` 复用同一加密存储、授权与 `ApplicationService`；`thendock-ui.exe` 是按需启动的独立 wry/WebView2 桌面子进程，只经 stdin 接收该次会话的高熵凭据。数据目录通过 `THENDOCK_DATA_DIR` 隔离；Windows 默认用 DPAPI 保护主密钥，也可用 `THENDOCK_PASSPHRASE` 口令模式。用法与边界见 [Windows Beta 打包与验证](packaging/windows-beta/README.md) 和[本地工作上下文](docs/LOCAL_CONTEXT.md)。
 
 Office 文档恢复默认使用 `THENDOCK_OFFICE_SUITE=auto`（优先 Microsoft，缺失时发现 WPS）；可在启动前设为 `microsoft` 或 `wps` 强制套件，非法值、未知身份和跨套件计划不会启动。
 
@@ -34,8 +34,9 @@ Office 文档恢复默认使用 `THENDOCK_OFFICE_SUITE=auto`（优先 Microsoft�
 CSP。`--diagnostic-browser` 是显式排障入口：在隔离浏览器配置中启动本机默认支持的
 Chromium 浏览器，并通过仅本机的调试通道注入页眉，凭据不进入 URL、命令行或日志。
 `thendock tray` 持有原生 Windows 通知区图标和唯一 scheduler；没有打开的 UI 时不监听本地
-HTTP 管理端口，每次 Open 才创建独立会话和 UI 子进程，子进程退出或浏览器窗口关闭会在有界
-时间内撤销监听而不停止后台 controller。首次启动没有记录授权时运行时保持暂停，不创建活动
+HTTP 管理端口，每次 Open 才创建独立会话并拉起或聚焦唯一 `thendock-ui.exe`，子进程退出、
+主窗口关闭或显式诊断浏览器关闭会在有界时间内撤销监听而不停止后台 controller。首次启动
+没有记录授权时运行时保持暂停，不创建活动
 监听或截图任务；必须在 UI 点击“同意并开始记录”，或执行 `thendock consent --grant` 后才可记录。
 `thendock consent --decline` 持久化拒绝且仍可查看历史。`tray` 不接受 `--no-runtime`；该开关
 只用于隔离的普通 UI 测试或不采集的冒烟。
@@ -50,6 +51,8 @@ HTTP 管理端口，每次 Open 才创建独立会话和 UI 子进程，子进�
 - 普通 `run`/`ui` 中，UI 窗口关闭、诊断浏览器退出、Ctrl+C 或 `--duration` 到期都会停止活动监听、释放抓取会话、等待后台线程退出并注销录制状态订阅。`tray` 中的 UI 子进程或诊断浏览器退出只撤销本次会话监听，后台 controller 和 scheduler 保持；重复 Open 只聚焦已有实例。托盘“Exit ThenDock”、Ctrl+C 或 `--duration` 才停止任务并关闭任何仍存活的会话子进程。原生菜单提供状态、打开、暂停、15 分钟暂停、手动恢复和退出；菜单不能授予记录同意。每个数据目录用一个 Windows 命名互斥锁阻止第二个托盘宿主重复创建 scheduler。
 
 运行时可注入合成 provider、时钟与 tick hook；自动化测试不会触碰真实屏幕或用户数据。生产默认使用 Windows Win32 活动提供器与 GDI 截图后端，但**真实 Windows 11 原生托盘交互、多屏、第三方应用、连续 8 小时和干净安装验收尚未执行，不能把合成测试视为实测通过**。专用授权桌面步骤见 [Windows 原生托盘验收](docs/TRAY_WINDOWS_ACCEPTANCE.md)。
+
+独立 App 壳层的合成与实机边界见 [Windows 独立桌面 App 验收](docs/DESKTOP_WINDOWS_ACCEPTANCE.md)。当前真实 WebView2 窗口交互受远端环境不可达影响，保持 `BLOCKED`。
 
 自动化的模块启停与回落见[模块验证地图](.cursor/skills/verify-thendock/features/modules.md)。真实逐模块测量只允许在另行授权的专用 Windows 桌面执行 `scripts/measure-module-lifecycle.ps1 -AuthorizedDedicatedEnvironment ...`；当前仓库不包含该实机结果。
 

@@ -63,6 +63,8 @@ try {
     if ($null -eq $appPackage) { throw 'thendock-app production package not found' }
     $resourcePackage = $metadata.packages | Where-Object { $_.name -eq 'thendock-resource' }
     if ($null -eq $resourcePackage) { throw 'thendock-resource package not found' }
+    $uiPackage = $metadata.packages | Where-Object { $_.name -eq 'thendock-ui-webview' }
+    if ($null -eq $uiPackage) { throw 'thendock-ui-webview package not found' }
     $version = [string]$appPackage.version
     if ([string]::IsNullOrWhiteSpace($PackageName)) {
         $PackageName = "ThenDock-Beta-$version-$platform"
@@ -81,7 +83,13 @@ try {
     if (-not $SkipTests) {
         Invoke-Checked 'cargo' @('test', '--workspace', '--locked')
     }
-    $buildArgs = @('build', '--workspace', '--locked')
+    $buildArgs = @(
+        'build',
+        '--locked',
+        '-p', 'thendock-app',
+        '-p', 'thendock-resource',
+        '-p', 'thendock-ui-webview'
+    )
     if ($Configuration -eq 'Release') { $buildArgs += '--release' }
     Invoke-Checked 'cargo' $buildArgs
 
@@ -90,7 +98,8 @@ try {
         'thendock.exe',
         'thendock-cli.exe',
         'thendock-mcp.exe',
-        'thendock-resource-report.exe'
+        'thendock-resource-report.exe',
+        'thendock-ui.exe'
     )
     $binaryPaths = @{}
     foreach ($binaryName in $requiredBinaries) {

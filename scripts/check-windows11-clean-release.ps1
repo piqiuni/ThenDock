@@ -289,7 +289,7 @@ try {
         [string](Get-Value $verification 'status') -cne 'pass' -or
         [string](Get-Value $verification 'archive_sha256') -cne $actualSha -or
         (Get-Value $verification 'checksum_file_verified') -ne $true -or
-        (Get-Value $verification 'expected_files_verified') -ne 12 -or
+        (Get-Value $verification 'expected_files_verified') -ne 13 -or
         [string](Get-Value $doctor 'status') -cne 'ok') {
         Stop-CleanGate 'candidate_package_verification_invalid' 3
     }

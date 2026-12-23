@@ -29,5 +29,5 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 
 ## 未实测限制
 
-- 本 crate 不再提供独立的演示可执行文件；生产应使用 `thendock.exe run` 或 `thendock.exe ui`。真实采集和本地 Windows OCR 由应用运行时装配，原生托盘由 `thendock tray` 装配。
-- 未在真实 Windows 11 桌面与多显示器环境验收全局快捷键、托盘图标和真实截图。
+- 本 crate 不提供演示可执行文件；生产独立窗口由 `thendock-ui-webview` crate 产出的 `thendock-ui.exe` 承载，它从 stdin 读取本 crate 的 `UiSessionLaunch`。普通隔离 `run/ui` 仍需受信任父进程提供 `--session-stdin`，真实采集和本地 Windows OCR 由应用运行时装配，原生托盘由 `thendock tray` 装配。
+- 未在真实 Windows 11 桌面与多显示器环境验收 WebView2 窗口、全局快捷键、托盘图标和真实截图；当前远端不可达时保持 `BLOCKED`。

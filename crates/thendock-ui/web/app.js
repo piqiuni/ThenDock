@@ -13,6 +13,9 @@ const state = {
   tray: null,
   theme: "system",
   toastTimer: null,
+  evidenceRequest: null,
+  evidenceObjectUrl: null,
+  evidenceMediaKey: null,
 };
 
 const SOURCE_LABEL = {
@@ -60,13 +63,37 @@ function icon(name, className = "icon") {
   return `<svg class="${className}" aria-hidden="true"><use href="#${name}"></use></svg>`;
 }
 
+const nativeSession = (() => {
+  const bridge = window.__THENDOCK_SESSION__;
+  const validSecret = (value) => typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+  if (!bridge || !validSecret(bridge.bearer_token) || !validSecret(bridge.csrf_token)) return null;
+  return Object.freeze({ bearer_token: bridge.bearer_token, csrf_token: bridge.csrf_token });
+})();
+
+function nativeDesktop() {
+  return Boolean(window.__THENDOCK_DESKTOP__ && typeof window.ipc?.postMessage === "function");
+}
+
+function sessionHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (nativeSession) {
+    headers.Authorization = `Bearer ${nativeSession.bearer_token}`;
+    headers["x-thendock-csrf"] = nativeSession.csrf_token;
+  }
+  return headers;
+}
+
+async function fetchAuthorized(path, options = {}) {
+  return fetch(path, { ...options, headers: sessionHeaders(options.headers) });
+}
+
 async function api(path, options = {}) {
   const init = { ...options, headers: { ...(options.headers || {}) } };
   if (init.body && typeof init.body !== "string") {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(init.body);
   }
-  const response = await fetch(path, init);
+  const response = await fetchAuthorized(path, init);
   if (!response.ok) {
     let message = `请求失败（${response.status}）`;
     try {
@@ -140,6 +167,7 @@ function applyTheme(theme) {
   try {
     localStorage.setItem("thendock-theme", normalized);
   } catch (_) {}
+  if (nativeDesktop()) window.ipc.postMessage(`theme:${normalized}`);
 }
 
 function initTheme() {
@@ -473,6 +501,25 @@ function evidenceQueryAt() {
   return state.mode === "timeline" ? state.timeline?.query_at : state.session?.reference_at;
 }
 
+function resetEvidenceMedia() {
+  if (state.evidenceRequest) {
+    state.evidenceRequest.abort();
+    state.evidenceRequest = null;
+  }
+  if (state.evidenceObjectUrl) {
+    URL.revokeObjectURL(state.evidenceObjectUrl);
+    state.evidenceObjectUrl = null;
+  }
+  state.evidenceMediaKey = null;
+  const image = $("evidence-image");
+  image.hidden = true;
+  image.removeAttribute("src");
+}
+
+function evidenceMediaKey(detail, at) {
+  return `${detail.evidence.id}@${at}`;
+}
+
 function renderInspector() {
   const item = state.selected;
   if (!item) {
@@ -480,8 +527,6 @@ function renderInspector() {
     $("inspector-subtitle").textContent = "选择一条记录查看画面与对象";
     $("object-details").innerHTML = detailRow("状态", "尚未选择记录");
     $("validity-details").innerHTML = detailRow("采样校验", "选择记录后显示");
-    $("evidence-image").hidden = true;
-    $("evidence-image").removeAttribute("src");
     $("visual-empty").hidden = false;
     $("visual-empty").innerHTML = `${icon("i-image")}<span>未选择截图证据</span>`;
     $("visual-meta").textContent = "";
@@ -495,16 +540,24 @@ function renderInspector() {
     image.hidden = detail.validity === "invalidated";
     empty.hidden = detail.validity !== "invalidated";
     if (detail.validity === "invalidated") {
-      image.removeAttribute("src");
       empty.innerHTML = `${icon("i-alert")}<span>${esc(detail.validity_reason || "证据内容不可用")}</span>`;
     } else {
       const at = evidenceQueryAt() || detail.query_at;
-      image.src = `${detail.content_path}?at=${encodeURIComponent(at)}`;
-      image.alt = item.title || "屏幕证据";
+      const loaded = state.evidenceMediaKey === evidenceMediaKey(detail, at) && state.evidenceObjectUrl;
+      image.hidden = !loaded;
+      empty.hidden = Boolean(loaded);
+      if (loaded) {
+        image.src = state.evidenceObjectUrl;
+        image.alt = item.title || "屏幕证据";
+      } else {
+        image.removeAttribute("src");
+        empty.innerHTML = `${icon("i-image")}<span>正在载入证据</span>`;
+      }
     }
     visualMeta.textContent = `${detail.evidence.mime_type} · ${detail.evidence.width}×${detail.evidence.height}`;
   } else if (item.evidence_id) {
     image.hidden = true;
+    image.removeAttribute("src");
     empty.hidden = false;
     empty.innerHTML = `${icon("i-image")}<span>正在载入证据</span>`;
     visualMeta.textContent = "载入中";
@@ -543,6 +596,39 @@ function renderInspector() {
   ].join("");
 }
 
+async function loadEvidenceMedia(detail, item) {
+  const at = evidenceQueryAt() || detail.query_at;
+  const key = evidenceMediaKey(detail, at);
+  const controller = new AbortController();
+  state.evidenceRequest = controller;
+  try {
+    const response = await fetchAuthorized(
+      `${detail.content_path}?at=${encodeURIComponent(at)}`,
+      { signal: controller.signal, cache: "no-store" },
+    );
+    if (!response.ok) throw new Error(`证据内容不可用（${response.status}）`);
+    const blob = await response.blob();
+    if (controller.signal.aborted) return;
+    if (state.evidenceObjectUrl) URL.revokeObjectURL(state.evidenceObjectUrl);
+    state.evidenceObjectUrl = URL.createObjectURL(blob);
+    state.evidenceMediaKey = key;
+    state.evidenceRequest = null;
+    if (state.selected && (state.selected.evidence_id || state.selected.id) === detail.evidence.id) {
+      renderInspector();
+    }
+  } catch (error) {
+    if (controller.signal.aborted || error?.name === "AbortError") return;
+    state.evidenceRequest = null;
+    if (state.selected && (state.selected.evidence_id || state.selected.id) === detail.evidence.id) {
+      state.evidenceDetail = null;
+      state.selected.validity = "invalidated";
+      state.selected.validity_reason = error.message;
+      resetEvidenceMedia();
+      renderInspector();
+    }
+  }
+}
+
 async function loadEvidenceItem(item) {
   const id = item.evidence_id || item.id;
   const at = evidenceQueryAt();
@@ -551,7 +637,9 @@ async function loadEvidenceItem(item) {
     const detail = await api(`/api/evidence/${encodeURIComponent(id)}${suffix}`);
     if (state.selected && (state.selected.evidence_id || state.selected.id) === detail.evidence.id) {
       state.evidenceDetail = detail;
+      if (detail.validity === "invalidated") resetEvidenceMedia();
       renderInspector();
+      if (detail.validity !== "invalidated") await loadEvidenceMedia(detail, item);
     }
   } catch (error) {
     if (state.selected && (state.selected.evidence_id || state.selected.id) === id) {
@@ -567,8 +655,7 @@ function selectItem(item, loadVisual = true) {
   if (!item) return;
   state.selected = item;
   state.evidenceDetail = null;
-  $("evidence-image").hidden = true;
-  $("evidence-image").removeAttribute("src");
+  resetEvidenceMedia();
   $("inspector-title").textContent = item.title || item.object_id || "证据核对";
   $("inspector-subtitle").textContent = `${KIND_LABEL[item.kind] || item.kind} · ${sourceName(item.source)}`;
   $("clear-selection").hidden = false;
@@ -677,6 +764,7 @@ async function controlConsent(decision) {
 function clearSelection() {
   state.selected = null;
   state.evidenceDetail = null;
+  resetEvidenceMedia();
   $("clear-selection").hidden = true;
   $("delete-evidence").disabled = true;
   document.querySelectorAll(".timeline-event.selected, .search-hit.selected").forEach((node) => node.classList.remove("selected"));
@@ -718,6 +806,10 @@ async function deleteSelected() {
 async function closeWindow() {
   const closeButton = $("close-window");
   closeButton.disabled = true;
+  if (nativeDesktop()) {
+    window.ipc.postMessage("close-window");
+    return;
+  }
   try {
     const result = await api("/api/window/close", { method: "POST", body: {} });
     if (result.background_running) {
@@ -805,3 +897,4 @@ async function init() {
 }
 
 window.addEventListener("DOMContentLoaded", init);
+window.addEventListener("beforeunload", resetEvidenceMedia);
