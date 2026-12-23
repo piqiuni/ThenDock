@@ -910,21 +910,23 @@ function Get-DesktopClosedFailures {
         $reasons.Add('memory_budget_exceeded')
     }
     if ($null -ne $Observation.Report.dedicated_vram_mb) {
-        $limit = $script:DesktopDedicatedVramNearZeroMb
+        $closedVram = [double]$Observation.Report.dedicated_vram_mb
+        if ($closedVram -gt $script:DesktopDedicatedVramNearZeroMb) {
+            $reasons.Add('dedicated_vram_not_near_zero')
+        }
         if ($null -ne $ColdBaseline) {
             $baselineReport = if ($ColdBaseline -is [Collections.IDictionary]) {
                 $ColdBaseline
             } else {
                 $ColdBaseline.Report
             }
-            $limit = [Math]::Max(
-                $limit,
-                [double]$baselineReport.dedicated_vram_mb +
+            if ($null -ne $baselineReport.dedicated_vram_mb -and
+                $closedVram -gt (
+                    [double]$baselineReport.dedicated_vram_mb +
                     $script:DesktopVramResidualToleranceMb
-            )
-        }
-        if ($Observation.Report.dedicated_vram_mb -gt $limit) {
-            $reasons.Add('dedicated_vram_not_near_zero')
+                )) {
+                $reasons.Add('dedicated_vram_not_returned_to_baseline')
+            }
         }
     }
     return @($reasons | Sort-Object -Unique)

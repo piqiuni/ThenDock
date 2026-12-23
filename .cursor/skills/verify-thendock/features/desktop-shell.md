@@ -112,6 +112,11 @@ result is `unknown` and fails. A present counter dataset with no row for an
 owned PID is a measured zero; the no-owned-process case is separately labeled
 `not_applicable:no_owned_processes`.
 
+Both dedicated-VRAM conditions are evaluated independently. The absolute 1 MiB
+ceiling always applies, so returning to an elevated cold baseline cannot relax
+that ceiling; the baseline-relative condition is reported with its own failure
+code when it is also exceeded.
+
 Raw window titles and window handles are used only in memory for fixed-role
 classification and close targeting. Serialized observations contain role counts
 only; no title text or handle value is written to the report.

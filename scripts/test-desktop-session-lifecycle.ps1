@@ -198,6 +198,20 @@ try {
         Get-DesktopClosedFailures -Observation $residualVram `
             -ExpectTrayRoot $true -ColdBaseline $cold.Report
     ) 'dedicated_vram_not_near_zero'
+    Assert-FailureCode @(
+        Get-DesktopClosedFailures -Observation $residualVram `
+            -ExpectTrayRoot $true -ColdBaseline $cold.Report
+    ) 'dedicated_vram_not_returned_to_baseline'
+    $elevatedBaseline = New-Snapshot -VramMb 1.5
+    $elevatedClosed = New-Snapshot -VramMb 1.5
+    $elevatedFailures = @(
+        Get-DesktopClosedFailures -Observation $elevatedClosed `
+            -ExpectTrayRoot $true -ColdBaseline $elevatedBaseline.Report
+    )
+    Assert-FailureCode $elevatedFailures 'dedicated_vram_not_near_zero'
+    Assert-Test ($elevatedFailures -notcontains
+        'dedicated_vram_not_returned_to_baseline') `
+        'baseline-relative VRAM gate masked the absolute ceiling regression'
     $missingVram = New-Snapshot -VramMb 0.0 -VramStatus 'unknown:gpu_unavailable'
     $missingVram.Report.dedicated_vram_mb = $null
     Assert-FailureCode @(
@@ -631,6 +645,7 @@ Start-Sleep -Seconds 45
         empty_gpu_dataset_rejected = $true
         no_owned_process_gpu_zero_labeled = $true
         present_gpu_dataset_no_match_measured_zero = $true
+        vram_absolute_ceiling_independent_of_baseline = $true
         non_loopback_rejected = $true
         wrong_exit_rejected = $true
         same_window_reuse_verified = $true
