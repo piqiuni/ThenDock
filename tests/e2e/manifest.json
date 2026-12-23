@@ -8,6 +8,7 @@
       "search",
       "local-date",
       "timeline-search",
+      "evidence-inspector",
       "settings",
       "settings-empty",
       "native-shell"
@@ -17,6 +18,7 @@
     "search",
     "local-date",
     "timeline-search",
+    "evidence-inspector",
     "settings",
     "settings-empty",
     "native-shell"
@@ -32,6 +34,10 @@
     },
     "timeline-search": {
       "runner": "features/timeline-search.cjs",
+      "synthetic": true
+    },
+    "evidence-inspector": {
+      "runner": "features/evidence-inspector.cjs",
       "synthetic": true
     },
     "settings": {

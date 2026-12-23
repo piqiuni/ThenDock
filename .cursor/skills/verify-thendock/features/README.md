@@ -14,6 +14,10 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Timeline and search E2E](timeline-search.md): cross-day UTC fixtures, real
   synthetic PNG evidence, intentional missing-image isolation, search/filter
   combinations and independent CLI readback through `timeline-search`.
+- [Evidence inspector](evidence-inspector.md): side-by-side evidence and
+  observation review, authenticated 100%-200% PNG zoom, stale/missing image
+  isolation, explicit permission denial, double-confirmed deletion and derived
+  OCR/index cleanup through the native-session bridge.
 - [Settings](settings.md): application-persisted themes, same-origin reload,
   real close-button shutdown, new-port restart and empty/abnormal recovery.
 - [Desktop shell](desktop-shell.md): native WebView2 bridge equivalent,

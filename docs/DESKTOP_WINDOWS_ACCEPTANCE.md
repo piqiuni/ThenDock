@@ -42,9 +42,10 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
   Clippy、`thendock-ui` 全量测试。
 - `PASS`：`native-shell` 真实 Edge 页面回归（无 Playwright context HTTP 头）；验证
   Bearer/CSRF 请求头、URL 不含凭据、只读桥、认证 blob 截图与 revoke、主题/关闭 IPC。
-- `PASS`：search、local-date、timeline-search、settings、settings-empty 继续通过；
-  `timeline-search` 另验证 96/24/1 桶 UTC 边界、同轨密集卡片无重叠且逐项可点、
-  timeline/search 中止与迟到响应丢弃，以及 Gap 固定安全原因不泄露任意详情。
+- `PASS`：search、local-date、timeline-search、evidence-inspector、settings、
+  settings-empty 继续通过；`timeline-search` 另验证 96/24/1 桶 UTC 边界、同轨密集
+  卡片无重叠且逐项可点、timeline/search 中止与迟到响应丢弃，以及 Gap 固定安全原因
+  不泄露任意详情。
 - `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
   原生关闭、主题栏、数据目录清理或 20 次资源回落通过。
 

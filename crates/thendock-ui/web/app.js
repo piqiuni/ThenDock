@@ -55,6 +55,9 @@ const KIND_LABEL = {
   visual_evidence: "视觉证据",
 };
 
+const EVIDENCE_ZOOM_STEPS = [100, 150, 200];
+let evidenceZoomPercent = 100;
+
 function esc(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -626,6 +629,77 @@ function evidenceQueryAt() {
   return state.mode === "timeline" ? state.timeline?.query_at : state.session?.reference_at;
 }
 
+function evidenceImageReady() {
+  const image = $("evidence-image");
+  return Boolean(image && !image.hidden && image.getAttribute("src") && state.evidenceObjectUrl);
+}
+
+function layoutEvidenceImage() {
+  const image = $("evidence-image");
+  if (!image) return;
+  if (!evidenceImageReady()) {
+    image.style.removeProperty("width");
+    image.style.removeProperty("height");
+    return;
+  }
+  const panel = image.closest(".visual-panel");
+  if (!panel) return;
+  const baseWidth = Math.max(120, Math.min(260, panel.clientWidth - 24));
+  image.style.width = `${Math.round(baseWidth * evidenceZoomPercent / 100)}px`;
+  image.style.height = "auto";
+}
+
+function updateEvidenceZoomControls() {
+  const zoomIn = $("evidence-zoom-in");
+  const zoomOut = $("evidence-zoom-out");
+  const zoomReset = $("evidence-zoom-reset");
+  const zoomLevel = $("evidence-zoom-level");
+  if (!zoomIn || !zoomOut || !zoomReset || !zoomLevel) return;
+  const ready = evidenceImageReady();
+  const index = EVIDENCE_ZOOM_STEPS.indexOf(evidenceZoomPercent);
+  zoomLevel.textContent = `${evidenceZoomPercent}%`;
+  zoomOut.disabled = !ready || index <= 0;
+  zoomIn.disabled = !ready || index >= EVIDENCE_ZOOM_STEPS.length - 1;
+  zoomReset.disabled = !ready || evidenceZoomPercent === 100;
+}
+
+function resetEvidenceZoom() {
+  evidenceZoomPercent = 100;
+  const image = $("evidence-image");
+  if (evidenceImageReady()) {
+    layoutEvidenceImage();
+  } else if (image) {
+    image.style.removeProperty("width");
+    image.style.removeProperty("height");
+  }
+  const stage = document.querySelector(".visual-stage");
+  if (stage) {
+    stage.scrollLeft = 0;
+    stage.scrollTop = 0;
+  }
+  updateEvidenceZoomControls();
+}
+
+function setEvidenceZoom(percent) {
+  if (!evidenceImageReady() || !EVIDENCE_ZOOM_STEPS.includes(percent)) return;
+  evidenceZoomPercent = percent;
+  layoutEvidenceImage();
+  updateEvidenceZoomControls();
+  if (percent === 100) {
+    const stage = document.querySelector(".visual-stage");
+    if (stage) {
+      stage.scrollLeft = 0;
+      stage.scrollTop = 0;
+    }
+  }
+}
+
+function changeEvidenceZoom(direction) {
+  const index = EVIDENCE_ZOOM_STEPS.indexOf(evidenceZoomPercent);
+  const next = Math.max(0, Math.min(EVIDENCE_ZOOM_STEPS.length - 1, index + direction));
+  setEvidenceZoom(EVIDENCE_ZOOM_STEPS[next]);
+}
+
 function resetEvidenceMedia() {
   if (state.evidenceRequest) {
     state.evidenceRequest.abort();
@@ -639,6 +713,7 @@ function resetEvidenceMedia() {
   const image = $("evidence-image");
   image.hidden = true;
   image.removeAttribute("src");
+  resetEvidenceZoom();
 }
 
 function evidenceMediaKey(detail, at) {
@@ -674,6 +749,7 @@ function renderInspector() {
       if (loaded) {
         image.src = state.evidenceObjectUrl;
         image.alt = item.title || "屏幕证据";
+        layoutEvidenceImage();
       } else {
         image.removeAttribute("src");
         empty.innerHTML = `${icon("i-image")}<span>正在载入证据</span>`;
@@ -719,12 +795,14 @@ function renderInspector() {
     detailRow("失效原因", reason || "无"),
     detailRow("版本依据", item.version ? `${item.version.kind}: ${item.version.value}` : "未记录"),
   ].join("");
+  updateEvidenceZoomControls();
 }
 
 async function loadEvidenceMedia(detail, item) {
   const at = evidenceQueryAt() || detail.query_at;
   const key = evidenceMediaKey(detail, at);
   const controller = new AbortController();
+  if (state.evidenceRequest) state.evidenceRequest.abort();
   state.evidenceRequest = controller;
   try {
     const response = await fetchAuthorized(
@@ -733,16 +811,18 @@ async function loadEvidenceMedia(detail, item) {
     );
     if (!response.ok) throw new Error(`证据内容不可用（${response.status}）`);
     const blob = await response.blob();
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || state.evidenceRequest !== controller) return;
+    const selectedStillMatches = state.selected
+      && (state.selected.evidence_id || state.selected.id) === detail.evidence.id
+      && state.evidenceDetail?.evidence?.id === detail.evidence.id;
+    if (!selectedStillMatches) return;
     if (state.evidenceObjectUrl) URL.revokeObjectURL(state.evidenceObjectUrl);
     state.evidenceObjectUrl = URL.createObjectURL(blob);
     state.evidenceMediaKey = key;
     state.evidenceRequest = null;
-    if (state.selected && (state.selected.evidence_id || state.selected.id) === detail.evidence.id) {
-      renderInspector();
-    }
+    renderInspector();
   } catch (error) {
-    if (controller.signal.aborted || error?.name === "AbortError") return;
+    if (controller.signal.aborted || error?.name === "AbortError" || state.evidenceRequest !== controller) return;
     state.evidenceRequest = null;
     if (state.selected && (state.selected.evidence_id || state.selected.id) === detail.evidence.id) {
       state.evidenceDetail = null;
@@ -771,6 +851,7 @@ async function loadEvidenceItem(item) {
       state.evidenceDetail = null;
       state.selected.validity = "invalidated";
       state.selected.validity_reason = error.message;
+      resetEvidenceMedia();
       renderInspector();
     }
   }
@@ -910,21 +991,29 @@ async function refreshStats() {
 
 async function deleteSelected() {
   const item = state.selected;
-  if (!item) return;
+  const button = $("delete-evidence");
+  if (!item || button.disabled) return;
   if (!window.confirm("确认删除所选记录及其派生文本和待处理项？")) return;
   if (!window.confirm("再次确认：删除后无法恢复，是否继续？")) return;
+  button.disabled = true;
   const filter = { from: item.observed_at, to: item.observed_at };
   try {
     const report = await api("/api/delete", {
       method: "POST",
       body: { filter, confirm: true, second_confirmation: true },
     });
-    clearSelection();
+    if (state.selected && state.selected.id === item.id && state.selected.kind === item.kind) {
+      clearSelection();
+    }
     await refreshStats();
     await loadTimeline();
     toast(`已删除 ${report.observations + report.visual_evidence} 条记录，清理 ${report.derived_items} 项派生文本`);
   } catch (error) {
     toast(error.message, true);
+  } finally {
+    if (state.selected && state.selected.id === item.id && state.selected.kind === item.kind) {
+      button.disabled = !(item.evidence_id || item.kind === "visual_evidence");
+    }
   }
 }
 
@@ -987,6 +1076,12 @@ function bindEvents() {
   });
   $("clear-selection").addEventListener("click", clearSelection);
   $("delete-evidence").addEventListener("click", deleteSelected);
+  $("evidence-zoom-out").addEventListener("click", () => changeEvidenceZoom(-1));
+  $("evidence-zoom-in").addEventListener("click", () => changeEvidenceZoom(1));
+  $("evidence-zoom-reset").addEventListener("click", resetEvidenceZoom);
+  window.addEventListener("resize", () => {
+    if (evidenceImageReady()) layoutEvidenceImage();
+  });
   $("ocr-toggle").addEventListener("click", () => controlOcr(state.ocr?.enabled ? "disable" : "enable"));
   $("ocr-cancel").addEventListener("click", () => controlOcr("cancel"));
   $("tray-pause").addEventListener("click", toggleTray);

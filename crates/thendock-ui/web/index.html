@@ -10,6 +10,8 @@
 <body>
   <svg class="svg-sprite" aria-hidden="true">
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></symbol>
+    <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M11 8v6M8 11h6M20 20l-3.2-3.2"/></symbol>
+    <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-3.2-3.2"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5 8.5 8.5 0 1 0 20.5 14.5Z"/></symbol>
@@ -97,8 +99,19 @@
       </div>
       <div class="compare-grid">
         <figure class="visual-panel">
-          <figcaption><svg class="icon"><use href="#i-image"></use></svg><span>画面证据</span><span id="visual-meta"></span></figcaption>
-          <div class="visual-stage">
+          <figcaption>
+            <svg class="icon"><use href="#i-image"></use></svg><span>画面证据</span>
+            <div class="visual-tools">
+              <span id="visual-meta"></span>
+              <div class="visual-zoom" role="group" aria-label="画面证据缩放">
+                <button id="evidence-zoom-out" type="button" title="缩小画面" aria-label="缩小画面" disabled><svg class="icon"><use href="#i-zoom-out"></use></svg></button>
+                <output id="evidence-zoom-level" aria-live="polite">100%</output>
+                <button id="evidence-zoom-in" type="button" title="放大画面" aria-label="放大画面" disabled><svg class="icon"><use href="#i-zoom-in"></use></svg></button>
+                <button id="evidence-zoom-reset" type="button" title="重置缩放" aria-label="重置缩放" disabled><svg class="icon"><use href="#i-reset"></use></svg></button>
+              </div>
+            </div>
+          </figcaption>
+          <div class="visual-stage" tabindex="0" aria-label="可缩放证据画面">
             <img id="evidence-image" alt="合成屏幕证据" hidden>
             <div id="visual-empty" class="empty-state"><svg class="icon"><use href="#i-image"></use></svg><span>未选择截图证据</span></div>
           </div>

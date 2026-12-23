@@ -482,6 +482,7 @@ svg.icon {
   padding: 8px 10px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--line);
@@ -489,17 +490,57 @@ svg.icon {
   font-size: 11px;
   font-weight: 600;
 }
-.visual-panel figcaption span:last-child { margin-left: auto; color: var(--muted); font-weight: 400; }
-.visual-stage {
-  flex: 1;
-  min-height: 200px;
+.visual-tools { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 7px; }
+#visual-meta { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 400; }
+.visual-zoom {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.visual-zoom > * + * { border-left: 1px solid var(--line); }
+.visual-zoom button {
+  width: 25px;
+  height: 25px;
+  padding: 0;
   display: grid;
   place-items: center;
-  background: #17231d;
-  overflow: hidden;
+  border: 0;
+  background: transparent;
 }
-.visual-stage img { width: 100%; height: 100%; max-height: 290px; object-fit: contain; display: block; }
-.empty-state { display: flex; flex-direction: column; align-items: center; gap: 8px; color: #9bb5a8; font-size: 12px; }
+.visual-zoom button:hover:not(:disabled) { background: var(--surface-3); }
+.visual-zoom button:disabled { opacity: 0.38; cursor: default; }
+.visual-zoom output {
+  min-width: 40px;
+  padding: 0 3px;
+  text-align: center;
+  color: var(--ink-2);
+  font: 10px Consolas, monospace;
+}
+.visual-stage {
+  height: 240px;
+  min-height: 240px;
+  padding: 12px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  background: #17231d;
+  overflow: auto;
+}
+.visual-stage img {
+  display: block;
+  flex: 0 0 auto;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  object-fit: contain;
+}
+.empty-state { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 8px; color: #9bb5a8; font-size: 12px; text-align: center; }
 .empty-state .icon { width: 26px; height: 26px; }
 .object-panel { padding: 12px; min-width: 0; background: var(--surface); }
 .object-panel h3, .status-panel h3, .gap-panel h3 { margin: 0 0 8px; font-size: 12px; color: var(--ink-2); }

@@ -13,6 +13,7 @@ pwsh -NoProfile -File scripts/verify.ps1 -Mode Quick
 pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
 pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature search
 pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature timeline-search
+pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature evidence-inspector
 ```
 
 `Quick` runs the short developer profile, `CI` runs every feature required by
@@ -62,6 +63,9 @@ verification entry owner.
 - `drive(context)`, which also receives the fresh `page` and loopback `origin`;
 - `requiredEvidence`, a list of non-empty files that must exist in the proof
   directory;
+- optional `expectedRecordCountDelta` for a journey whose explicit action changes
+  encrypted record counts (for example `{ "visual_evidence": -1 }` after a
+  confirmed deletion); without it, counts must remain unchanged;
 - optional `nativeBridge` (default `false`), which removes Playwright context
   HTTP headers and injects the same read-only session/Desktop IPC bridge used
   by the production wry shell. The `native-shell` journey uses it to prove
@@ -135,13 +139,15 @@ The CI profile currently runs `search` (deterministic UTC text smoke),
 `local-date` (Asia/Shanghai default/reset plus UTC boundary), `timeline-search`
 (granularity, filters, cross-day records, dense same-lane collision layout,
 cancelled/out-of-order query responses, safe gap rendering, real synthetic PNG
-selection, intentional missing-image isolation and independent CLI readback), `settings`
-(application theme, graceful close, new-port and abnormal recovery) and
-`settings-empty` (fresh-directory close/restart). `Quick` remains the short
-`search` profile; `native-shell` proves the read-only native session bridge,
-authenticated image fetch, theme IPC and native close message without test
-harness HTTP-header injection. Every required CI feature is checked for
-manifest coverage.
+selection, intentional missing-image isolation and independent CLI readback),
+`evidence-inspector` (side-by-side observation review, controlled zoom,
+stale-image isolation, explicit permission denial and confirmed deletion with
+derived OCR cleanup), `settings` (application theme, graceful close, new-port
+and abnormal recovery) and `settings-empty` (fresh-directory close/restart).
+`Quick` remains the short `search` profile; `native-shell` proves the read-only
+native session bridge, authenticated image fetch, theme IPC and native close
+message without test harness HTTP-header injection. Every required CI feature
+is checked for manifest coverage.
 
 These results are synthetic automation evidence. They do not establish real
 recording, lock-screen behavior, native tray operation, third-party restore,
