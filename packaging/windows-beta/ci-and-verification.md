@@ -35,8 +35,8 @@ Cargo 与 npm 缓存可选；Cargo 缓存键包含 `Cargo.lock` 的哈希。
 
 - 校验文件名与 SHA-256，拒绝重解析点、通配符、目录、ADS 与非法输入路径。
 - 在随机临时目录中安全解压，拒绝越界、绝对、重复、符号链接或超限条目。
-- 核对恰好 12 个预期文件与四个 PE 入口。
-- 按 `MANIFEST.sha256` 逐文件重算 11 个文件的哈希。
+- 核对恰好 13 个预期文件与五个 PE 入口（含独立 `thendock-ui.exe`）。
+- 按 `MANIFEST.sha256` 逐文件重算 12 个文件的哈希。
 - 核对 `BUILD-INFO.json` schema 1、包名/版本、Windows target 与平台、配置、Git commit、入口和运行标志。
 - 在隔离数据目录以随机临时口令与快速 KDF 运行解压后的 `thendock.exe doctor --json`；口令不落盘、不出现在输出中。
 - 只输出脱敏 JSON，并在结束时删除临时目录。

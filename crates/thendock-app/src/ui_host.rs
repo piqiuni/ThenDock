@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -166,16 +166,15 @@ impl UiProcessChildLauncher {
     pub(crate) fn system() -> Option<Self> {
         let executable = std::env::current_exe().ok()?;
         let directory = executable.parent()?;
-        [
-            "thendock-ui-gpui.exe",
-            "thendock-ui.exe",
-            "thendock-ui-gpui",
-            "thendock-ui",
-        ]
-        .into_iter()
-        .map(|name| directory.join(name))
-        .find(|candidate| candidate.is_file())
-        .map(|program| Self { program })
+        Self::in_directory(directory)
+    }
+
+    fn in_directory(directory: &Path) -> Option<Self> {
+        ["thendock-ui.exe", "thendock-ui"]
+            .into_iter()
+            .map(|name| directory.join(name))
+            .find(|candidate| candidate.is_file())
+            .map(|program| Self { program })
     }
 
     fn command(&self) -> Command {
@@ -481,5 +480,21 @@ mod tests {
         };
         let command = launcher.command();
         assert_eq!(command.get_args().count(), 0);
+    }
+
+    #[test]
+    fn production_child_launcher_uses_only_the_packaged_webview_shell() {
+        let directory = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(directory.path().join("thendock-ui-gpui.exe"), b"synthetic")
+            .expect("unused GPUI prototype");
+        assert!(UiProcessChildLauncher::in_directory(directory.path()).is_none());
+        std::fs::write(directory.path().join("thendock-ui.exe"), b"synthetic")
+            .expect("production UI placeholder");
+        assert_eq!(
+            UiProcessChildLauncher::in_directory(directory.path())
+                .expect("production UI launcher")
+                .program,
+            directory.path().join("thendock-ui.exe")
+        );
     }
 }

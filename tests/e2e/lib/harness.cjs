@@ -212,7 +212,7 @@ async function removeScratch(root, scratch, leaf) {
 }
 
 async function runJourney({ feature, argv, seed, drive, expectedObservationCount = 2,
-  requiredEvidence = [], browserTimezone = 'UTC' }) {
+  requiredEvidence = [], browserTimezone = 'UTC', nativeBridge = false }) {
   const options = parseOptions(argv);
   const proof = path.join(repoRoot, 'artifacts', 'verification', options.runId,
     ...(options.namespace ? [options.namespace] : []));
@@ -245,6 +245,7 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
       ephemeral_passphrase: true,
       dynamic_loopback_port: true,
       isolated_browser_profile: true,
+      native_session_bridge: nativeBridge,
       no_runtime: true
     },
     steps: [],
@@ -389,6 +390,7 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     savePageEvidence,
     recordStep,
     restartUi: (...args) => restartUi(...args),
+    nativeSessionCredentials: () => currentSession ? { ...currentSession } : null,
     assert
   };
 
@@ -456,12 +458,13 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     }
     try {
       const profile = path.join(scratch, 'browser-profile');
-      const launched = await playwright.chromium.launchPersistentContext(profile, {
+      const launchOptions = {
         channel: 'msedge',
         headless: true,
-        timezoneId: browserTimezone,
-        extraHTTPHeaders: credentialHeaders()
-      });
+        timezoneId: browserTimezone
+      };
+      if (!nativeBridge) launchOptions.extraHTTPHeaders = credentialHeaders();
+      const launched = await playwright.chromium.launchPersistentContext(profile, launchOptions);
       recordStep('browser.launch', 'PASS', {
         engine: 'msedge',
         isolated_profile: true,
@@ -521,7 +524,7 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     const nextOrigin = await doctor();
     origin = nextOrigin;
     allowedOrigins.add(nextOrigin);
-    if (browserContext) {
+    if (browserContext && !nativeBridge) {
       await browserContext.setExtraHTTPHeaders(credentialHeaders());
     }
     return nextOrigin;
@@ -592,6 +595,37 @@ async function runJourney({ feature, argv, seed, drive, expectedObservationCount
     });
     const page = browserContext.pages()[0] || await browserContext.newPage();
     browserPage = page;
+    if (nativeBridge) {
+      await page.addInitScript(({ session, endpoint }) => {
+        const credentials = Object.freeze({
+          endpoint,
+          bearer_token: session.bearer_token,
+          csrf_token: session.csrf_token
+        });
+        Object.defineProperty(window, '__THENDOCK_DESKTOP__', {
+          value: Object.freeze({ mode: 'webview' }),
+          writable: false,
+          configurable: false
+        });
+        Object.defineProperty(window, '__THENDOCK_SESSION__', {
+          value: credentials,
+          writable: false,
+          configurable: false
+        });
+        const messages = [];
+        Object.defineProperty(window, '__nativeIpcMessages', { value: messages });
+        window.ipc = Object.freeze({
+          postMessage(message) { messages.push(String(message)); }
+        });
+        const revoked = [];
+        Object.defineProperty(window, '__nativeRevokedObjectUrls', { value: revoked });
+        const revokeObjectURL = URL.revokeObjectURL.bind(URL);
+        URL.revokeObjectURL = value => {
+          revoked.push(String(value));
+          return revokeObjectURL(value);
+        };
+      }, { session: currentSession, endpoint: origin });
+    }
     await drive({ ...context, page, origin });
 
     for (const name of requiredEvidence) {

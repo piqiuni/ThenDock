@@ -9,7 +9,8 @@
       "local-date",
       "timeline-search",
       "settings",
-      "settings-empty"
+      "settings-empty",
+      "native-shell"
     ]
   },
   "required_features": [
@@ -17,7 +18,8 @@
     "local-date",
     "timeline-search",
     "settings",
-    "settings-empty"
+    "settings-empty",
+    "native-shell"
   ],
   "features": {
     "search": {
@@ -38,6 +40,10 @@
     },
     "settings-empty": {
       "runner": "features/settings-empty.cjs",
+      "synthetic": true
+    },
+    "native-shell": {
+      "runner": "features/native-shell.cjs",
       "synthetic": true
     }
   }

@@ -101,10 +101,10 @@ function New-CandidateFixture {
         git_commit = $revision
         archive_sha256 = $sha
         checksum_file_verified = $true
-        archive_entries_verified = 12
-        expected_files_verified = 12
-        executables_verified = 4
-        manifest_entries_verified = 11
+        archive_entries_verified = 13
+        expected_files_verified = 13
+        executables_verified = 5
+        manifest_entries_verified = 12
         doctor = [ordered]@{ status = 'ok'; metadata_schema_version = 2 }
         data_origin = 'synthetic_fixture'
     }

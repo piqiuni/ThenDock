@@ -17,7 +17,8 @@ $script:RequiredBinaries = @(
     'thendock.exe',
     'thendock-cli.exe',
     'thendock-mcp.exe',
-    'thendock-resource-report.exe'
+    'thendock-resource-report.exe',
+    'thendock-ui.exe'
 )
 $script:ExpectedRelativeFiles = @(
     'README.md',
@@ -30,6 +31,7 @@ $script:ExpectedRelativeFiles = @(
     'bin/thendock-cli.exe',
     'bin/thendock-mcp.exe',
     'bin/thendock-resource-report.exe',
+    'bin/thendock-ui.exe',
     'BUILD-INFO.json',
     'MANIFEST.sha256'
 )
@@ -233,7 +235,7 @@ function Open-AndValidateArchive {
         }
         Assert-ExactStringSet -Actual $names.ToArray() -Expected $ExpectedRelativeFiles `
             -Code 'archive_entry_set_mismatch' `
-            -Message 'Archive does not contain exactly the 12 expected package files.'
+            -Message 'Archive does not contain exactly the 13 expected package files.'
         return [pscustomobject]@{ Archive = $archive; Entries = $entries }
     } catch {
         $archive.Dispose()
@@ -296,7 +298,7 @@ function Expand-ValidatedArchive {
         )
         Assert-ExactStringSet -Actual $actualRelative -Expected $ExpectedRelativeFiles `
             -Code 'archive_entry_set_mismatch' `
-            -Message 'Extracted package does not contain exactly the 12 expected files.'
+            -Message 'Extracted package does not contain exactly the 13 expected files.'
         return $packageRoot
     } catch {
         if ($_.Exception.Data.Contains('VerificationCode')) { throw }

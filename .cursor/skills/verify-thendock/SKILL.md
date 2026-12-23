@@ -31,9 +31,11 @@ node .cursor/skills/verify-thendock/scripts/search.cjs
 
 It builds `cargo build --locked --bin thendock`, imports two synthetic observations
 into a new `THENDOCK_DATA_DIR`, grants `verify` metadata search and management
-only there, and runs `thendock ui --agent-id verify --no-runtime --bind 127.0.0.1:0
---ready-file <run-specific file> --duration 90`. The helper supplies the path.
-Never omit `--no-runtime`. Each run owns its port, Edge context and scratch data.
+only there, and launches `thendock ui --session-stdin --agent-id verify
+--no-runtime --bind 127.0.0.1:0 --ready-file <run-specific file> --duration 90`.
+The helper supplies the ephemeral launch JSON only over the child's stdin; never
+put that credential in an argument, URL, environment variable or log. Never omit
+`--no-runtime`. Each run owns its port, Edge context and scratch data.
 
 Release-candidate resource and clean-machine gates are separate from this
 synthetic UI suite:

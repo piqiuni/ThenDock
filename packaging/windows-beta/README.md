@@ -8,6 +8,7 @@
 - `bin/thendock-cli.exe`：同一生产组合根的命令行入口，适合脚本调用。
 - `bin/thendock-mcp.exe`：纯 stdio JSON-RPC MCP 入口，要求在启动前为声明主体建立本地授权。
 - `bin/thendock-resource-report.exe`：资源报告计算工具，只用于验证报告管线，不代表完整产品。
+- `bin/thendock-ui.exe`：按需启动的独立 wry/WebView2 桌面壳。它不创建数据、后台调度或监听，只从受信任父进程的 stdin 读取本次会话地址和短期 Bearer/CSRF 凭据；URL、argv、环境变量和日志均不含凭据。系统/浅色/深色主题同步到内容与原生窗口，关闭窗口即退出并由托盘回收会话监听。
 - `capability-matrix.md`：各 Beta 应用与运行场景的证据状态；未提供真实证据的单元格统一标为“未实测（未达标）”。
 - `report-template.md`：人工与自动共用的脱敏报告骨架；未知值必须保留“未实测”。
 - `benchmark-dataset-template.json`：仅用于验证报告管线的合成失败夹具。它故意超过预算，不包含真实硬件、用户路径或工作记录。
@@ -35,7 +36,7 @@ pwsh -NoProfile -File scripts/build-windows-beta.ps1
 
 脚本会检查 Git 工作树（除非显式使用 `-AllowDirty`）、运行格式与测试检查、使用 `--locked` 构建当前 Windows 架构、重映射编译路径、对打包后的 `thendock.exe doctor --json` 做隔离临时目录冒烟、生成 `BUILD-INFO.json` 与逐文件 SHA-256 清单，并以固定时间戳写出 zip 和 `.sha256` 文件。默认输出到 `dist/`（已被 `.gitignore` 忽略）。包内没有安装器、通知区快捷方式或自动启动项；`tray` 需由用户显式运行。
 
-复现构建需要相同的 Git commit、Rust 工具链（`rustc -vV` 会记入 `BUILD-INFO.json`）和锁定依赖。发布包包含上述四个真实入口、许可证、模板与能力矩阵，不包含 `UiService::demo()`、`MemoryContextStore` 或 legacy fixture 可执行文件。实测采集与干净环境验收脚本位于仓库 `scripts/`，当前 zip 不含这些长时/被动检查工具；它仍不是安装器，也不代表干净机器验收已经完成。
+复现构建需要相同的 Git commit、Rust 工具链（`rustc -vV` 会记入 `BUILD-INFO.json`）和锁定依赖。发布包包含上述五个真实入口、许可证、模板与能力矩阵，不包含 `UiService::demo()`、`MemoryContextStore` 或 legacy fixture 可执行文件。实测采集与干净环境验收脚本位于仓库 `scripts/`，当前 zip 不含这些长时/被动检查工具；它仍不是安装器，也不代表干净机器验收已经完成。
 
 生成 zip 后可运行包验证器和反例测试；命令、检查项与 GitHub Actions 自动范围见 [`ci-and-verification.md`](ci-and-verification.md)。Windows runner 自动通过仍不等于真实显示/应用、连续 8 小时或干净 Windows 11 验收。
 
@@ -63,7 +64,7 @@ Office 恢复默认使用 `THENDOCK_OFFICE_SUITE=auto`：同时安装时选择 M
 .\bin\thendock.exe tray
 ```
 
-该命令启动单一后台 scheduler、loopback UI 和原生 Windows 菜单。关闭界面不会停止后台，选择“Exit ThenDock”才会退出并释放监听。相同数据目录的第二托盘实例会被拒绝；真实图标、菜单与 Explorer 交互仍须按专用授权桌面清单验收。
+该命令启动单一后台 scheduler 和原生 Windows 菜单，不预留常驻管理端口。每次 Open 才创建一次性会话并启动或聚焦独立 `thendock-ui.exe`；关闭窗口只退出 UI 子进程并回收本次监听，后台 scheduler 继续运行，选择“Exit ThenDock”才会退出托盘核心。`--diagnostic-browser` 是显式排障入口，仍使用同一鉴权。相同数据目录的第二托盘实例会被拒绝；真实独立窗口、图标、菜单与 Explorer 交互仍须按专用授权桌面清单验收。
 
 授权文件包含每次显式变更的随机 transition 标识，运行中的 scheduler 每 250 ms 监督周期重新对账：另一进程保存 `denied`、`undecided` 或损坏/未知记录后，当前进程会在一个周期内停止 activity/capture；保存新的 `granted` transition 才能重新启动。用户手动暂停后，重复读取或再次保存 `granted` 不会自动解除暂停。
 

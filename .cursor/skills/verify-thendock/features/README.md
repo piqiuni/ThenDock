@@ -16,6 +16,9 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
   combinations and independent CLI readback through `timeline-search`.
 - [Settings](settings.md): application-persisted themes, same-origin reload,
   real close-button shutdown, new-port restart and empty/abnormal recovery.
+- [Desktop shell](desktop-shell.md): native WebView2 bridge equivalent,
+  credential-only stdin handoff, authenticated blob evidence, native theme and
+  close IPC, and the separately authorized real-window boundary.
 - [Native Windows tray](tray.md): one-process background host, icon/menu
   controller mapping, consent-gated pause/timed pause/resume, detached UI close
   and external shutdown; native desktop checks remain authorization-gated.

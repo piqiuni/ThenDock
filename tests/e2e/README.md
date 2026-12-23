@@ -61,7 +61,11 @@ verification entry owner.
 - `seed(context)`, run before the isolated UI starts;
 - `drive(context)`, which also receives the fresh `page` and loopback `origin`;
 - `requiredEvidence`, a list of non-empty files that must exist in the proof
-  directory.
+  directory;
+- optional `nativeBridge` (default `false`), which removes Playwright context
+  HTTP headers and injects the same read-only session/Desktop IPC bridge used
+  by the production wry shell. The `native-shell` journey uses it to prove
+  that the page itself sends Bearer/CSRF and loads evidence through blob URLs.
 
 Callbacks receive `cli`, `putBlob`, `writeScratchJson`, `writeScratchText`,
 `writeScratchBytes`, `savePageEvidence`, `restartUi`, `recordStep` and
@@ -133,7 +137,10 @@ The CI profile currently runs `search` (deterministic UTC text smoke),
 intentional missing-image isolation and independent CLI readback), `settings`
 (application theme, graceful close, new-port and abnormal recovery) and
 `settings-empty` (fresh-directory close/restart). `Quick` remains the short
-`search` profile; every required CI feature is checked for manifest coverage.
+`search` profile; `native-shell` proves the read-only native session bridge,
+authenticated image fetch, theme IPC and native close message without test
+harness HTTP-header injection. Every required CI feature is checked for
+manifest coverage.
 
 These results are synthetic automation evidence. They do not establish real
 recording, lock-screen behavior, native tray operation, third-party restore,

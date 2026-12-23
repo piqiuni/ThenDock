@@ -1,0 +1,49 @@
+# Windows 独立桌面 App 验收
+
+本清单只用于另行明确授权的专用 Windows 11 桌面和临时数据目录。自动化
+Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实 WebView2 窗口证据。
+
+## 准入与基线
+
+- 使用便携包内 `bin/thendock-ui.exe` 及同一包内的 `thendock.exe`，记录候选包 SHA-256、
+  Git commit、Windows 构建、WebView2 Runtime 版本与隔离数据目录。
+- 仅用公开合成记录、合成 PNG 和临时 dpapi/口令模式；不得打开个人历史、截图或文档。
+- 记录 `thendock.exe`、`thendock-ui.exe`、WebView2 子进程、窗口、监听端口和专用
+  `%TEMP%/thendock-ui-session-*` 目录的基线。
+- 由 `thendock tray` 创建会话；凭据只从受信任父进程 stdin 传入。检查进程 argv、
+  页面 URL、日志和报告均不含 Bearer 或 CSRF。
+
+## 必测步骤
+
+1. **首次启动与单实例：** 在 `thendock tray` 上执行 Open；确认只出现一个
+   `thendock-ui.exe` 和主窗口，托盘未打开时无管理端口。再次 Open 只聚焦同一窗口，
+   不新增进程或监听。
+2. **主题：** 依次选择跟随系统、浅色、深色；确认页面与原生标题栏同步变化。退出并
+   重启 UI 后从加密偏好恢复最后一次明确选择，`localStorage` 不是唯一来源。
+3. **授权与暂停：** 未授权时查看历史可用但采集不启动；同意后状态同步托盘，拒绝后
+   保持暂停。验证手动暂停、15 分钟定时暂停/恢复和重新打开后的状态一致性。
+4. **OCR：** 默认关闭；开启后显示合成索引进度，取消/关闭会释放处理状态并同步清理
+   派生文本。记录实际 OCR 结果，不能用按钮状态代替。
+5. **截图与关闭：** 选择合成加密证据，确认解密 PNG 在 WebView2 内显示；切换到无图或
+   缺失记录后旧画面消失。分别使用窗口关闭按钮、系统关闭和托盘 Exit；普通关闭必须使
+   `thendock-ui.exe` 退出、临时 WebView2 数据目录清理、会话监听在有界时间内关闭，
+   后台 scheduler 在按钮/系统关闭路径保持运行。
+6. **排障浏览器隔离：** 仅显式 `--diagnostic-browser` 才打开隔离 Chromium Profile；
+   关闭窗口后监听释放，且不进入默认产品入口。
+7. **资源与清理：** 连续开关 20 次，记录进程树私有工作集、线程/句柄和端口；关闭后
+   应回到纯 `thendock.exe` 托盘基线。移除本轮计划任务、窗口和进程，并确认无凭据写入
+   报告或磁盘。
+
+## 当前记录
+
+2026-12-23 的本地与 CI 合成证据：
+
+- `PASS`：`thendock-ui` session 单测、`thendock-ui-webview` 4 个单测、两 crate 严格
+  Clippy、`thendock-ui` 全量测试。
+- `PASS`：`native-shell` 真实 Edge 页面回归（无 Playwright context HTTP 头）；验证
+  Bearer/CSRF 请求头、URL 不含凭据、只读桥、认证 blob 截图与 revoke、主题/关闭 IPC。
+- `PASS`：search、local-date、timeline-search、settings、settings-empty 继续通过。
+- `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
+  原生关闭、主题栏、数据目录清理或 20 次资源回落通过。
+
+任何未执行项保持 `BLOCKED`，不得以合成旅程或打包成功关闭真实桌面验收。
