@@ -16,6 +16,11 @@ const state = {
   evidenceRequest: null,
   evidenceObjectUrl: null,
   evidenceMediaKey: null,
+  queryController: null,
+  queryGeneration: 0,
+  queryKind: null,
+  timelineLayoutObserver: null,
+  timelineLayoutFrame: null,
 };
 
 const SOURCE_LABEL = {
@@ -112,6 +117,38 @@ function toast(message, isError = false) {
   node.classList.add("visible");
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => node.classList.remove("visible"), 2800);
+}
+
+function setQueryLoading(active, kind = null) {
+  const indicator = $("timeline-loading");
+  const grid = $("timeline-grid");
+  indicator.hidden = !active;
+  indicator.textContent = kind === "search" ? "正在搜索…" : "正在加载…";
+  grid.setAttribute("aria-busy", String(active));
+  grid.closest(".timeline-pane")?.classList.toggle("is-loading", active);
+}
+
+function beginQuery(kind) {
+  if (state.queryController) state.queryController.abort();
+  const controller = new AbortController();
+  const query = { id: state.queryGeneration + 1, kind, controller };
+  state.queryGeneration = query.id;
+  state.queryController = controller;
+  state.queryKind = kind;
+  setQueryLoading(true, kind);
+  return query;
+}
+
+function isCurrentQuery(query) {
+  return query.id === state.queryGeneration && !query.controller.signal.aborted;
+}
+
+function finishQuery(query) {
+  if (!isCurrentQuery(query)) return false;
+  state.queryController = null;
+  state.queryKind = null;
+  setQueryLoading(false);
+  return true;
 }
 
 function parseDate(value) {
@@ -261,6 +298,12 @@ const GAP_REASON = {
   battery: "电量保护", gaming: "游戏模式", presentation: "演示模式", unknown: "原因未知",
 };
 
+function gapReasonLabel(reason) {
+  return typeof reason === "string" && Object.prototype.hasOwnProperty.call(GAP_REASON, reason)
+    ? GAP_REASON[reason]
+    : GAP_REASON.unknown;
+}
+
 function stateLabel(value) {
   return { current: "最新有效", stale: "已过期", invalidated: "已失效", missing: "无观测" }[value] || value;
 }
@@ -271,6 +314,75 @@ function sourceName(source) {
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
+}
+
+const TIMELINE_EVENT_WIDTH = 154;
+const TIMELINE_EVENT_HEIGHT = 64;
+const TIMELINE_EVENT_GAP = 8;
+const TIMELINE_EVENT_TOP = 16;
+const TIMELINE_EVENT_STEP = 74;
+const TIMELINE_TRACK_MIN_HEIGHT = 92;
+
+function timelineEventLeft(button, trackWidth) {
+  const position = clamp(Number(button.dataset.position || 0), 0, 100);
+  const cardWidth = Math.min(TIMELINE_EVENT_WIDTH, Math.max(0, trackWidth - 8));
+  const maxLeft = Math.max(0, trackWidth - cardWidth - 8);
+  return { position, cardWidth, left: (position / 100) * maxLeft };
+}
+
+function layoutTimelineTracks() {
+  if (state.mode !== "timeline") return;
+  const grid = $("timeline-grid");
+  grid.querySelectorAll(".lane-row").forEach((row) => {
+    const track = row.querySelector(".lane-track");
+    if (!track) return;
+    const width = track.clientWidth || 480;
+    const events = [...track.querySelectorAll(".timeline-event")].map((button, order) => ({
+      button,
+      order,
+      ...timelineEventLeft(button, width),
+    }));
+    if (!events.length) {
+      track.style.height = `${TIMELINE_TRACK_MIN_HEIGHT}px`;
+      row.style.minHeight = `${TIMELINE_TRACK_MIN_HEIGHT}px`;
+      return;
+    }
+    events.sort((left, right) => left.position - right.position || left.order - right.order);
+    const rows = [];
+    let bottom = TIMELINE_EVENT_TOP;
+    events.forEach((event) => {
+      const right = event.left + event.cardWidth;
+      const slot = rows.findIndex((occupied) => occupied.every((placed) =>
+        right + TIMELINE_EVENT_GAP <= placed.left ||
+        event.left >= placed.left + placed.width + TIMELINE_EVENT_GAP));
+      const rowIndex = slot === -1 ? rows.length : slot;
+      if (slot === -1) rows.push([]);
+      rows[rowIndex].push({ left: event.left, width: event.cardWidth });
+      event.button.style.left = `${event.left}px`;
+      event.button.style.right = "auto";
+      event.button.style.top = `${TIMELINE_EVENT_TOP + rowIndex * TIMELINE_EVENT_STEP}px`;
+      event.button.style.width = `${event.cardWidth}px`;
+      bottom = Math.max(bottom, TIMELINE_EVENT_TOP + rowIndex * TIMELINE_EVENT_STEP + TIMELINE_EVENT_HEIGHT);
+    });
+    const height = Math.max(TIMELINE_TRACK_MIN_HEIGHT, bottom + 12);
+    track.style.height = `${height}px`;
+    row.style.minHeight = `${height}px`;
+    row.style.height = `${height}px`;
+  });
+}
+
+function scheduleTimelineLayout() {
+  if (state.timelineLayoutFrame !== null) cancelAnimationFrame(state.timelineLayoutFrame);
+  state.timelineLayoutFrame = requestAnimationFrame(() => {
+    state.timelineLayoutFrame = null;
+    layoutTimelineTracks();
+  });
+}
+
+function observeTimelineLayout() {
+  if (state.timelineLayoutObserver || typeof ResizeObserver === "undefined") return;
+  state.timelineLayoutObserver = new ResizeObserver(scheduleTimelineLayout);
+  state.timelineLayoutObserver.observe($("timeline-grid"));
 }
 
 function renderTimeline(result) {
@@ -304,7 +416,6 @@ function renderTimeline(result) {
     const row = document.createElement("div");
     row.className = "lane-row";
     row.style.setProperty("--bucket-count", String(result.buckets.length));
-    row.style.minHeight = `${Math.max(92, 90 + Math.max(0, lane.items.length - 1) * 74)}px`;
     const observed = lane.observed_at
       ? `观测 ${formatTime(lane.observed_at)} · ${formatDelta(lane.delta_seconds)}`
       : "无实际观测";
@@ -327,11 +438,11 @@ function renderTimeline(result) {
       band.className = "gap-band";
       band.style.left = `${left}%`;
       band.style.width = `${Math.max(right - left, 1)}%`;
-      band.title = `${GAP_REASON[gap.reason] || gap.reason}: ${formatTime(gap.start)} — ${formatTime(gap.end)}${gap.detail ? ` · ${gap.detail}` : ""}`;
-      band.textContent = GAP_REASON[gap.reason] || gap.reason;
+      band.title = `${gapReasonLabel(gap.reason)}: ${formatTime(gap.start)} — ${formatTime(gap.end)}`;
+      band.textContent = gapReasonLabel(gap.reason);
       track.append(band);
     });
-    lane.items.forEach((item, index) => {
+    lane.items.forEach((item) => {
       const button = document.createElement("button");
       const selected = state.selected?.kind === item.kind && state.selected?.id === item.id;
       button.type = "button";
@@ -339,12 +450,7 @@ function renderTimeline(result) {
       button.dataset.kind = item.kind;
       button.dataset.id = item.id;
       const position = percent(item.observed_at);
-      if (position > 64) {
-        button.style.right = "8px";
-      } else {
-        button.style.left = `${clamp(position, 0.4, 64)}%`;
-      }
-      button.style.top = `${14 + index * 74}px`;
+      button.dataset.position = String(position);
       button.title = `${item.title || item.object_id}\n${formatTime(item.observed_at, true)} · ${formatDelta(item.delta_seconds)}`;
       const isWorkspace = item.app || item.project || item.kind === "workspace";
       const sub = isWorkspace ? [item.app, item.project].filter(Boolean).join(" · ") || "工作区" : item.object_id;
@@ -364,6 +470,7 @@ function renderTimeline(result) {
     grid.append(missing);
   }
   renderGaps(result.gaps);
+  layoutTimelineTracks();
   document.querySelectorAll(".timeline-event").forEach((button) => {
     if (state.selected && button.dataset.id === state.selected.id && button.dataset.kind === state.selected.kind) {
       button.classList.add("selected");
@@ -372,12 +479,21 @@ function renderTimeline(result) {
 }
 
 async function loadTimeline() {
+  const query = beginQuery("timeline");
   try {
-    const result = await api(`/api/timeline?${timelineParams().toString()}`);
+    const result = await api(`/api/timeline?${timelineParams().toString()}`, {
+      signal: query.controller.signal,
+      cache: "no-store",
+    });
+    if (!isCurrentQuery(query)) return;
     renderTimeline(result);
   } catch (error) {
+    if (query.controller.signal.aborted || error?.name === "AbortError" || !isCurrentQuery(query)) return;
+    finishQuery(query);
     toast(error.message, true);
+    return;
   }
+  finishQuery(query);
 }
 
 function searchHitToItem(hit, kind) {
@@ -463,12 +579,21 @@ async function runSearch() {
   const params = baseFilterParams();
   params.set("q", term);
   params.set("limit", String(state.session?.max_limit || 200));
+  const query = beginQuery("search");
   try {
-    const result = await api(`/api/quick-search?${params.toString()}`);
+    const result = await api(`/api/quick-search?${params.toString()}`, {
+      signal: query.controller.signal,
+      cache: "no-store",
+    });
+    if (!isCurrentQuery(query)) return;
     renderSearchResults(result, term);
   } catch (error) {
+    if (query.controller.signal.aborted || error?.name === "AbortError" || !isCurrentQuery(query)) return;
+    finishQuery(query);
     toast(error.message, true);
+    return;
   }
+  finishQuery(query);
 }
 
 function detailRow(label, value) {
@@ -488,7 +613,7 @@ function renderGaps(gaps) {
   gaps.forEach((gap) => {
     const li = document.createElement("li");
     li.className = "gap-item";
-    li.innerHTML = `<strong>${esc(GAP_REASON[gap.reason] || gap.reason)}</strong><span>${esc(formatTime(gap.start, true))} — ${esc(formatTime(gap.end, true))}</span>${gap.detail ? `<span>${esc(gap.detail)}</span>` : ""}`;
+    li.innerHTML = `<strong>${esc(gapReasonLabel(gap.reason))}</strong><span>${esc(formatTime(gap.start, true))} — ${esc(formatTime(gap.end, true))}</span>`;
     list.append(li);
   });
 }
@@ -869,6 +994,7 @@ function bindEvents() {
   $("consent-decline").addEventListener("click", () => controlConsent("decline"));
   $("close-window").addEventListener("click", closeWindow);
   $("reopen-window").addEventListener("click", () => window.location.reload());
+  window.addEventListener("resize", scheduleTimelineLayout);
   document.addEventListener("keydown", (event) => {
     if (event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
@@ -886,6 +1012,7 @@ function bindEvents() {
 async function init() {
   initTheme();
   bindEvents();
+  observeTimelineLayout();
   try {
     const session = await api("/api/session");
     applySession(session);

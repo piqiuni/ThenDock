@@ -90,7 +90,7 @@ function observation(id, observedAt, kind, adapter, app, project, title, objectI
   };
 }
 
-function visual(id, capturedAt, display, blob, related, ocr) {
+function visual(id, capturedAt, display, blob, related, ocr, duplicateOf = null) {
   return {
     id,
     device_id: DEVICE,
@@ -102,7 +102,7 @@ function visual(id, capturedAt, display, blob, related, ocr) {
     width: 2,
     height: 2,
     mime_type: 'image/png',
-    duplicate_of: null,
+    duplicate_of: duplicateOf,
     ocr_text: ocr,
     related_observation_ids: [related]
   };
@@ -125,6 +125,56 @@ async function waitForJson(page, expected, action) {
   const response = await pending;
   assert.equal(response.status(), 200, `expected 200 for ${expected.path}`);
   return response.json();
+}
+
+async function installFetchGate(page, pathname) {
+  await page.evaluate(({ pathname }) => {
+    if (window.__controlledFetch) throw new Error('a controlled fetch gate is already installed');
+    const original = window.fetch.bind(window);
+    const control = { active: true, pathname, requests: [], original };
+    window.fetch = (input, init = {}) => {
+      const raw = typeof input === 'string' ? input : input?.url;
+      let url;
+      try {
+        url = new URL(raw, window.location.href);
+      } catch {
+        return original(input, init);
+      }
+      if (!control.active || url.pathname !== pathname) return original(input, init);
+      return new Promise((resolve, reject) => {
+        const entry = { url: url.toString(), aborted: false, reject };
+        entry.resolve = payload => resolve(new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        }));
+        const signal = init?.signal;
+        if (signal) {
+          if (signal.aborted) entry.aborted = true;
+          else signal.addEventListener('abort', () => { entry.aborted = true; }, { once: true });
+        }
+        control.requests.push(entry);
+      });
+    };
+    control.resolve = (index, payload) => control.requests[index].resolve(payload);
+    window.__controlledFetch = control;
+  }, { pathname });
+}
+
+async function resolveFetchGate(page, index, payload) {
+  await page.evaluate(({ index, payload }) => window.__controlledFetch.resolve(index, payload), {
+    index,
+    payload
+  });
+}
+
+async function removeFetchGate(page) {
+  await page.evaluate(() => {
+    const control = window.__controlledFetch;
+    if (!control) return;
+    control.active = false;
+    window.fetch = control.original;
+    delete window.__controlledFetch;
+  });
 }
 
 function observationIds(result) {
@@ -158,6 +208,10 @@ async function runTimelineSearch(argv) {
     requiredEvidence: [
       'TimelineInitial.png',
       'TimelineInitial.txt',
+      'TimelinePending.png',
+      'TimelinePending.txt',
+      'TimelineOutOfOrder.png',
+      'TimelineOutOfOrder.txt',
       'Timeline15m.png',
       'Timeline15m.txt',
       'TimelineCrossDay.png',
@@ -178,6 +232,10 @@ async function runTimelineSearch(argv) {
       'SearchMiss.txt',
       'SearchCombined.png',
       'SearchCombined.txt',
+      'SearchPending.png',
+      'SearchPending.txt',
+      'SearchOutOfOrder.png',
+      'SearchOutOfOrder.txt',
       'EvidenceRed.png',
       'EvidenceRed.txt',
       'EvidenceBlue.png',
@@ -221,6 +279,18 @@ async function runTimelineSearch(argv) {
           visual(
             'shot-missing', '2026-12-18T03:30:00Z', 'display-missing', 'blob-missing',
             'obs-url', 'MISSING_VISUAL_MARKER'
+          ),
+          visual(
+            'shot-dense-a', '2026-12-18T00:05:02Z', 'dense-a', 'blob-red',
+            'obs-zh', 'DENSE_VISUAL_A', 'shot-red'
+          ),
+          visual(
+            'shot-dense-b', '2026-12-18T00:05:04Z', 'dense-b', 'blob-red',
+            'obs-zh', 'DENSE_VISUAL_B', 'shot-red'
+          ),
+          visual(
+            'shot-dense-c', '2026-12-18T00:05:06Z', 'dense-c', 'blob-red',
+            'obs-zh', 'DENSE_VISUAL_C', 'shot-red'
           )
         ],
         gaps: [{
@@ -229,13 +299,13 @@ async function runTimelineSearch(argv) {
           start: '2026-12-18T01:00:00Z',
           end: '2026-12-18T01:15:00Z',
           reason: 'paused',
-          detail: '合成隐私暂停区间'
+          detail: 'PRIVATE_WINDOW_TITLE_SENTINEL https://private.invalid/path C:\\private\\secret.txt'
         }]
       };
       const scenePath = writeScratchJson('timeline-search-scene.json', scene);
       const imported = cli('import', scenePath);
       assert.equal(imported.observations_inserted, 3);
-      assert.equal(imported.visual_evidence_inserted, 3);
+      assert.equal(imported.visual_evidence_inserted, 6);
       assert.equal(imported.gaps_inserted, 1);
       cli('grant', '--bootstrap-admin', '--agent-id', 'verify',
         '--permission', 'manage,search_metadata,read_screenshot,read_file_content,read_conversation_content');
@@ -243,12 +313,14 @@ async function runTimelineSearch(argv) {
       putBlob('blob-blue', BLUE_PNG);
       recordStep('seed', 'PASS', {
         observations: 3,
-        visual_evidence: 3,
+        visual_evidence: 6,
         available_images: 2,
         intentionally_missing_images: 1,
         gaps: 1,
         applications: 2,
-        cross_day: true
+        cross_day: true,
+        dense_same_lane: 3,
+        gap_detail_sentinel: true
       });
     },
     drive: async ({ page, origin, cli, savePageEvidence, recordStep }) => {
@@ -277,7 +349,7 @@ async function runTimelineSearch(argv) {
       assert.equal(initial.buckets[0].start, DAY_START);
       assert.equal(initial.buckets[0].label, '00:00');
       assert.equal(initial.buckets[23].label, '23:00');
-      assert.equal(initial.total_items, 5);
+      assert.equal(initial.total_items, 8);
       assert.equal(initial.gaps.length, 1);
       assert.equal(initial.gaps[0].id, 'gap-paused-alpha28');
       assert.equal(initial.gaps[0].reason, 'paused');
@@ -286,10 +358,11 @@ async function runTimelineSearch(argv) {
       assert(initialLaneKeys.has('fixture-browser'));
       assert(initialLaneKeys.has('system'));
       assert.deepEqual(timelineLane(initial, 'fixture-writer').items.map(item => item.id), ['obs-zh']);
+      assert(timelineLane(initial, 'fixture-writer').items.every(item => item.delta_seconds >= 0));
       assert.deepEqual(timelineLane(initial, 'fixture-browser').items.map(item => item.id), ['obs-url']);
       assert.deepEqual(
         timelineLane(initial, 'system').items.map(item => item.id).sort(),
-        ['shot-blue', 'shot-missing', 'shot-red']
+        ['shot-blue', 'shot-dense-a', 'shot-dense-b', 'shot-dense-c', 'shot-missing', 'shot-red']
       );
       assert.equal(timelineLane(initial, 'fixture-writer').items[0].observed_at, '2026-12-18T00:04:00Z');
       assert.equal(timelineLane(initial, 'fixture-writer').items[0].delta_seconds, 86160);
@@ -302,11 +375,17 @@ async function runTimelineSearch(argv) {
       assert.equal(missingTimelineItem.observed_at, '2026-12-18T03:30:00Z');
       assert.equal(missingTimelineItem.delta_seconds, 73800);
       assert.equal(missingTimelineItem.validity, 'invalidated');
-      assert.equal(await page.locator('.timeline-event').count(), 5);
+      assert.equal(await page.locator('.timeline-event').count(), 8);
       assert.match(await page.locator('.timeline-event[data-id="shot-red"]').textContent(),
         /23 小时 55 分/);
       assert.match(await page.locator('#gap-list').textContent(), /已暂停/);
-      assert.match(await page.locator('#gap-list').textContent(), /合成隐私暂停区间/);
+      const renderedGapText = await page.locator('body').textContent();
+      const renderedGapTitles = await page.locator('.gap-band').evaluateAll(nodes =>
+        nodes.map(node => node.getAttribute('title') || ''));
+      assert.ok(!renderedGapText.includes('PRIVATE_WINDOW_TITLE_SENTINEL'));
+      assert.ok(!renderedGapText.includes('private.invalid'));
+      assert.ok(!renderedGapText.includes('secret.txt'));
+      assert.ok(renderedGapTitles.every(title => !title.includes('PRIVATE_WINDOW_TITLE_SENTINEL')));
       assert.equal(await page.locator('.gap-band').count(), 3);
       const eventOverlaps = await page.locator('.timeline-event').evaluateAll(nodes =>
         nodes.flatMap((left, leftIndex) => nodes.slice(leftIndex + 1).flatMap(right => {
@@ -317,6 +396,18 @@ async function runTimelineSearch(argv) {
           return overlaps ? [[left.dataset.id, right.dataset.id]] : [];
         })));
       assert.deepEqual(eventOverlaps, [], 'timeline event cards overlap');
+      const denseInOneLane = await page.locator('.timeline-event[data-id^="shot-dense-"]').evaluateAll(nodes => {
+        const rows = new Set(nodes.map(node => node.closest('.lane-row')));
+        return { count: nodes.length, rows: rows.size };
+      });
+      assert.deepEqual(denseInOneLane, { count: 3, rows: 1 });
+      for (const dense of ['shot-dense-a', 'shot-dense-b', 'shot-dense-c']) {
+        await page.click(`.timeline-event[data-id="${dense}"]`);
+        assert.equal(await page.locator(`.timeline-event[data-id="${dense}"]`).getAttribute('class')
+          .then(value => value.includes('selected')), true);
+        assert.match(await page.locator('#inspector-title').textContent(), /屏幕证据 · dense-/);
+      }
+      await page.click('#clear-selection');
       const gaps = cli('gaps', '--agent-id', 'verify', '--from', DAY_START, '--to', DAY_END);
       assert.equal(gaps.length, 1);
       assert.equal(gaps[0].id, 'gap-paused-alpha28');
@@ -326,9 +417,11 @@ async function runTimelineSearch(argv) {
         to: DAY_END,
         query_at: DAY_END,
         buckets: 24,
-        events: 5,
+        events: 8,
         gaps: 1,
         event_cards_overlap: false,
+        dense_same_lane_events: 3,
+        gap_detail_rendered: false,
         actual_observed_at: redTimelineItem.observed_at,
         delta_seconds: redTimelineItem.delta_seconds
       });
@@ -394,7 +487,7 @@ async function runTimelineSearch(argv) {
         await page.locator('#date-filter').fill(DAY);
         await page.locator('#date-filter').press('Tab');
       });
-      assert.equal(restoredDay.total_items, 5);
+      assert.equal(restoredDay.total_items, 8);
       await page.locator('.timeline-event[data-id="obs-zh"]').waitFor();
 
       const screenOnly = await waitForJson(page, {
@@ -406,7 +499,7 @@ async function runTimelineSearch(argv) {
           timezone_offset_minutes: 0
         }
       }, () => page.selectOption('#source-filter', 'screen'));
-      assert.equal(screenOnly.total_items, 3);
+      assert.equal(screenOnly.total_items, 6);
       assert(screenOnly.lanes.every(lane => lane.source_kind === 'screen'));
 
       const combined = await waitForJson(page, {
@@ -452,22 +545,117 @@ async function runTimelineSearch(argv) {
         path: '/api/timeline',
         params: { date: DAY, granularity: 'hour', timezone_offset_minutes: 0 }
       }, () => page.click('#reset-filters'));
-      assert.equal(reset.total_items, 5);
+      assert.equal(reset.total_items, 8);
       assert.equal(await page.locator('#source-filter').inputValue(), '');
       assert.equal(await page.locator('#app-filter').inputValue(), '');
       assert.equal(await page.locator('#project-filter').inputValue(), '');
       assert.equal(await page.locator('#search-input').inputValue(), '');
       assert.equal(await page.locator('#date-filter').inputValue(), DAY);
-      assert.equal(await page.locator('.timeline-event').count(), 5);
+      assert.equal(await page.locator('.timeline-event').count(), 8);
       await savePageEvidence('TimelineReset', page);
       recordStep('timeline.combined_filter_reset', 'PASS', {
-        events_restored: 5,
+        events_restored: 8,
         filters_cleared: true
+      });
+
+      const browserLane = initial.lanes.filter(lane => lane.source_kind === 'browser');
+      const browserOnly = {
+        ...initial,
+        lanes: browserLane,
+        gaps: [],
+        missing_sources: [],
+        total_items: browserLane.reduce((total, lane) => total + lane.items.length, 0),
+        invalidated_items: 0
+      };
+      await installFetchGate(page, '/api/timeline');
+      await page.selectOption('#source-filter', 'screen');
+      await page.waitForFunction(() => window.__controlledFetch.requests.length === 1);
+      await page.selectOption('#source-filter', 'browser');
+      await page.waitForFunction(() => window.__controlledFetch.requests.length === 2);
+      const pendingRequests = await page.evaluate(() => window.__controlledFetch.requests.map(entry => ({
+        source: new URL(entry.url).searchParams.get('source'),
+        aborted: entry.aborted
+      })));
+      assert.deepEqual(pendingRequests, [
+        { source: 'screen', aborted: true },
+        { source: 'browser', aborted: false }
+      ]);
+      await page.locator('#timeline-loading').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('#timeline-grid').getAttribute('aria-busy'), 'true');
+      assert.equal(await page.locator('#date-filter').isEnabled(), true,
+        'loading state must not block filter controls');
+      await savePageEvidence('TimelinePending', page);
+      await resolveFetchGate(page, 1, browserOnly);
+      await page.waitForFunction(() => document.querySelector('#timeline-grid').getAttribute('aria-busy') === 'false');
+      await page.locator('.timeline-event[data-id="obs-url"]').waitFor();
+      assert.equal(await page.locator('.timeline-event[data-id="shot-red"]').count(), 0);
+      await resolveFetchGate(page, 0, screenOnly);
+      await page.waitForTimeout(120);
+      await page.locator('.timeline-event[data-id="obs-url"]').waitFor();
+      assert.equal(await page.locator('.timeline-event[data-id="shot-red"]').count(), 0,
+        'stale timeline response overwrote the newest filter result');
+      await savePageEvidence('TimelineOutOfOrder', page);
+      await removeFetchGate(page);
+      const resetAfterPending = await waitForJson(page, {
+        path: '/api/timeline',
+        params: { date: DAY, granularity: 'hour', timezone_offset_minutes: 0 }
+      }, () => page.click('#reset-filters'));
+      assert.equal(resetAfterPending.total_items, 8);
+      recordStep('timeline.pending_cancel_and_out_of_order', 'PASS', {
+        aborted_older_request: true,
+        loading_visible_without_blocking_controls: true,
+        newest_result_preserved: ['obs-url'],
+        stale_result_discarded: ['shot-red']
       });
 
       await page.keyboard.press('Control+Alt+k');
       assert.equal(await page.evaluate(() => document.activeElement?.id), 'search-input');
       recordStep('search.shortcut', 'PASS', { shortcut: 'ctrl+alt+k', focused: 'search-input' });
+
+      const staleSearch = cli('search', '--agent-id', 'verify', '--query', '中文发布清单');
+      const freshSearch = cli('search', '--agent-id', 'verify', '--query', 'Synthetic runbook');
+      await installFetchGate(page, '/api/quick-search');
+      await page.locator('#search-input').fill('中文发布清单');
+      await page.locator('#search-input').press('Enter');
+      await page.waitForFunction(() => window.__controlledFetch.requests.length === 1);
+      await page.locator('#search-input').fill('Synthetic runbook');
+      await page.locator('#search-input').press('Enter');
+      await page.waitForFunction(() => window.__controlledFetch.requests.length === 2);
+      const pendingSearch = await page.evaluate(() => window.__controlledFetch.requests.map(entry => ({
+        query: new URL(entry.url).searchParams.get('q'),
+        aborted: entry.aborted
+      })));
+      assert.deepEqual(pendingSearch, [
+        { query: '中文发布清单', aborted: true },
+        { query: 'Synthetic runbook', aborted: false }
+      ]);
+      await page.locator('#timeline-loading').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('#timeline-grid').getAttribute('aria-busy'), 'true');
+      assert.equal(await page.locator('#source-filter').isEnabled(), true,
+        'search loading state must not block filter controls');
+      await savePageEvidence('SearchPending', page);
+      await resolveFetchGate(page, 1, freshSearch);
+      await page.waitForFunction(() => document.querySelector('#timeline-grid').getAttribute('aria-busy') === 'false');
+      await page.locator('.search-hit strong').filter({ hasText: 'Synthetic runbook' }).waitFor();
+      assert.equal(await page.locator('.search-hit').count(), 1);
+      await resolveFetchGate(page, 0, staleSearch);
+      await page.waitForTimeout(120);
+      await page.locator('.search-hit strong').filter({ hasText: 'Synthetic runbook' }).waitFor();
+      assert.equal(await page.locator('.search-hit strong').filter({ hasText: '中文发布清单' }).count(), 0,
+        'stale search response overwrote the newest query result');
+      await savePageEvidence('SearchOutOfOrder', page);
+      await removeFetchGate(page);
+      const resetAfterSearchPending = await waitForJson(page, {
+        path: '/api/timeline',
+        params: { date: DAY, granularity: 'hour', timezone_offset_minutes: 0 }
+      }, () => page.locator('#search-input').press('Escape'));
+      assert.equal(resetAfterSearchPending.total_items, 8);
+      recordStep('search.pending_cancel_and_out_of_order', 'PASS', {
+        aborted_older_request: true,
+        loading_visible_without_blocking_controls: true,
+        newest_result_preserved: ['obs-url'],
+        stale_result_discarded: ['obs-zh']
+      });
 
       const searchCases = [
         {
@@ -586,15 +774,15 @@ async function runTimelineSearch(argv) {
         path: '/api/timeline',
         params: { date: DAY, granularity: 'hour', timezone_offset_minutes: 0 }
       }, () => page.click('#reset-filters'));
-      assert.equal(resetAfterSearch.total_items, 5);
+      assert.equal(resetAfterSearch.total_items, 8);
       assert.equal(await page.locator('#search-input').inputValue(), '');
       assert.equal(await page.locator('#source-filter').inputValue(), '');
       assert.equal(await page.locator('#app-filter').inputValue(), '');
       assert.equal(await page.locator('#project-filter').inputValue(), '');
-      assert.equal(await page.locator('.timeline-event').count(), 5);
+      assert.equal(await page.locator('.timeline-event').count(), 8);
       recordStep('search.combined_filter_reset', 'PASS', {
         timeline_restored: true,
-        events: 5
+        events: 8
       });
 
       async function selectEvidence(id, color, evidenceName, expectedSubject) {

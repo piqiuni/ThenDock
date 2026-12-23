@@ -31,9 +31,14 @@ pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature timeline-search
 - a paused gap is visible in the band and list and independently returned by
   the CLI;
 - source, application and project filters intersect, then reset restores all
-  five current-day items;
+  eight current-day items;
 - all rendered timeline-card bounding boxes remain disjoint at the tested
-  viewport, so dense same-lane evidence stays independently clickable;
+  viewport, including six cards in one visual-evidence lane, so dense same-lane
+  evidence stays independently clickable;
+- loading remains non-blocking and explicit while rapid filter/search changes
+  abort or discard stale responses in either delivery order;
+- gap bands and the list show only fixed safe reasons and time ranges; arbitrary
+  backend `detail` text is never rendered;
 - two encrypted synthetic PNGs render distinct decoded pixels and match
   independent CLI byte readback; a deliberately missing third image shows an
   explicit invalidated state and never exposes the prior image source.

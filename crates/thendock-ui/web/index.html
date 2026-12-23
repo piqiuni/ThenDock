@@ -73,7 +73,13 @@
   <main class="workspace">
     <section class="timeline-pane" aria-label="时间轴">
       <div class="section-head">
-        <div><h2>时间轴</h2><p id="timeline-summary">正在载入合成记录</p></div>
+        <div>
+          <div class="timeline-title-line">
+            <h2>时间轴</h2>
+            <span id="timeline-loading" class="loading-status" role="status" aria-live="polite" hidden><i aria-hidden="true"></i>正在加载…</span>
+          </div>
+          <p id="timeline-summary">正在载入合成记录</p>
+        </div>
         <div class="legend" aria-label="状态图例">
           <span><i class="dot valid"></i>有效</span>
           <span><i class="dot stale"></i>过期</span>
@@ -81,7 +87,7 @@
           <span><i class="dot gap"></i>缺口</span>
         </div>
       </div>
-      <div id="timeline-grid" class="timeline-grid" role="grid" aria-label="分来源时间轴"></div>
+      <div id="timeline-grid" class="timeline-grid" role="grid" aria-label="分来源时间轴" aria-busy="false"></div>
     </section>
 
     <aside class="inspector" aria-label="证据核对">

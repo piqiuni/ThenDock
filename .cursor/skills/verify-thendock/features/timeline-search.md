@@ -19,9 +19,13 @@ The fixed UTC day is `2026-12-18T00:00:00Z..2026-12-19T00:00:00Z`.
   `https://synthetic.example/runbooks/release` and the punctuated error
   `ERR_42: [连接] 超时!`.
 - `shot-red` and `shot-blue` use distinct real 2x2 PNG bytes written through the
-  production encrypted blob store. `shot-missing` intentionally has metadata
-  but no blob.
-- `gap-paused-alpha28` spans `01:00Z..01:15Z` with a safe synthetic reason only.
+  production encrypted blob store. Three additional synthetic references share
+  `shot-red`'s encrypted blob so six visual evidence records enter the same
+  timeline lane in a tight time cluster. `shot-missing` intentionally has
+  metadata but no blob.
+- `gap-paused-alpha28` spans `01:00Z..01:15Z`. Its stored synthetic `detail`
+  contains window/URL/path sentinels so the journey can prove that only the
+  fixed safe reason is rendered.
 
 No fixture contains a personal record, path, credential or real capture.
 
@@ -35,9 +39,17 @@ No fixture contains a personal record, path, credential or real capture.
   literal punctuation, misses and combined filters; Escape clears and restores
   the timeline.
 - Combined source/application/project filters match only their intersection.
-  Reset clears controls and restores all five selected-day items.
+  Reset clears controls and restores all eight selected-day items.
 - All rendered timeline event bounding boxes are checked pairwise and must not
-  overlap, including same-lane visual evidence cards.
+  overlap, including six cards in one visual-evidence lane. The three dense
+  same-lane records are clicked individually to prove independent selection.
+- A controlled fetch gate holds two real UI query calls without honoring the
+  abort signal. The journey verifies that the first request is aborted, the
+  loading/`aria-busy` state is visible while controls remain enabled, the newer
+  response renders first, and a later delivery of the stale timeline or search
+  response cannot overwrite it.
+- Gap bands and the gap list both show the fixed reason and time range, while
+  the raw sentinel in `gap.detail` never appears in the DOM or band tooltip.
 - Clicking red then blue yields distinct decoded RGB pixels, exact encrypted
   PNG byte equality through CLI readback and the correct related observation.
 - Clicking the missing image produces `invalidated`, sets no content request,
