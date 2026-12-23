@@ -12,6 +12,9 @@ use thendock_ui::{
 };
 use tokio::sync::{watch, Mutex};
 
+#[cfg(windows)]
+use crate::process_job::KillOnCloseJob;
+
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) enum UiSessionOpen {
@@ -255,13 +258,113 @@ impl UiProcessChildLauncher {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        }
         command
     }
+}
+
+#[cfg(windows)]
+fn resume_suspended_process(process_id: u32) -> CoreResult<()> {
+    use std::mem::size_of;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Err(CoreError::Unavailable(
+            "ui_child_thread_snapshot_failed".into(),
+        ));
+    }
+
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let mut resumed = 0_u32;
+    let mut present = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while present {
+        if entry.th32OwnerProcessID == process_id {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                unsafe {
+                    CloseHandle(snapshot);
+                }
+                return Err(CoreError::Unavailable("ui_child_thread_open_failed".into()));
+            }
+            let previous = unsafe { ResumeThread(thread) };
+            unsafe {
+                CloseHandle(thread);
+            }
+            if previous == u32::MAX {
+                unsafe {
+                    CloseHandle(snapshot);
+                }
+                return Err(CoreError::Unavailable(
+                    "ui_child_thread_resume_failed".into(),
+                ));
+            }
+            resumed += 1;
+        }
+        present = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+
+    if resumed == 0 {
+        return Err(CoreError::Unavailable(
+            "ui_child_thread_resume_unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn reap_spawned_child(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+#[cfg(windows)]
+fn contain_spawned_ui_child<A, R>(
+    child: &mut Child,
+    assign_job: A,
+    resume: R,
+) -> CoreResult<KillOnCloseJob>
+where
+    A: FnOnce(&Child) -> CoreResult<KillOnCloseJob>,
+    R: FnOnce(u32) -> CoreResult<()>,
+{
+    let job = match assign_job(child) {
+        Ok(job) => job,
+        Err(error) => {
+            reap_spawned_child(child);
+            return Err(error);
+        }
+    };
+    if let Err(error) = resume(child.id()) {
+        job.terminate();
+        reap_spawned_child(child);
+        return Err(error);
+    }
+    Ok(job)
 }
 
 struct ProcessUiChild {
     child: Child,
     stdin: Option<ChildStdin>,
+    #[cfg(windows)]
+    job: KillOnCloseJob,
+    terminated: bool,
 }
 
 impl UiChildHandle for ProcessUiChild {
@@ -291,10 +394,19 @@ impl UiChildHandle for ProcessUiChild {
     }
 
     fn terminate(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+        if self.terminated {
+            return;
         }
-        let _ = self.child.wait();
+        self.terminated = true;
+        #[cfg(windows)]
+        self.job.terminate();
+        reap_spawned_child(&mut self.child);
+    }
+}
+
+impl Drop for ProcessUiChild {
+    fn drop(&mut self) {
+        UiChildHandle::terminate(self);
     }
 }
 
@@ -304,21 +416,36 @@ impl UiChildLauncher for UiProcessChildLauncher {
             .command()
             .spawn()
             .map_err(|error| CoreError::Unavailable(format!("ui_child_launch_failed: {error}")))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| CoreError::Unavailable("ui_child_stdin_unavailable".into()))?;
+        #[cfg(windows)]
+        let job = contain_spawned_ui_child(
+            &mut child,
+            |child| KillOnCloseJob::assign(child, "ui_child"),
+            resume_suspended_process,
+        )?;
+        let mut stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                #[cfg(windows)]
+                job.terminate();
+                reap_spawned_child(&mut child);
+                return Err(CoreError::Unavailable("ui_child_stdin_unavailable".into()));
+            }
+        };
         let write_result = session
             .write_stdin(&mut stdin)
             .map_err(|_| CoreError::Unavailable("ui_child_credential_write_failed".into()));
         if let Err(error) = write_result {
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(windows)]
+            job.terminate();
+            reap_spawned_child(&mut child);
             return Err(error);
         }
         Ok(Box::new(ProcessUiChild {
             child,
             stdin: Some(stdin),
+            #[cfg(windows)]
+            job,
+            terminated: false,
         }))
     }
 }
@@ -607,6 +734,68 @@ mod tests {
                 .program,
             directory.path().join("thendock-ui.exe")
         );
+    }
+
+    #[cfg(windows)]
+    fn spawn_suspended_test_child() -> Child {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+        Command::new("cmd.exe")
+            .args(["/D", "/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()
+            .expect("spawn suspended synthetic UI child")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ui_child_is_job_assigned_before_suspended_execution_resumes() {
+        let mut child = spawn_suspended_test_child();
+        assert!(child.try_wait().expect("probe suspended child").is_none());
+        let job = contain_spawned_ui_child(
+            &mut child,
+            |child| KillOnCloseJob::assign(child, "ui_child"),
+            resume_suspended_process,
+        )
+        .expect("contain synthetic UI child");
+        assert!(child.wait().expect("wait resumed child").success());
+        drop(job);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ui_child_containment_failures_reap_the_spawned_child() {
+        let mut assignment_failure = spawn_suspended_test_child();
+        let result = contain_spawned_ui_child(
+            &mut assignment_failure,
+            |_| {
+                Err(CoreError::Unavailable(
+                    "synthetic_job_assignment_failed".into(),
+                ))
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert!(assignment_failure
+            .try_wait()
+            .expect("probe assignment-failure child")
+            .is_some());
+
+        let mut resume_failure = spawn_suspended_test_child();
+        let result = contain_spawned_ui_child(
+            &mut resume_failure,
+            |child| KillOnCloseJob::assign(child, "ui_child"),
+            |_| Err(CoreError::Unavailable("synthetic_resume_failed".into())),
+        );
+        assert!(result.is_err());
+        assert!(resume_failure
+            .try_wait()
+            .expect("probe resume-failure child")
+            .is_some());
     }
 
     #[tokio::test]

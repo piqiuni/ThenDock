@@ -1,7 +1,4 @@
-use std::ffi::c_void;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::mem::size_of;
-use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
@@ -12,15 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use thendock_core::{CoreError, CoreResult};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::{OcrCancellation, ProductionOcrEngine, OCR_RUNTIME_PREWARM_FLAG, OCR_WORKER_FLAG};
+use crate::process_job::KillOnCloseJob;
 
 const FRAME_MAGIC: u32 = 0x3152_434F;
 const FRAME_HEADER_BYTES: usize = 9;
@@ -239,7 +231,7 @@ impl WorkerProcess {
         let mut child = command
             .spawn()
             .map_err(|_| unavailable("ocr_worker_spawn_failed"))?;
-        let job = match KillOnCloseJob::assign(&child) {
+        let job = match KillOnCloseJob::assign(&child, "ocr_worker") {
             Ok(job) => job,
             Err(error) => {
                 terminate_child(&mut child, None);
@@ -625,55 +617,6 @@ fn read_frame<R: Read>(reader: &mut R, max_payload: usize) -> io::Result<Option<
     Ok(Some(Frame { kind, payload }))
 }
 
-struct KillOnCloseJob(usize);
-
-impl KillOnCloseJob {
-    fn assign(child: &Child) -> CoreResult<Self> {
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(unavailable("ocr_worker_job_creation_failed"));
-        }
-        let job = Self(handle as usize);
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let configured = unsafe {
-            SetInformationJobObject(
-                job.handle(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if configured == 0 {
-            return Err(unavailable("ocr_worker_job_configuration_failed"));
-        }
-        let assigned =
-            unsafe { AssignProcessToJobObject(job.handle(), child.as_raw_handle() as HANDLE) };
-        if assigned == 0 {
-            return Err(unavailable("ocr_worker_job_assignment_failed"));
-        }
-        Ok(job)
-    }
-
-    fn handle(&self) -> HANDLE {
-        self.0 as HANDLE
-    }
-
-    fn terminate(&self) {
-        unsafe {
-            TerminateJobObject(self.handle(), 1);
-        }
-    }
-}
-
-impl Drop for KillOnCloseJob {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.handle());
-        }
-    }
-}
-
 pub(super) fn run_worker_stdio() -> ExitCode {
     let engine = super::windows_ocr::WindowsLocalOcrEngine::new();
     let cancellation = OcrCancellation::detached();
@@ -803,7 +746,7 @@ mod tests {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn().expect("spawn synthetic job process");
-        let job = KillOnCloseJob::assign(&child).expect("assign process to job");
+        let job = KillOnCloseJob::assign(&child, "ocr_worker").expect("assign process to job");
         assert!(
             child.try_wait().expect("check job process").is_none(),
             "synthetic process exited before job handle close"
