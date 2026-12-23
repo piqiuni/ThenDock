@@ -40,14 +40,23 @@ five passive stage documents plus a complete manual attestation for pristine
 image, installation, first launch, upgrade/migration, selective restore,
 graceful exit, uninstall, user-data disposition and residue checks.
 
-The current deliverable is a portable ZIP without an installer, and no
-authorized clean Windows 11 environment has been supplied. The real result is
-therefore `BLOCKED` (`installer_missing` or authorization required), not PASS.
+Installer delivery tooling is buildable through
+`scripts/build-windows-installer.ps1`. `scripts/thendock-windows-setup.ps1`
+defaults to a read-only plan and requires `-Apply` for install, upgrade or
+uninstall. Its isolated synthetic suite covers manifest/path rejection,
+WebView2 prerequisite behavior, upgrade data ownership/history/configuration
+invariants, rollback-failure reporting, recorded-only release cleanup, data
+preservation and explicit deletion. Synthetic runs also enforce the Windows 11
+and WebView2 checks and a unique run-owned temporary root. The real clean-machine result is still `BLOCKED` until an authorized
+dedicated run executes the installer, captures all stage evidence and
+completes the manual attestation. The installer artifact or synthetic suite is
+not a clean-machine PASS.
 
 ## Synthetic tests
 
 ```powershell
 pwsh -NoProfile -File scripts/test-windows-beta-release-gates.ps1
+pwsh -NoProfile -File scripts/test-windows-installer.ps1
 ```
 
 All fixtures are written under a private temporary directory and carry
@@ -64,6 +73,8 @@ identity mismatch and invalid manual evidence.
 | Five-scenario candidate-bound resource gate | `SYNTHETIC_PASS` | Temporary synthetic fixtures only; real 8-hour evidence absent |
 | 200 MB / CPU / GPU / classified monthly storage gate | `SYNTHETIC_PASS` | Raw-sample computation and negative fixtures; no hardware claim |
 | Clean Windows 11 aggregate gate | `SYNTHETIC_PASS` | Synthetic contract fixtures only; real clean-machine gate `BLOCKED` |
+| Installer delivery and plan-first install/upgrade/uninstall tool | `SYNTHETIC_PASS` | Deterministic bundle, independent manifest, WebView2 prerequisite, rollback, data preservation and explicit purge fixtures; no host install |
+| Real installer execution on pristine Windows 11 | `BLOCKED` | Requires separately authorized dedicated environment and manual evidence |
 | Real five-scenario campaign and clean Windows 11 run | `BLOCKED` | Requires explicit dedicated-environment authorization; not run by this task |
 
 Do not publish the temporary fixture reports as hardware or clean-machine
