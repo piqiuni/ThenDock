@@ -10,7 +10,7 @@ use thendock_ui::{
     canonical_evidence_path, DisabledOcr, EvidenceDetail, MemoryBlobStore, MemoryContextStore,
     ResolvedTheme, SessionSnapshot, ThemePreference, TimelineResult, TrayControl, UiLifecycle,
     UiServer, UiServerConfig, UiServerOptions, UiService, UiSettingsStore, WindowClosePolicy,
-    APP_JS, INDEX_HTML, STYLES_CSS,
+    APP_JS, INDEX_HTML, RESTORE_PANEL_JS, STYLES_CSS,
 };
 
 fn authenticated_client(server: &UiServer) -> reqwest::Client {
@@ -85,6 +85,11 @@ fn static_assets_expose_theme_filters_ocr_and_lifecycle_controls() {
     assert!(INDEX_HTML.contains("id=\"close-window\""));
     assert!(INDEX_HTML.contains("id=\"window-closed\""));
     assert!(INDEX_HTML.contains("id=\"reopen-window\""));
+    assert!(INDEX_HTML.contains("id=\"open-restore-panel\""));
+    assert!(INDEX_HTML.contains("/restore-panel.js"));
+    assert!(RESTORE_PANEL_JS.contains("/api/restore/preview"));
+    assert!(RESTORE_PANEL_JS.contains("/api/restore/confirm"));
+    assert!(RESTORE_PANEL_JS.contains("/api/restore/cancel"));
     assert!(STYLES_CSS.contains("prefers-color-scheme: dark"));
     assert!(STYLES_CSS.contains(":root[data-theme=\"dark\"]"));
     assert!(STYLES_CSS.contains(":root[data-theme=\"light\"]"));
@@ -452,6 +457,7 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
             && html.contains("/modules-panel.js")
             && html.contains("/shell-bridge.js")
     );
+    assert!(html.contains("id=\"restore-panel\""));
     let css = client
         .get(format!("{base}/styles.css"))
         .send()
@@ -496,6 +502,17 @@ async fn http_ui_serves_assets_filters_search_evidence_ocr_and_tray() {
         .await
         .expect("quick search script body");
     assert!(quick_js.contains("/api/quick-search") && quick_js.contains("close-quick-search"));
+    let restore_panel = client
+        .get(format!("{base}/restore-panel.js"))
+        .send()
+        .await
+        .expect("restore panel response")
+        .error_for_status()
+        .expect("restore panel status")
+        .text()
+        .await
+        .expect("restore panel body");
+    assert!(restore_panel.contains("/api/restore/preview"));
 
     let query = [
         ("from", at(15, 0, 0).to_rfc3339()),

@@ -18,6 +18,11 @@ targets in fresh temporary state.
   `/api/restore/confirm` and `/api/restore/cancel`. It forwards to the shared
   `ApplicationService`, returns `VersionDiff` warnings unchanged and preserves
   per-item `succeeded`/`failed`/`skipped`/`unknown` results.
+- `ui-panel`: the timeline's Restore plan panel previews only currently visible
+  observations with a restore target, renders every disposition and reason,
+  highlights changed versions, supports a true checkbox subset, cancellation
+  and per-item outcomes, and blocks replay after completion, cancellation or a
+  permission error. The synthetic browser journey is `restore-panel`.
 - `browser`: Chrome and Edge remain separate; matching browser/profile/window is
   required, existing tabs/windows are reused before launching, positions adapt
   to current displays and an inspector failure never claims verification. A
@@ -61,6 +66,7 @@ $env:CARGO_BUILD_JOBS = "2"
 cargo test --locked -p thendock-restore -- --test-threads=1
 cargo test --locked -p thendock-terminal-office -- --test-threads=1
 cargo test --locked -p thendock-mcp --test restore_permissions -- --test-threads=1
+pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature restore-panel
 pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
 ```
 

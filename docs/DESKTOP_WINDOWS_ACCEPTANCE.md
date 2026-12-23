@@ -48,6 +48,9 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
   Clippy、`thendock-ui` 全量测试。
 - `PASS`：`native-shell` 真实 Edge 页面回归（无 Playwright context HTTP 头）；验证
   Bearer/CSRF 请求头、URL 不含凭据、只读桥、认证 blob 截图与 revoke、主题/关闭 IPC。
+- `PASS`：`restore-panel` 合成 Edge 页面回归；验证当前时间轴可见恢复目标预览、逐项
+  处置/原因/版本提示、部分勾选、确认子集、取消、逐项结果和撤权错误，所有
+  `/api/restore/**` 请求由 Playwright 合成桩应答且不启动外部应用。
 - `PASS`：search、local-date、timeline-search、evidence-inspector、settings、
   settings-empty 继续通过；`timeline-search` 另验证 96/24/1 桶 UTC 边界、同轨密集
   卡片无重叠且逐项可点、timeline/search 中止与迟到响应丢弃，以及 Gap 固定安全原因

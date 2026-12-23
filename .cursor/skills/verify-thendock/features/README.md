@@ -18,6 +18,9 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
   observation review, authenticated 100%-200% PNG zoom, stale/missing image
   isolation, explicit permission denial, double-confirmed deletion and derived
   OCR/index cleanup through the native-session bridge.
+- [Restore panel E2E](restore-panel.md): current visible restore targets,
+  disposition/reason/version warnings, partial checkbox confirmation, cancel,
+  per-item results and revoked-permission errors through `restore-panel`.
 - [Settings](settings.md): application-persisted themes, same-origin reload,
   real close-button shutdown, new-port restart and empty/abnormal recovery.
 - [Desktop shell](desktop-shell.md): native WebView2 bridge equivalent,

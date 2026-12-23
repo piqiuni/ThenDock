@@ -13,6 +13,7 @@ Issue #6 的本地时间轴与证据管理界面。它用 Rust/Axum 提供授权
 - 分来源显示实际观测时间、时间差、当前/过期/失效状态和缺口；缺口 UI 只使用固定安全原因与时间，不渲染任意后端详情。
 - 并排查看证据画面、结构化对象与采样校验；画面支持 100%/150%/200% 缩放、滚动查看和重置，删除前需两次确认并实时检查 `delete` 权限，成功后同步清除时间轴、统计、缩略图/派生 OCR 与在途画面请求。快捷搜索、CLI、管理视图复用同一授权过滤。
 - 受控 `/api/restore/*` 接口复用共享 `ApplicationService`，支持无副作用预览、选择性一次性确认和显式取消；版本变更提示与逐项结果不丢失。
+- 时间轴“恢复计划”面板只预览当前可见且带可恢复目标的观测，逐项展示处置、原因与版本变化提示，允许部分勾选、一次性确认、取消，并隔离逐项结果与撤权错误。
 - 受控 `/api/modules`、`/api/modules/toggle`、`/api/modules/reset` 与 `/api/resources` 接口位于按需会话的一次性 Bearer/Host/Origin/CSRF/CSP 保护下，并要求 `manage` 权限；它们通过生产 `UiModuleProvider` 直接读写共享 `ModuleController`，返回全部 8 个模块的配置态、生效态、依赖/策略阻塞原因与 `fail_closed`，资源快照同时包含观测/证据/缺口计数和调度器/Capture 的数值状态。
 - `UiShellCommand`/`QuickSearchController` 提供常驻宿主到按需 UI 会话的纯 JSON 控制协议：`Ctrl+Alt+K` 首次打开、重复触发聚焦、回车携带 Observation/VisualEvidence 目标打开主窗口、Esc 显式关闭。真实独立窗口与全局快捷键绑定仍由后续桌面壳和托盘集成提供。
 - OCR 默认关闭，启用后仅在空闲时处理并显示进度；关闭、删除证据或清除派生结果会停止 worker 并同步清理。
