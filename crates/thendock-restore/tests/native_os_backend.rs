@@ -752,8 +752,9 @@ fn editor_adapter(
         Arc::new(NativeEditorInspector::new(backend, TIMEOUT)),
         Arc::new(FakeInstallation),
         Arc::new(SystemFileProbe),
-        Arc::new(SystemVersionProbe::default()),
+        Arc::new(SystemVersionProbe::default().with_content_hash(true)),
     )
+    .with_new_window_verification(Duration::from_millis(50), Duration::from_millis(1))
 }
 
 #[test]
@@ -773,7 +774,7 @@ fn native_editor_reuses_the_verified_profile_workspace_and_position() {
     let root = temp.path().join("workspace");
     let file = root.join("src").join("main.rs");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&file, "fn main() {}\n").unwrap();
+    fs::write(&file, "synthetic editor line\n".repeat(12)).unwrap();
     let position = (12, 4);
     let observation = editor_observation(
         "reuse",
@@ -834,7 +835,7 @@ fn native_editor_reuses_the_verified_profile_workspace_and_position() {
 fn native_editor_without_verified_window_facts_reopens_current_file_with_goto() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("main.rs");
-    fs::write(&file, "fn main() {}\n").unwrap();
+    fs::write(&file, "synthetic editor line\n".repeat(7)).unwrap();
     let observation = editor_observation("unknown-facts", None, None, Some((&file, Some((7, 3)))));
     let backend = Arc::new(FakeEditorOsBackend::new(EditorOsSnapshot {
         windows: vec![EditorOsWindow {
@@ -855,29 +856,31 @@ fn native_editor_without_verified_window_facts_reopens_current_file_with_goto() 
         .current_state
         .as_deref()
         .unwrap()
-        .contains("\"reuse_mode\":\"reuse_window\""));
-    assert!(plan.items[0].proposed_action.contains("--reuse-window"));
+        .contains("\"reuse_mode\":\"new_window\""));
+    assert!(plan.items[0].proposed_action.contains("--new-window"));
     assert!(plan.items[0].proposed_action.contains("--goto"));
-    assert!(!plan.items[0].proposed_action.contains("--new-window"));
+    assert!(!plan.items[0].proposed_action.contains("--reuse-window"));
 
     let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
     assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
     assert!(!report.results[0].verified);
-    assert!(report.results[0].message.contains("not verified"));
+    assert!(report.results[0]
+        .message
+        .contains("could not be uniquely verified"));
     assert_eq!(launcher.attempts(), 1);
     let command = &launcher.commands()[0];
     let args = arg_strings(command);
-    assert!(args.contains(&"--reuse-window".into()));
+    assert!(args.contains(&"--new-window".into()));
     assert!(args.contains(&"--goto".into()));
     assert!(args.contains(&format!("{}:7:3", file.display())));
-    assert!(!args.iter().any(|arg| arg.contains("--new-window")));
+    assert!(!args.iter().any(|arg| arg.contains("--reuse-window")));
 }
 
 #[test]
 fn native_editor_unknown_profile_degrades_without_guessing_default_profile() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("main.rs");
-    fs::write(&file, "fn main() {}\n").unwrap();
+    fs::write(&file, "synthetic editor line\n".repeat(5)).unwrap();
     let observation = editor_observation("unknown-profile", None, None, Some((&file, None)));
     let backend = Arc::new(FakeEditorOsBackend::new(EditorOsSnapshot {
         windows: vec![EditorOsWindow {
@@ -906,14 +909,14 @@ fn native_editor_unknown_profile_degrades_without_guessing_default_profile() {
     assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
     assert!(!report.results[0].verified);
     assert_eq!(launcher.attempts(), 1);
-    assert!(arg_strings(&launcher.commands()[0]).contains(&"--reuse-window".into()));
+    assert!(arg_strings(&launcher.commands()[0]).contains(&"--new-window".into()));
 }
 
 #[test]
 fn native_editor_window_disappearing_before_focus_reopens_current_target() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("main.rs");
-    fs::write(&file, "fn main() {}\n").unwrap();
+    fs::write(&file, "synthetic editor line\n".repeat(5)).unwrap();
     let observation =
         editor_observation("window-vanished", None, None, Some((&file, Some((5, 2)))));
     let backend = Arc::new(FakeEditorOsBackend::new(EditorOsSnapshot {
@@ -945,7 +948,7 @@ fn native_editor_window_disappearing_before_focus_reopens_current_target() {
     assert!(report.results[0].verified);
     assert_eq!(launcher.attempts(), 1);
     let args = arg_strings(&launcher.commands()[0]);
-    assert!(args.contains(&"--reuse-window".into()));
+    assert!(args.contains(&"--new-window".into()));
     assert!(args.contains(&"--goto".into()));
     assert!(args.contains(&format!("{}:5:2", file.display())));
     assert_eq!(backend.focus_calls.load(Ordering::SeqCst), 2);
@@ -964,7 +967,11 @@ fn native_editor_reports_changed_file_and_git_head_but_only_opens_current_versio
     .unwrap();
     let file = temp.path().join("src").join("main.rs");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&file, "fn main() { let changed = true; }\n").unwrap();
+    fs::write(
+        &file,
+        "synthetic editor line one\nsynthetic editor line two\nsynthetic changed line\n",
+    )
+    .unwrap();
 
     let historical = FileMetadata {
         kind: FileKind::File,
@@ -995,14 +1002,14 @@ fn native_editor_reports_changed_file_and_git_head_but_only_opens_current_versio
         .as_deref()
         .unwrap()
         .contains("current on-disk version"));
-    assert!(item.proposed_action.contains("--reuse-window"));
+    assert!(item.proposed_action.contains("--new-window"));
     assert!(item.proposed_action.contains("--goto"));
 
     let report = engine.confirm(&plan, confirmation(&plan)).unwrap();
     assert!(!report.results[0].verified);
     assert_eq!(launcher.attempts(), 1);
     let args = arg_strings(&launcher.commands()[0]);
-    assert!(args.contains(&"--reuse-window".into()));
+    assert!(args.contains(&"--new-window".into()));
     assert!(args.contains(&"--goto".into()));
     assert!(!args.iter().any(|arg| {
         let lowered = arg.to_ascii_lowercase();
@@ -1040,5 +1047,5 @@ fn native_editor_inspection_timeout_degrades_to_unverified_current_version() {
     assert_eq!(report.results[0].status, RestoreStatus::Succeeded);
     assert!(!report.results[0].verified);
     assert_eq!(launcher.attempts(), 1);
-    assert!(arg_strings(&launcher.commands()[0]).contains(&"--reuse-window".into()));
+    assert!(arg_strings(&launcher.commands()[0]).contains(&"--new-window".into()));
 }

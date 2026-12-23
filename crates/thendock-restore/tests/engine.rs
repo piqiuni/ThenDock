@@ -7,7 +7,7 @@ use chrono::{TimeZone, Utc};
 use thendock_core::{
     Capabilities, Clock, CoreError, CoreResult, Observation, PermissionScope, RestoreAdapter,
     RestoreConfirmation, RestoreDisposition, RestoreItemResult, RestorePlan, RestorePlanItem,
-    RestoreStatus, SourceKind, SourceRef, Timestamp,
+    RestoreStatus, SourceKind, SourceRef, Timestamp, VersionDiff,
 };
 use thendock_restore::{CancelToken, RestoreEngine, RestoreEngineConfig, RestoreReportCounts};
 
@@ -89,6 +89,8 @@ struct FakeAdapter {
     execute_calls: AtomicUsize,
     verify_calls: AtomicUsize,
     cancel_on_execute: Option<CancelToken>,
+    preview_state: Mutex<String>,
+    preview_version_diff: Mutex<Option<VersionDiff>>,
 }
 
 impl FakeAdapter {
@@ -102,6 +104,8 @@ impl FakeAdapter {
             execute_calls: AtomicUsize::new(0),
             verify_calls: AtomicUsize::new(0),
             cancel_on_execute: None,
+            preview_state: Mutex::new(serde_json::json!({"fake": true}).to_string()),
+            preview_version_diff: Mutex::new(None),
         }
     }
 
@@ -115,6 +119,14 @@ impl FakeAdapter {
 
     fn set_verify(&self, mode: VerifyMode) {
         *self.verify.lock().unwrap() = mode;
+    }
+
+    fn set_preview_state(&self, state: &str) {
+        *self.preview_state.lock().unwrap() = state.into();
+    }
+
+    fn set_preview_version_diff(&self, diff: Option<VersionDiff>) {
+        *self.preview_version_diff.lock().unwrap() = diff;
     }
 
     fn execute_count(&self) -> usize {
@@ -156,8 +168,8 @@ impl RestoreAdapter for FakeAdapter {
             disposition,
             reason: Some(format!("mode {}", disposition_test_name(disposition))),
             proposed_action: "perform synthetic restore".into(),
-            current_state: Some(serde_json::json!({"fake": true}).to_string()),
-            version_diff: None,
+            current_state: Some(self.preview_state.lock().unwrap().clone()),
+            version_diff: self.preview_version_diff.lock().unwrap().clone(),
         })
     }
 
@@ -245,6 +257,74 @@ fn preview_and_cancel_have_no_side_effects() {
     let unconfirmed = engine.build_plan(&[observation("c", "fake")]);
     drop(unconfirmed);
     assert_eq!(adapter.execute_count(), 0);
+}
+
+#[test]
+fn confirmation_rejects_changed_preview_identity_without_execute() {
+    let adapter = Arc::new(FakeAdapter::new("fake"));
+    let engine = RestoreEngine::new(vec![adapter.clone() as Arc<dyn RestoreAdapter>]);
+    let plan = engine.build_plan(&[observation("changed-identity", "fake")]);
+    adapter.set_preview_state(r#"{"fake":false,"identity":"changed"}"#);
+
+    let report = engine
+        .confirm(&plan, confirmation(&plan, &[&plan.items[0].id], at(10)))
+        .unwrap();
+
+    assert_eq!(report.results[0].status, RestoreStatus::Failed);
+    assert!(!report.results[0].verified);
+    assert!(report.results[0]
+        .message
+        .contains("between preview and confirmation"));
+    assert!(report.results[0]
+        .message
+        .contains("Preview the current target again"));
+    assert_eq!(adapter.execute_count(), 0);
+}
+
+#[test]
+fn confirmation_rejects_changed_preview_version_diff_without_execute() {
+    let adapter = Arc::new(FakeAdapter::new("fake"));
+    let engine = RestoreEngine::new(vec![adapter.clone() as Arc<dyn RestoreAdapter>]);
+    let plan = engine.build_plan(&[observation("changed-version", "fake")]);
+    adapter.set_preview_version_diff(Some(VersionDiff {
+        changed: true,
+        previous: None,
+        current: None,
+        summary: "synthetic version changed after preview".into(),
+    }));
+
+    let report = engine
+        .confirm(&plan, confirmation(&plan, &[&plan.items[0].id], at(10)))
+        .unwrap();
+
+    assert_eq!(report.results[0].status, RestoreStatus::Failed);
+    assert!(report.results[0]
+        .message
+        .contains("identity or version changed"));
+    assert_eq!(adapter.execute_count(), 0);
+}
+
+#[test]
+fn cancellation_wins_before_changed_target_revalidation_and_execute() {
+    let adapter = Arc::new(FakeAdapter::new("fake"));
+    let engine = RestoreEngine::new(vec![adapter.clone() as Arc<dyn RestoreAdapter>]);
+    let plan = engine.build_plan(&[observation("cancelled-change", "fake")]);
+    adapter.set_preview_state(r#"{"fake":false}"#);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+
+    let report = engine
+        .confirm_cancellable(
+            &plan,
+            confirmation(&plan, &[&plan.items[0].id], at(10)),
+            &cancel,
+        )
+        .unwrap();
+
+    assert_eq!(report.results[0].status, RestoreStatus::Skipped);
+    assert!(report.results[0].message.contains("cancelled"));
+    assert_eq!(adapter.execute_count(), 0);
+    assert_eq!(adapter.preview_calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -549,6 +629,8 @@ fn cancel_token_stops_between_items() {
         execute_calls: AtomicUsize::new(0),
         verify_calls: AtomicUsize::new(0),
         cancel_on_execute: Some(token.clone()),
+        preview_state: Mutex::new(serde_json::json!({"fake": true}).to_string()),
+        preview_version_diff: Mutex::new(None),
     });
     let second = Arc::new(FakeAdapter::new("second"));
     let engine = RestoreEngine::new(vec![
