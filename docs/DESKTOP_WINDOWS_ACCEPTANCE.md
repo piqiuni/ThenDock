@@ -155,7 +155,8 @@ Windows 构建、WebView2 Runtime、应用版本、显示配置和合成输入�
 - `PASS`（合成）：`scripts/test-desktop-session-lifecycle.ps1` 覆盖残留、缺样、
   非回环端口、错误退出、父进程崩溃后的已知孤儿识别、同句柄身份复核、候选二进制哈希
   不匹配、临时配置精确 claim/无关同前缀目录保护、最终判定路径及未授权 `BLOCKED`
-  路径；本项未启动真实托盘或 WebView2。
+  路径；Windows Beta CI 在构建候选包前自动重跑同一合成自测，本项未启动真实托盘或
+  WebView2，也不能替代下表的授权实机步骤。
 - `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
   原生关闭、主题栏、数据目录清理、跨应用全局热键或 20 次资源回落通过。
 - `NOT_IMPLEMENTED`：生产 UI 启动器未将完整 UI 后代放入 Job Object，托盘宿主崩溃时

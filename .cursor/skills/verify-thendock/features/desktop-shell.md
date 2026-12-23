@@ -45,7 +45,9 @@ The synthetic self-test has no tray, WebView2, window or real desktop side
 effect. It exercises residue and missing-metric verdicts, wrong process exits,
 known-orphan attribution after a parent exits, bounded cleanup and the
 unauthorized `BLOCKED` path. Passing it is `SYNTHETIC_PASS`, not Windows
-acceptance.
+acceptance. Windows Beta CI runs this same self-test before building the
+candidate package, so every pull request exercises the analyzer and negative
+fixtures without creating a notification-area icon or a WebView2 window.
 
 The authorized command requires a separately approved dedicated Windows 11
 desktop and a candidate-bound campaign:
@@ -136,6 +138,6 @@ the browser journey, binary presence or package verification.
 
 | Path | Status | Scope |
 |---|---|---|
-| Desktop lifecycle analyzer and crash-orphan self-test | `PASS` | Synthetic fixture only; no tray, WebView2 or desktop operation |
+| Desktop lifecycle analyzer and crash-orphan self-test | `PASS` | Windows Beta CI synthetic fixture only; no tray, WebView2 or desktop operation |
 | Authorized 20-cycle lifecycle and crash cleanup run | `BLOCKED` | Dedicated Windows 11 authorization and candidate binaries required |
 | Job Object containment for UI descendants | `NOT_IMPLEMENTED` | Production launcher review; acceptance harness records the gap |
