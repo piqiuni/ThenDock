@@ -90,6 +90,12 @@ jobs:
           pwsh -NoProfile -File scripts/test-module-lifecycle.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Validate controlled privacy acceptance procedure with synthetic fixtures
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-privacy-acceptance-procedure.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Validate release gates with synthetic fixtures
         shell: pwsh
         run: |

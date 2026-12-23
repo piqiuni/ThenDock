@@ -15,39 +15,121 @@
 
 ## 最小记录与恢复流程
 
+生产版本已移除旧版无认证直接启动方式。`run` / `ui` 必须由可信父进程通过 stdin 管道
+传入一次性 `--session-stdin` 凭据（`{"schema_version":1,"bearer_token":"<64-hex>","csrf_token":"<64-hex>"}`，
+两个 32 字节随机十六进制值必须不同）；`tray` 自行管理按需 UI 会话，不接受
+`--session-stdin` 或 `--no-runtime`。
+
 以下命令均在专用测试账户的 PowerShell 7 中执行。先替换占位符，并把通过安全
-渠道设置的测试口令或 DPAPI 保护保存在隔离环境中，不把口令写入证据。
+渠道设置的 DPAPI 保护保存在隔离环境中，不把口令、Bearer 或 CSRF 令牌写入
+命令行参数、URL、环境变量、ready 文件、日志或证据。
+
+### 路径 1：主桌面产品启动（托盘托管按需 UI）
+
+使用已验证候选包中的 `thendock.exe` 与 `thendock-ui.exe`：
 
 ```powershell
 $env:THENDOCK_DATA_DIR = "<ISOLATED-DATA-DIR>"
 $env:THENDOCK_KEY_PROVIDER = "dpapi"
-$ready = "<ISOLATED-READY-FILE>"
 
 thendock.exe grant --bootstrap-admin --agent-id local-acceptance `
   --permission manage,search_metadata,read_screenshot --json
 thendock.exe doctor --json
-thendock.exe run --bind 127.0.0.1:0 --ready-file $ready --json
+thendock.exe tray --bind 127.0.0.1:0 --agent-id local-acceptance --json
 ```
 
-1. 启动后、记录授权前：打开 ready 给出的 loopback 地址；确认 UI 显示记录授权条、
-   暂停按钮不可用；检查 `stats` 与 `doctor` 没有新增记录或运行中的采集器。
-2. 显式点击一次“同意并开始记录”；在合成应用中停留至少两个采样周期。记录
-   `stats` 前后计数、采集器状态以及实际采样时间。
-3. 分别用合成中文关键词、合成网址和合成文件名检索；核对结果只来自准备的数据，
-   再查看所选视觉证据并确认哨兵在遮罩区域不可见。分别核对原图、缩略图和 OCR
-   输入的策略；OCR 未启用时标记 `SKIPPED`，不得把预填文字当作识别动作。
-4. 快速切换两个合成窗口，再锁屏、解锁并等待采样。检查锁屏区间为缺口且没有
-   新证据；解锁后只恢复用户仍启用的模块。
-5. 在 UI 点击暂停，记录状态和计数，等待至少两个周期；确认不再新增元数据、blob、
-   缩略图、OCR 或日志内容。再次点击恢复，确认不会补跑暂停期间采样。
-6. 关闭 UI，等待自有进程正常退出，核对监听、采集会话与临时文件释放。用相同
-   数据目录重启并换一个 loopback 端口；核对已保留历史、同意状态与关闭的模块
-   没有被自动重新启用。
+`tray` 在点击“Open ThenDock”前不暴露常驻 loopback 监听；打开后由托盘主进程经
+stdin 管道向按需 UI 子进程交付一次性会话凭据。
+
+### 路径 2：受控运行时会话启动（管道认证 `--session-stdin`）
+
+#### 2A. 合成无采集验证（`--no-runtime`，不触碰真实桌面）
+
+在全新临时目录中使用临时合成口令运行以下命令。启动器会在进程内存中生成一次性
+Bearer/CSRF 令牌并通过 stdin 管道交给 `ui --session-stdin --no-runtime`，验证匿名
+`GET /healthz` 返回 `401`（`error.code == "session_required"`），再完成未同意拒绝恢复、
+拒绝后历史可读、同意与暂停/恢复、关闭模块跨重启保留、跨进程撤权失败关闭、优雅关闭
+与换端口重启、跨进程恢复与手动暂停保护及独立 CLI 回读：
+
+```powershell
+$env:THENDOCK_KEY_PROVIDER = "passphrase"
+$env:THENDOCK_PASSPHRASE = "<EPHEMERAL-SYNTHETIC-PASSPHRASE>"
+$env:THENDOCK_TEST_FAST_KDF = "1"
+pwsh -NoProfile -File scripts/start-privacy-acceptance-session.ps1 `
+  -ThendockExe "<PATH-TO-THENDOCK-EXE>" `
+  -DataDir "<ISOLATED-TEMP-DATA-DIR>" `
+  -OutputPath "<SAFE-REPORT-JSON>" `
+  -AgentId "local-acceptance" `
+  -NoRuntime `
+  -DriveSyntheticProcedure
+```
+
+该模式报告固定 `data_origin=synthetic_fixture`、`real_acceptance_claimed=false` 与
+`real_lock_screen=BLOCKED`，且 `--no-runtime` 不启动后台监督循环（跨进程调度收敛由
+Rust 集成测试与下方授权实机流程验证）。
+
+#### 2B. 授权专用环境实时会话（`run --session-stdin`，无 `--no-runtime`）
+
+只有另行明确授权的专用 Windows 11 测试账户可执行此命令。缺少
+`-AuthorizedDedicatedEnvironment` 时，启动器会写出 `status=BLOCKED` 报告并退出
+`4`，不启动任何进程也不触碰数据目录。正式运行必须绑定候选提交与安装包哈希：
+
+```powershell
+$env:THENDOCK_DATA_DIR = "<ISOLATED-TEMP-DATA-DIR>"
+$env:THENDOCK_KEY_PROVIDER = "dpapi"
+
+thendock.exe grant --bootstrap-admin --agent-id local-acceptance `
+  --permission manage,search_metadata,read_screenshot --json
+thendock.exe doctor --json
+pwsh -NoProfile -File scripts/start-privacy-acceptance-session.ps1 `
+  -ThendockExe "<PATH-TO-THENDOCK-EXE>" `
+  -DataDir "<ISOLATED-TEMP-DATA-DIR>" `
+  -OutputPath "<SAFE-REPORT-JSON>" `
+  -AgentId "local-acceptance" `
+  -AuthorizedDedicatedEnvironment `
+  -CampaignId "<CAMPAIGN-ID>" `
+  -CandidateSha256 "<CANDIDATE-ZIP-SHA256>" `
+  -CandidateRevision "<CANDIDATE-GIT-SHA40>" `
+  -DeviceAlias "<DEVICE-ALIAS>" `
+  -ModuleConfigurationSha256 "<MODULE-CONFIG-SHA256>"
+```
+
+启动器在父进程内存中持有令牌并完成：
+
+- 通过 `Get-ThendockReadyEndpoint` 校验 `ready.txt` 仅含 `http://127.0.0.1:<port>` 且
+  TCP 监听归属本次启动的 `thendock.exe` PID；
+- 校验匿名 `GET /healthz` 返回 `401`（`error.code == "session_required"`）；
+- 携带 `Authorization: Bearer`、精确 loopback `Origin` 与 `x-thendock-csrf` 调用
+  `GET /healthz` 与 `GET /api/session`，仅输出不含令牌和路径的脱敏 readiness JSON 行；
+- 接受无令牌 JSON 控制行（`{"action":"status"}`、`grant`、`decline`、`pause`、
+  `resume`、`search`、`evidence_image`、`close`）驱动会话并仅返回脱敏状态或计数；
+- 退出时经 `POST /api/window/close` 优雅关闭，确认监听释放（必要时仅终止本次持有的
+  子进程句柄），清除内存凭据并仅删除本次新建的 `then-dock-privacy-session-*` 临时目录。
+
+1. 启动后、记录授权前：确认匿名 `GET /healthz` 返回 `401 session_required`，受控会话
+   读回 `consent=undecided`、`paused=true`；UI 显示记录授权条、暂停按钮不可用；检查
+   `thendock.exe stats --json` 与 `doctor --json` 没有新增记录或运行中的采集器。
+2. 显式授权一次（托盘 UI 点击“同意并开始记录”，或在受控会话发送
+   `{"action":"grant"}`）；在合成应用中停留至少两个采样周期。记录 `stats` 前后计数、
+   采集器状态以及实际采样时间。
+3. 分别用合成中文关键词、合成网址和合成文件名检索（或发送 `search` 控制行）；核对
+   结果只来自准备的数据，再经 `evidence_image` 查看所选视觉证据并确认哨兵在遮罩区域
+   不可见。分别核对原图、缩略图和 OCR 输入的策略；OCR 未启用时标记 `SKIPPED`，不得
+   把预填文字当作识别动作。
+4. 快速切换两个合成窗口，再按下一节执行有人值守的锁屏/解锁并等待采样。检查锁屏区间
+   为缺口且没有新证据；解锁后只恢复用户仍启用的模块。无法保证本地可恢复解锁时直接
+   记为 `BLOCKED`。
+5. 暂停记录（UI 点击暂停或发送 `{"action":"pause"}`），记录状态和计数，等待至少
+   两个周期；确认不再新增元数据、blob、缩略图、OCR 或日志内容。再次恢复，确认不会
+   补跑暂停期间采样。
+6. 发送 `{"action":"close"}` 或关闭 UI，等待自有进程正常退出，核对监听、采集会话与
+   临时文件释放。用相同数据目录重启并换一个 loopback 端口；核对已保留历史、同意状态
+   与关闭的模块没有被自动重新启用。
 7. 保持运行中进程不退出，在第二个 PowerShell 7 窗口中使用相同隔离数据目录执行
    `thendock.exe consent --decline --json`；在一个监督周期内确认 UI/状态显示暂停、
    activity/capture 已停止且计数不再增加。退出后按同一数据目录重启，确认仍为拒绝、
-   暂停按钮不可用且已有合成历史仍能检索；再执行 `consent --grant --json` 并确认
-   只启动一次，手动暂停后重复读取/保存 granted 不会自动恢复。最后清理隔离目录。
+   暂停按钮不可用且已有合成历史仍能检索；再执行 `thendock.exe consent --grant --json`
+   并确认只启动一次，手动暂停后重复读取/保存 granted 不会自动恢复。最后清理隔离目录。
 
 ### 有人值守、可恢复的锁屏/解锁步骤
 
