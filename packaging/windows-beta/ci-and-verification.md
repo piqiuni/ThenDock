@@ -18,6 +18,7 @@
 8. `pwsh -NoProfile -File scripts/build-windows-beta.ps1`
 9. 对生成的 zip 运行 `scripts/verify-windows-beta-package.ps1`
 10. 运行 `scripts/test-windows-beta-package-verifier.ps1 -PackageZipPath <真实生成包>`
+11. 运行 `scripts/test-windows-installer.ps1 -PackageZipPath <真实生成包> -ExpectedGitCommit <当前提交>`：先验证安装器包构建、清单、路径、升级失败与卸载选择的合成夹具，再用真实包 verifier 构建安装器并做无安装的只读检查。
 
 工作流固定 Node 22，并让验证入口从 `tests/e2e/package-lock.json` 安装
 `playwright-core@1.56.1`。该开发依赖位于忽略目录，不进入发布包。第 4 步运行
@@ -27,6 +28,7 @@ manifest 的全部必测合成旅程：UTC 搜索与 `Asia/Shanghai` 本地日�
 使用本机 Edge、独立浏览器配置和 `--no-runtime`，核对进程归属、报告、清理与缺必测项非零退出。
 第 6 步只验证模块测量脚本的语法、授权门禁和无副作用失败路径，不会切换真实模块或采集桌面；真实逐模块测量仍需另行授权。
 第 7 步只用临时目录中的合成测量/包记录验证五场景 8 小时候选门禁、预算/哈希/设备/模块负例、便携 ZIP 缺安装器阻塞和干净 Windows 11 证据聚合。输出只能是 `SYNTHETIC_PASS`，不会写入真实 8 小时或干净机成绩。
+第 11 步不执行本机安装、升级或卸载，也不授予记录同意。它证明安装器工具与真实候选包的 verifier 契约能够接线；真实干净 Windows 11 运行仍需单独授权，不能由 CI 合成测试替代。
 
 Cargo 与 npm 缓存可选；Cargo 缓存键包含 `Cargo.lock` 的哈希。
 
@@ -65,7 +67,7 @@ zip/清单完整性、构建元数据与临时目录 `doctor` 冒烟可用。
 
 它不证明也不替代：真实 WebView2 窗口、跨应用 OS 全局热键、微软拼音候选窗、
 多屏 DPI、真实独显/WARP 与显存回落、真实显示与采集、真实第三方应用重开/定位、
-连续 8 小时办公、资源预算实测、安装器执行、干净 Windows 11 安装/升级迁移/卸载、用户数据处置或人工证据。`check-windows-beta-release.ps1` 与 `check-windows11-clean-release.ps1` 在缺少真实授权证据时分别保持 `BLOCKED`，不能被第 7 步合成自测替代。未在
+连续 8 小时办公、资源预算实测、安装器执行、干净 Windows 11 安装/升级迁移/卸载、用户数据处置或人工证据。`check-windows-beta-release.ps1` 与 `check-windows11-clean-release.ps1` 在缺少真实授权证据时分别保持 `BLOCKED`，不能被第 7 步或第 11 步的合成自测替代。未在
 GitHub 实际触发的 workflow 也仍只是可运行配置；相关缺口继续按
 `capability-matrix.md` 与 `clean-windows11-acceptance-checklist.md` 保持“未实测
 （未达标）”。

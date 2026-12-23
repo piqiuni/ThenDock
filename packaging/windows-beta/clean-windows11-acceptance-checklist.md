@@ -102,6 +102,9 @@ SHA/revision、设备别名与模块配置摘要完全一致。缺失授权、�
 
 只有自动检查与人工证据同时齐全、且真实应用能力矩阵有对应证据时，才可提交 Beta 验收评审；任一缺项都保持“未实测（未达标）”。
 
-当前候选交付是便携 ZIP、没有安装器，也未获得专用干净 Windows 11 镜像与完整
-人工 attestation，因此 `check-windows11-clean-release.ps1` 的真实结果保持
-`BLOCKED`，不能由 ZIP 校验或合成门禁测试替代。
+仓库现已提供从已核验便携 ZIP 构建的独立安装器包，以及默认只预览、显式
+`-Apply` 才执行的安装、事务化升级、默认保留数据的卸载和精确确认清理入口。
+安装器执行步骤与独立读回见 `installer-delivery.md`。当前仍未获得专用干净
+Windows 11 镜像并实际执行安装、升级、退出或卸载，也未取得完整人工 attestation，
+因此 `check-windows11-clean-release.ps1` 的真实结果保持 `BLOCKED`，不能由
+安装器构建、ZIP 校验或合成门禁测试替代。

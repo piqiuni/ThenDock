@@ -123,3 +123,16 @@ jobs:
           pwsh -NoProfile -File scripts/test-windows-beta-package-verifier.ps1 `
             -PackageZipPath $archives[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Windows installer delivery tooling
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath dist -Filter 'ThenDock-Beta-*.zip' -File)
+          if ($archives.Count -ne 1) {
+            throw "Expected exactly one generated Beta package in dist, found $($archives.Count)."
+          }
+          $commit = (git rev-parse HEAD).Trim()
+          pwsh -NoProfile -File scripts/test-windows-installer.ps1 `
+            -PackageZipPath $archives[0].FullName `
+            -ExpectedGitCommit $commit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
