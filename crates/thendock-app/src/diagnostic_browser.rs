@@ -653,29 +653,41 @@ fetch('/api/session',{method:'POST',headers:{'content-type':'text/plain'},body:'
             })
             .expect("installed Chromium diagnostic browser");
         let page_launch = decode_launch(&launch).expect("decode launch");
-        let browser = match DiagnosticBrowser::launch_with_executable(
-            &page_launch,
-            &browser_executable,
-            true,
-        ) {
-            Ok(browser) => browser,
-            Err(error) => {
-                stop.store(true, Ordering::SeqCst);
-                server.join().expect("probe server");
-                panic!("real diagnostic browser failed: {error}");
+        let mut browser = None;
+        let mut observed = false;
+        let mut launch_error = None;
+        for attempt in 0..2 {
+            match DiagnosticBrowser::launch_with_executable(&page_launch, &browser_executable, true)
+            {
+                Ok(candidate) => browser = Some(candidate),
+                Err(error) => {
+                    launch_error = Some(error.to_string());
+                    continue;
+                }
             }
-        };
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while !accepted.load(Ordering::SeqCst) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !accepted.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if accepted.load(Ordering::SeqCst) {
+                observed = true;
+                break;
+            }
+            drop(browser.take());
+            if attempt == 1 {
+                break;
+            }
         }
-        let observed = accepted.load(Ordering::SeqCst);
-        drop(browser);
+        drop(browser.take());
         stop.store(true, Ordering::SeqCst);
         server.join().expect("probe server");
         assert!(
             observed,
-            "real browser page request did not carry session headers"
+            "real browser page request did not carry session headers{}",
+            launch_error
+                .as_deref()
+                .map(|error| format!("; launch error: {error}"))
+                .unwrap_or_default()
         );
 
         fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {

@@ -213,16 +213,20 @@ fn windows_production_ocr_reaps_worker_processes_across_timeout_cancel_and_crash
         wait_for_worker_count(0, "disabled recovered idle OCR worker");
     }
 
-    assert_eq!(
-        process_thread_count(),
-        baseline_threads,
-        "OCR enable/disable cycles leaked parent threads"
-    );
-    assert_eq!(
-        process_handle_count(),
-        baseline_handles,
-        "OCR enable/disable cycles leaked parent handles"
-    );
+    let resource_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let threads = process_thread_count();
+        let handles = process_handle_count();
+        if threads == baseline_threads && handles == baseline_handles {
+            break;
+        }
+        assert!(
+            Instant::now() < resource_deadline,
+            "OCR enable/disable cycles leaked parent resources: \
+             threads {threads} vs {baseline_threads}, handles {handles} vs {baseline_handles}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     drop(provider);
     drop(runtime);

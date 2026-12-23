@@ -1391,7 +1391,7 @@ mod windows_ocr {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Barrier;
 
     use super::*;
@@ -1402,7 +1402,7 @@ mod tests {
     use thendock_core::{ContextStore, DeleteFilter, SearchQuery, VisualEvidence};
 
     struct FakeOcrEngine {
-        delay: Duration,
+        delay_nanos: AtomicU64,
         calls: AtomicUsize,
         active: AtomicUsize,
         peak_active: AtomicUsize,
@@ -1412,12 +1412,21 @@ mod tests {
     impl FakeOcrEngine {
         fn new(delay: Duration) -> Self {
             Self {
-                delay,
+                delay_nanos: AtomicU64::new(
+                    u64::try_from(delay.as_nanos()).expect("synthetic OCR delay fits in u64"),
+                ),
                 calls: AtomicUsize::new(0),
                 active: AtomicUsize::new(0),
                 peak_active: AtomicUsize::new(0),
                 unloaded: AtomicUsize::new(0),
             }
+        }
+
+        fn set_delay(&self, delay: Duration) {
+            self.delay_nanos.store(
+                u64::try_from(delay.as_nanos()).expect("synthetic OCR delay fits in u64"),
+                Ordering::SeqCst,
+            );
         }
     }
 
@@ -1432,7 +1441,8 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak_active.fetch_max(active, Ordering::SeqCst);
-            let deadline = Instant::now() + self.delay;
+            let deadline =
+                Instant::now() + Duration::from_nanos(self.delay_nanos.load(Ordering::SeqCst));
             while Instant::now() < deadline {
                 if cancellation.is_cancelled() {
                     self.active.fetch_sub(1, Ordering::SeqCst);
@@ -1901,7 +1911,7 @@ mod tests {
     fn external_module_disable_cancels_inflight_ocr_and_releases_worker_and_engine() {
         let (_temp, config, runtime) = fixture();
         seed_evidence(&runtime, "ocr-blocked", chrono::Utc::now(), None);
-        let engine = Arc::new(FakeOcrEngine::new(Duration::from_millis(300)));
+        let engine = Arc::new(FakeOcrEngine::new(Duration::from_secs(30)));
         let service = Arc::new(service(&runtime, engine.clone(), Duration::from_millis(0)));
         service.control(OcrAction::Enable).expect("enable OCR");
         let active_deadline = Instant::now() + Duration::from_secs(2);
@@ -1952,6 +1962,7 @@ mod tests {
             .expect("derived after disabled capture")
             .is_empty());
 
+        engine.set_delay(Duration::from_millis(5));
         external
             .modules()
             .set_enabled(ResourceModule::Ocr, true)
