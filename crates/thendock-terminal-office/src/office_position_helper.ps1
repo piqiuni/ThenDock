@@ -333,10 +333,14 @@ namespace ThenDockOfficeAutomation {
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CloseHandle(IntPtr handle);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
         public static long GetProcessCreationTime(int processId) {
             const uint QueryLimitedInformation = 0x1000;
+            const uint Synchronize = 0x00100000;
             IntPtr process = OpenProcess(
-                QueryLimitedInformation,
+                QueryLimitedInformation | Synchronize,
                 false,
                 processId
             );
@@ -355,6 +359,9 @@ namespace ThenDockOfficeAutomation {
                     out kernelTime,
                     out userTime
                 )) {
+                    return -1;
+                }
+                if (WaitForSingleObject(process, 0) != 0x102) {
                     return -1;
                 }
                 return creationTime;
@@ -553,13 +560,13 @@ function Test-UniqueProcessList(
 }
 
 function Get-ProcessSnapshotForTarget([string]$executable, [int]$wantedProcessId) {
-    $creationTime = -1
+    $wantedCreationTime = -1
     try {
-        $creationTime = [int64][ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime(
+        $wantedCreationTime = [int64][ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime(
             $wantedProcessId
         )
     } catch {
-        $creationTime = -1
+        $wantedCreationTime = -1
     }
     $processes = @()
     $processName = [IO.Path]::GetFileNameWithoutExtension($executable)
@@ -572,18 +579,18 @@ function Get-ProcessSnapshotForTarget([string]$executable, [int]$wantedProcessId
                 } catch {
                     $path = $null
                 }
-                $creationTime = -1
+                $memberCreationTime = -1
                 try {
-                    $creationTime = [int64][ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime(
+                    $memberCreationTime = [int64][ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime(
                         [int]$process.Id
                     )
                 } catch {
-                    $creationTime = -1
+                    $memberCreationTime = -1
                 }
                 $processes += [pscustomobject]@{
                     ProcessId = [int]$process.Id
                     ExecutablePath = $path
-                    CreationTime = $creationTime
+                    CreationTime = $memberCreationTime
                 }
             }
         } catch {
@@ -592,7 +599,7 @@ function Get-ProcessSnapshotForTarget([string]$executable, [int]$wantedProcessId
     }
     return [pscustomobject]@{
         ProcessId = $wantedProcessId
-        CreationTime = $creationTime
+        CreationTime = $wantedCreationTime
         Processes = $processes
     }
 }

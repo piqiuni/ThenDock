@@ -185,6 +185,11 @@ remain `BLOCKED`.
   a target opening during polling, timeout, per-attempt and final process
   uniqueness, strict known-closed/known-open baseline reads, live or exited
   bootstrap handoff, multiple possible servers and multiple document windows.
+- `PASS` (isolated real-process snapshot): the production
+  `Get-ProcessSnapshotForTarget` keeps the requested pid's creation time while
+  another same-name process exists, and returns no creation time for an exited
+  launcher while a same-name server remains alive. Only isolated PowerShell
+  test processes are used; no Office/WPS is launched.
 - `PASS` (synthetic): confirmed restore requests carry the launched process id
   plus creation time and observed component version into the platform restorer;
   a known-closed baseline is required for handoff, and missing process

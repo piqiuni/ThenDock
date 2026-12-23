@@ -116,6 +116,89 @@ Assert-True (
     [ThenDockOfficeAutomation.NativeWindow]::Probe()
 ) 'the window-to-process interop entry point must resolve without inspecting a window'
 
+$sleepingServer = $null
+$shortLivedLauncher = $null
+try {
+    $powershellPath = (Get-Process -Id $PID).Path
+    $wantedCreationTime =
+        [ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime($PID)
+    $sleepCommand = [Convert]::ToBase64String(
+        [Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 30')
+    )
+    $sleepingServer = Start-Process `
+        -FilePath $powershellPath `
+        -ArgumentList @(
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-EncodedCommand',
+            $sleepCommand
+        ) `
+        -WindowStyle Hidden `
+        -PassThru
+    for ($attempt = 0; $attempt -lt 50; $attempt += 1) {
+        if ([ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime(
+            $sleepingServer.Id
+        ) -gt 0) {
+            break
+        }
+        Start-Sleep -Milliseconds 50
+    }
+
+    $liveSnapshot = Get-ProcessSnapshotForTarget $powershellPath $PID
+    Assert-Equal $liveSnapshot.ProcessId $PID 'the live snapshot must retain the wanted pid'
+    Assert-True (
+        $liveSnapshot.Processes.Count -ge 2
+    ) 'the live snapshot must include another same-name process'
+    Assert-Equal `
+        $liveSnapshot.CreationTime `
+        $wantedCreationTime `
+        'enumeration of another same-name process must not replace the wanted creation time'
+    $sleepingCreationTime =
+        [ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime($sleepingServer.Id)
+    Assert-True (
+        $liveSnapshot.CreationTime -ne $sleepingCreationTime
+    ) 'the wanted process identity must not take a sibling creation time'
+
+    $exitCommand = [Convert]::ToBase64String(
+        [Text.Encoding]::Unicode.GetBytes('exit 0')
+    )
+    $shortLivedLauncher = Start-Process `
+        -FilePath $powershellPath `
+        -ArgumentList @(
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-EncodedCommand',
+            $exitCommand
+        ) `
+        -WindowStyle Hidden `
+        -PassThru
+    $exitedLauncherPid = $shortLivedLauncher.Id
+    Assert-True (
+        $shortLivedLauncher.WaitForExit(10000)
+    ) 'the synthetic short-lived launcher must exit'
+
+    $exitedSnapshot = Get-ProcessSnapshotForTarget $powershellPath $exitedLauncherPid
+    Assert-Equal `
+        $exitedSnapshot.ProcessId `
+        $exitedLauncherPid `
+        'the exited-launcher snapshot must retain the requested pid'
+    Assert-True (
+        $exitedSnapshot.CreationTime -le 0
+    ) "an exited launcher must not inherit a live same-name process creation time (got $($exitedSnapshot.CreationTime) for pid $exitedLauncherPid, hasExited=$($shortLivedLauncher.HasExited))"
+    Assert-True (
+        $exitedSnapshot.Processes.Count -ge 2
+    ) 'the exited-launcher case must observe the live same-name process'
+} finally {
+    if ($null -ne $sleepingServer -and -not $sleepingServer.HasExited) {
+        Stop-Process -Id $sleepingServer.Id -Force
+    }
+    if ($null -ne $shortLivedLauncher -and -not $shortLivedLauncher.HasExited) {
+        Stop-Process -Id $shortLivedLauncher.Id -Force
+    }
+}
+
 $sameNameElsewhere = [pscustomobject]@{
     FullName = 'C:\Synthetic\Archive\sample.docx'
 }

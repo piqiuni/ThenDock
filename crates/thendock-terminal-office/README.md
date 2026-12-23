@@ -86,6 +86,7 @@ WPS 版本只使用可执行文件的 Windows file version，不回退 Microsoft
 - Word 会在修改前确认活动文档就是唯一目标，并在全部设置完成后重新核对活动文档、选择区页码、段落起点、字符选择边界与滚动百分比；Excel 重新读取活动工作簿、工作表和单元格；PowerPoint 重新读取活动演示文稿和 slide。任何字段缺失、越界、身份不符或读回不一致都返回固定状态码且 `verified=false`。
 - 真实 Microsoft Office 与 WPS 的工作簿内 sheet/cell、阅读位置以及 slide/page 仍需按获准的专用桌面步骤分别按组件和确切版本实测；合成测试覆盖套件选择、Microsoft 保持、auto 回退、缺失 WPS、错误/变更套件、精确启动、一次确认、pid/创建时间绑定、直接与 handoff 解析、轮询竞态、多窗口、逐字段读回及保守降级，不构成真实 GUI 验收。
 - 辅助脚本源码位于 `src/office_position_helper.ps1`，由 `include_str!` 编译进固定 Rust 程序；合成契约脚本 `tests/office_position_helper_contract.ps1` 注入假候选对象和进程快照，覆盖 `Resolve-UniqueOfficeTarget` 的成功、歧义、消失与复用、迟到打开、超时和 handoff，不调用真实 COM 应用。
+- 同一契约还直接验证真实 `Get-ProcessSnapshotForTarget`：同名进程并存时保留请求 pid 的创建时间；启动进程退出而同名服务器仍存活时返回缺失创建时间，不能把服务器身份误记到启动 pid。测试只创建并清理隔离的 PowerShell 子进程，不启动 Office/WPS。
 
 ## 快速用法
 
