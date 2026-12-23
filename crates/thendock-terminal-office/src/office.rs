@@ -13,7 +13,8 @@ use crate::launcher::{LaunchRequest, ProcessLauncher, SystemProcessLauncher};
 use crate::positions::{parse_office_position, OfficePosition};
 use crate::probe::{AppProbe, FileProbe, OfficeSuite};
 use crate::restorer::{
-    OfficePositionRequest, OfficePositionRestorer, SystemOfficePositionRestorer,
+    OfficeDocumentOpenBaseline, OfficePositionRequest, OfficePositionRestorer,
+    SystemOfficePositionRestorer,
 };
 use crate::system_probe::SystemFileProbe;
 use crate::version::compare_file_version;
@@ -793,6 +794,14 @@ impl OfficeAdapter {
             self.store_outcome(item.id.clone(), result.clone());
             return Ok(result);
         }
+        let handoff_allowed = matches!(&action.position, PreparedPosition::Attempt(_))
+            && self.restorer.document_open_baseline(
+                self.app,
+                action.suite,
+                &action.executable,
+                action.app_version.as_deref(),
+                &action.document,
+            ) == OfficeDocumentOpenBaseline::KnownClosed;
         let request = LaunchRequest::new(action.executable.clone()).arg(action.document.clone());
         let result = match self.launcher.launch(&request) {
             Err(error) => RestoreItemResult {
@@ -816,6 +825,8 @@ impl OfficeAdapter {
                         document: action.document.clone(),
                         position: position.clone(),
                         process_id: outcome.pid,
+                        process_creation_time_100ns: outcome.process_creation_time_100ns,
+                        handoff_allowed,
                     };
                     match self.restorer.restore_position(&restore_request) {
                         Ok(position_outcome) if position_outcome.verified => RestoreItemResult {

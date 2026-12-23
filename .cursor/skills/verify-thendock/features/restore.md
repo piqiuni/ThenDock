@@ -52,13 +52,19 @@ targets in fresh temporary state.
   overwrites or rolls it back.
 - `office-locator`: Windows production construction attempts position readback
   through a fixed non-interactive PowerShell COM helper embedded from
-  `office_position_helper.ps1`. It binds the launched process id, enumerates
-  the running object table, rejects ambiguous or differently identified
-  processes/documents, and verifies the selected executable directory and
-  component version. It never creates/opens another Office/WPS instance, saves
-  or edits content. Word page, paragraph/offset, scroll and combined snapshots,
-  Excel workbook/sheet/cell, and PowerPoint presentation/slide must each pass a
-  second independent read. Unsupported, unavailable, mismatched or unverified
+  `office_position_helper.ps1`. Direct restore binds the launched process id
+  and the process creation time captured immediately after spawn. A
+  single-instance handoff is allowed only when a strict pre-launch readback
+  proved the exact document was not already open and exactly one
+  suite/executable-directory/version/process-creation-time server and exact
+  document can be proven after launch. It enumerates the running object table,
+  rejects ambiguous, reused, disappeared or differently identified
+  processes/documents, and never attaches a pre-existing window merely because
+  its path happens to match. It never creates/opens another Office/WPS
+  instance, saves or edits content. Word page, paragraph/offset, scroll and
+  combined snapshots, Excel workbook/sheet/cell, and PowerPoint
+  presentation/slide must each pass a second independent read. Multiple
+  document windows and unsupported, unavailable, mismatched or unverified
   results degrade without a success claim.
 - `office-suites`: Microsoft Word/Excel/PowerPoint and WPS
   Writer/Spreadsheets/Presentation are recorded separately with the selected
@@ -95,6 +101,8 @@ Key regression names:
 - `wps_position_readback_is_required_before_claiming_location_success`
 - `helper_synthetic_contract_covers_ambiguity_unavailable_and_readback`
 - `missing_launch_process_is_rejected_before_the_com_helper_runs`
+- `system_launcher_captures_process_creation_time_with_the_pid`
+- `helper_baseline_entry_rejects_invalid_identity_without_touching_office`
 
 ## Real application evidence
 
@@ -172,9 +180,16 @@ remain `BLOCKED`.
   ambiguous targets, unavailable targets, exact-path process selection, WPS
   version absence, Word page/paragraph/selection/scroll mismatch, Excel
   workbook/sheet/cell mismatch and PowerPoint presentation/slide mismatch.
+  Injected candidate/process orchestration cases cover direct identity,
+  multiple applications with one owned process, disappearance and pid reuse,
+  a target opening during polling, timeout, per-attempt and final process
+  uniqueness, strict known-closed/known-open baseline reads, live or exited
+  bootstrap handoff, multiple possible servers and multiple document windows.
 - `PASS` (synthetic): confirmed restore requests carry the launched process id
-  and observed component version into the platform restorer; missing process
-  identity and missing WPS version are rejected before any COM helper runs.
+  plus creation time and observed component version into the platform restorer;
+  a known-closed baseline is required for handoff, and missing process
+  identity, creation time or WPS version is rejected before any COM helper
+  runs.
 - `PASS`: permission revocation/cancellation through the shared MCP service is
   covered by the existing production-oriented `restore_permissions` tests.
 - `BLOCKED`: verified WPS Writer/Spreadsheets/Presentation, Microsoft
@@ -193,6 +208,9 @@ is not a successful restore. Never treat an Office preview with
 evidence. `THENDOCK_OFFICE_SUITE` is read at discovery time and the Office
 adapter binds its first valid suite; restart the process to change suite.
 Offsets require a recorded paragraph and are bounded to that paragraph.
-Ambiguous open documents, unavailable target processes, version mismatches and
-missing WPS versions all report fixed unverified status codes; do not translate
-them into location success.
+Ambiguous windows/documents, unavailable or reused target processes, version
+mismatches and missing WPS versions all report fixed unverified status codes;
+do not translate them into location success. A handoff is not verified from a
+directory match alone: its launch baseline must be `KnownClosed`, and the
+server identity, version and exact document must remain unique at return and
+before final success.

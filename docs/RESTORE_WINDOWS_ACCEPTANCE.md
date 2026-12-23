@@ -33,8 +33,11 @@
    应复用，重复确认不得再次启动。文件缺失或配置身份不明时记录降级/跳过。
 4. **Microsoft Word / Excel / PowerPoint：** 强制
    `THENDOCK_OFFICE_SUITE=microsoft`。使用合成 `.docx`、`.xlsx`、`.pptx`。确认后核对
-   同一文档只在刚启动且 pid、可执行文件目录、版本和完整路径均唯一的 Microsoft 实例中
-   打开。Word 分别核对 page、paragraph/offset、scroll 及组合位置；只有最终选择区重新
+   直接打开只附着到 pid 与启动时立即记录的创建时间均一致的 Microsoft 进程；若 Office
+   将文档转交给既有或新服务器，必须先以严格读回证明目标文档在启动前未打开，并证明
+   服务器可执行文件目录、组件版本、pid/创建时间、完整文档路径和打开对象均唯一，不能
+   仅凭同名路径附着预存窗口。任一条件未知或出现歧义均保持未验证。Word 分别核对
+   page、paragraph/offset、scroll 及组合位置；只有最终选择区重新
    读回的每个已记录字段都一致才可记录 `verified=true`。组合中任一字段不一致均记录
    `Succeeded, verified=false`，不得写成定位通过。
    对 Excel 分别指定存在的 sheet/cell 与不存在的 sheet/cell；
@@ -45,8 +48,9 @@
    `THENDOCK_OFFICE_SUITE=wps`。按 Writer (`wps.exe`)、Spreadsheets (`et.exe`) 和
    Presentation (`wpp.exe`) 分别记录组件、确切文件版本和结果，不得把三者合成一个
    `WPS` 布尔值，也不得使用 Microsoft 版本代替。先确认预览显示 `WPS Office`、对应组件与
-   确切版本，再确认启动目标绑定到刚启动 pid；若同一可执行路径存在多个进程、匹配文档
-   不唯一、版本缺失或 `Application.Path` 不符，应记录固定降级原因且零位置声明。确认后
+   确切版本，再确认启动目标绑定到 pid/创建时间，或满足上述严格 `KnownClosed` handoff
+   条件；若启动 pid 被复用或消失、同一可执行路径存在多个无法裁决的进程、服务器/文档
+   不唯一、多窗口、版本缺失或 `Application.Path` 不符，应记录固定降级原因且零位置声明。确认后
    分别核对 Writer page/paragraph/offset/scroll、Spreadsheets workbook/sheet/cell 和
    Presentation presentation/slide；只有独立读回 `verified=true` 才记录该组件、该版本
    定位通过。`KWPS/KET/KWPP` 无法读回或受保护视图必须记录为未验证/降级，不能因为
@@ -76,6 +80,8 @@
 | WPS Spreadsheets | 待记录（精确版本） | 专用临时文档 + 显式 wps | 恢复 sheet/cell | 只启动 et；pid 与版本唯一，仅读回时 verified | 待执行 | `BLOCKED` | |
 | WPS Presentation | 待记录（精确版本） | 专用临时文档 + 显式 wps | 恢复 slide | 只启动 wpp；pid 与版本唯一，仅读回时 verified | 待执行 | `BLOCKED` | |
 | 目标不唯一 / 进程身份不可用 | 待记录 | 同名文档或多实例 | 确认后的位置读回 | 拒绝附着，零位置声明 | 待执行 | `BLOCKED` | |
+| Single-instance handoff | 待记录（精确版本） | 目标文档启动前已严格确认未打开 | launcher 退出或转交服务器后读回 | 仅唯一服务器可绑定；否则 `launch_process_unverified` | 待执行 | `BLOCKED` | |
+| pid 复用 / 多窗口 | 待记录（精确版本） | 合成竞态或同一文档多窗口 | 轮询与确认阶段 | 创建时间不匹配或多窗口即降级，零位置声明 | 待执行 | `BLOCKED` | |
 | 套件身份切换 | 待记录 | 预览后切换 microsoft/wps | 使用旧计划确认 | 拒绝且零启动 | 待执行 | `BLOCKED` | |
 | 确认前变动 | 待记录 | 专用临时文档 | 预览后删除/改版 | 缺失零启动；改版只打开当前版本 | 待执行 | `BLOCKED` | |
 | 确认前撤权 | 待记录 | 隔离数据目录 | 预览后撤销 restore | 拒绝且零启动 | 待执行 | `BLOCKED` | |

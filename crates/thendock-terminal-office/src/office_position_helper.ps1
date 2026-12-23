@@ -173,6 +173,7 @@ function Test-PowerPointPositionReadback(
 $rotSource = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
@@ -234,7 +235,11 @@ namespace ThenDockOfficeAutomation {
             return table != null && context != null;
         }
 
-        public static object[] GetObjects(string progId, string wantedDocument) {
+        public static object[] GetObjects(
+            string progId,
+            string wantedDocument,
+            bool strict
+        ) {
             IRunningObjectTable table;
             GetRunningObjectTable(0, out table);
             IEnumMoniker enumerator;
@@ -249,24 +254,34 @@ namespace ThenDockOfficeAutomation {
             try {
                 while (enumerator.Next(1, monikers, fetched) == 0 &&
                     Marshal.ReadInt32(fetched) == 1) {
-                    string displayName;
-                    try {
-                        monikers[0].GetDisplayName(context, null, out displayName);
-                    } catch {
-                        continue;
-                    }
                     bool matchesClass = false;
+                    bool classIdentityAvailable = false;
                     if (expectedClass != Guid.Empty) {
                         try {
                             Guid actualClass;
                             monikers[0].GetClassID(out actualClass);
+                            classIdentityAvailable = true;
                             matchesClass = actualClass == expectedClass;
                         } catch {
                             matchesClass = false;
                         }
                     }
-                    if (displayName == null ||
-                        (!matchesClass &&
+                    string displayName = null;
+                    try {
+                        monikers[0].GetDisplayName(context, null, out displayName);
+                    } catch {
+                        displayName = null;
+                    }
+                    if (strict &&
+                        !matchesClass &&
+                        !classIdentityAvailable &&
+                        displayName == null) {
+                        throw new InvalidOperationException(
+                            "running object identity unavailable"
+                        );
+                    }
+                    if (!matchesClass &&
+                        (displayName == null ||
                             !IsWanted(displayName, progId, wantedDocument))) {
                         continue;
                     }
@@ -274,6 +289,9 @@ namespace ThenDockOfficeAutomation {
                     try {
                         table.GetObject(monikers[0], out value);
                     } catch {
+                        if (strict) {
+                            throw;
+                        }
                         continue;
                     }
                     if (value != null) {
@@ -294,10 +312,62 @@ namespace ThenDockOfficeAutomation {
             out uint processId
         );
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(
+            uint desiredAccess,
+            [MarshalAs(UnmanagedType.Bool)] bool inheritHandle,
+            int processId
+        );
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetProcessTimes(
+            IntPtr process,
+            out long creationTime,
+            out long exitTime,
+            out long kernelTime,
+            out long userTime
+        );
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        public static long GetProcessCreationTime(int processId) {
+            const uint QueryLimitedInformation = 0x1000;
+            IntPtr process = OpenProcess(
+                QueryLimitedInformation,
+                false,
+                processId
+            );
+            if (process == IntPtr.Zero) {
+                return -1;
+            }
+            try {
+                long creationTime;
+                long exitTime;
+                long kernelTime;
+                long userTime;
+                if (!GetProcessTimes(
+                    process,
+                    out creationTime,
+                    out exitTime,
+                    out kernelTime,
+                    out userTime
+                )) {
+                    return -1;
+                }
+                return creationTime;
+            } finally {
+                CloseHandle(process);
+            }
+        }
+
         public static bool Probe() {
             uint processId;
             GetWindowThreadProcessId(IntPtr.Zero, out processId);
-            return true;
+            int currentProcessId = Process.GetCurrentProcess().Id;
+            return GetProcessCreationTime(currentProcessId) > 0;
         }
     }
 }
@@ -328,7 +398,7 @@ function Add-CandidateObject($destination, $value) {
     }
     $key = Get-ComIdentityKey $value
     if ($null -eq $key) {
-        $key = "fallback-$($destination.Count)"
+        $key = "object-$([Runtime.CompilerServices.RuntimeHelpers]::GetHashCode($value))"
     }
     if (-not $destination.ContainsKey($key)) {
         $destination[$key] = $value
@@ -340,7 +410,8 @@ function Get-CandidateObjects([string]$progId, [string]$wantedDocument) {
     try {
         foreach ($candidate in @([ThenDockOfficeAutomation.RunningObjects]::GetObjects(
             $progId,
-            $wantedDocument
+            $wantedDocument,
+            $false
         ))) {
             Add-CandidateObject $candidates $candidate
         }
@@ -481,13 +552,155 @@ function Test-UniqueProcessList(
     return $matching.Count -eq 1 -and $matching[0] -eq $wantedProcessId
 }
 
-function Test-SoleTargetProcess([string]$executable, [int]$wantedProcessId) {
+function Get-ProcessSnapshotForTarget([string]$executable, [int]$wantedProcessId) {
+    $creationTime = -1
     try {
-        $processes = @(Get-CimInstance Win32_Process -Property ProcessId, ExecutablePath)
-        return Test-UniqueProcessList $processes $executable $wantedProcessId
+        $creationTime = [int64][ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime(
+            $wantedProcessId
+        )
     } catch {
+        $creationTime = -1
+    }
+    $processes = @()
+    $processName = [IO.Path]::GetFileNameWithoutExtension($executable)
+    if (-not [string]::IsNullOrWhiteSpace($processName)) {
+        try {
+            foreach ($process in @(Get-Process -Name $processName -ErrorAction SilentlyContinue)) {
+                $path = $null
+                try {
+                    $path = [string]$process.Path
+                } catch {
+                    $path = $null
+                }
+                $creationTime = -1
+                try {
+                    $creationTime = [int64][ThenDockOfficeAutomation.NativeWindow]::GetProcessCreationTime(
+                        [int]$process.Id
+                    )
+                } catch {
+                    $creationTime = -1
+                }
+                $processes += [pscustomobject]@{
+                    ProcessId = [int]$process.Id
+                    ExecutablePath = $path
+                    CreationTime = $creationTime
+                }
+            }
+        } catch {
+            $processes = @()
+        }
+    }
+    return [pscustomobject]@{
+        ProcessId = $wantedProcessId
+        CreationTime = $creationTime
+        Processes = $processes
+    }
+}
+
+function Test-LaunchedProcessIdentity(
+    $snapshot,
+    [int]$wantedProcessId,
+    [int64]$wantedCreationTime
+) {
+    if ($null -eq $snapshot) {
         return $false
     }
+    return ([int]$snapshot.ProcessId -eq $wantedProcessId -and
+        [int64]$snapshot.CreationTime -gt 0 -and
+        [int64]$snapshot.CreationTime -eq $wantedCreationTime)
+}
+
+function Test-ResolvedTargetIdentity(
+    $target,
+    [string]$executable,
+    [int]$wantedProcessId,
+    [int64]$wantedCreationTime,
+    [scriptblock]$ProcessSnapshotProvider
+) {
+    if ($null -eq $target -or $target.status -ne 'unique') {
+        return $false
+    }
+    if ($target.mode -eq 'direct') {
+        $snapshot = & $ProcessSnapshotProvider $executable $wantedProcessId
+        if (-not (Test-LaunchedProcessIdentity `
+            $snapshot `
+            $wantedProcessId `
+            $wantedCreationTime)) {
+            return $false
+        }
+        if ($target.needsSoleProcess -and
+            -not (Test-UniqueProcessList `
+                @($snapshot.Processes) `
+                $executable `
+                $wantedProcessId)) {
+            return $false
+        }
+        return $true
+    }
+    if ($target.mode -eq 'handoff' -and $target.handoffAllowed) {
+        $launchSnapshot = & $ProcessSnapshotProvider $executable $wantedProcessId
+        $launchMatches = Test-LaunchedProcessIdentity `
+            $launchSnapshot `
+            $wantedProcessId `
+            $wantedCreationTime
+        $launchCreationTime = -1
+        if ($null -ne $launchSnapshot) {
+            $launchCreationTime = [int64]$launchSnapshot.CreationTime
+        }
+        if ($launchCreationTime -gt 0 -and -not $launchMatches) {
+            return $false
+        }
+        $serverSnapshot = & $ProcessSnapshotProvider `
+            $executable `
+            $target.processId
+        if (-not (Test-LaunchedProcessIdentity `
+            $serverSnapshot `
+            $target.processId `
+            $target.processCreationTime)) {
+            return $false
+        }
+        if (-not (Test-UniqueProcessList `
+            @($serverSnapshot.Processes) `
+            $executable `
+            $target.processId)) {
+            return $false
+        }
+        return $true
+    }
+    return $false
+}
+
+function Get-ProcessEvidenceForApplication(
+    $identity,
+    $processSnapshot,
+    [string]$executable
+) {
+    $reportedProcessId = [int]$identity.processId
+    $matches = @()
+    foreach ($process in @($processSnapshot.Processes)) {
+        try {
+            if ([int64]$process.CreationTime -gt 0 -and
+                (Test-SamePath ([string]$process.ExecutablePath) $executable)) {
+                if ($reportedProcessId -gt 0 -and
+                    [int]$process.ProcessId -ne $reportedProcessId) {
+                    continue
+                }
+                $matches += [pscustomobject]@{
+                    ProcessId = [int]$process.ProcessId
+                    CreationTime = [int64]$process.CreationTime
+                }
+            }
+        } catch {
+            $null = $_
+        }
+    }
+    if ($reportedProcessId -gt 0 -and $matches.Count -eq 1) {
+        return $matches[0]
+    }
+    if ($reportedProcessId -eq 0 -and $matches.Count -eq 1) {
+        return $matches[0]
+    }
+    return $null
 }
 
 function Resolve-UniqueOfficeTarget(
@@ -497,8 +710,16 @@ function Resolve-UniqueOfficeTarget(
     [string]$executable,
     [string]$document,
     [int]$wantedProcessId,
+    [int64]$wantedCreationTime,
     [string]$applicationVersion,
-    [DateTime]$deadline
+    [bool]$handoffAllowed,
+    [DateTime]$deadline,
+    [scriptblock]$CandidateProvider = $null,
+    [scriptblock]$ProcessSnapshotProvider = $null,
+    [scriptblock]$ApplicationIdentityProvider = $null,
+    [scriptblock]$VersionProvider = $null,
+    [int]$PollMilliseconds = 250,
+    [int]$AttemptLimit = 0
 ) {
     $collectionName = switch ($app) {
         'word' { 'Documents' }
@@ -514,22 +735,103 @@ function Resolve-UniqueOfficeTarget(
         }
     }
     $wantedDirectory = [IO.Path]::GetDirectoryName($executable)
-    $soleProcessPinned = Test-SoleTargetProcess $executable $wantedProcessId
+    if ($null -eq $CandidateProvider) {
+        $CandidateProvider = {
+            param($progIdValue, $documentValue)
+            Get-CandidateObjects $progIdValue $documentValue
+        }
+    }
+    if ($null -eq $ProcessSnapshotProvider) {
+        $ProcessSnapshotProvider = {
+            param($executableValue, $processIdValue)
+            Get-ProcessSnapshotForTarget $executableValue $processIdValue
+        }
+    }
+    if ($null -eq $ApplicationIdentityProvider) {
+        $ApplicationIdentityProvider = {
+            param($applicationValue)
+            Get-ApplicationIdentity $applicationValue
+        }
+    }
+    if ($null -eq $VersionProvider) {
+        $VersionProvider = {
+            param($suiteValue, $executableValue, $versionValue)
+            Test-ExecutableVersion $suiteValue $executableValue $versionValue
+        }
+    }
+    if ($PollMilliseconds -lt 0) {
+        $PollMilliseconds = 0
+    }
+    $attempt = 0
     do {
+        $attempt += 1
         $applications = @{}
         $documents = @{}
         $sawMatchingProcess = $false
-        foreach ($candidate in @(Get-CandidateObjects $progId $document)) {
+        $processSnapshot = & $ProcessSnapshotProvider $executable $wantedProcessId
+        $launcherIdentityMatches = Test-LaunchedProcessIdentity `
+            $processSnapshot `
+            $wantedProcessId `
+            $wantedCreationTime
+        $snapshotCreationTime = -1
+        if ($null -ne $processSnapshot) {
+            $snapshotCreationTime = [int64]$processSnapshot.CreationTime
+        }
+        $launcherProcessReused = $snapshotCreationTime -gt 0 -and -not $launcherIdentityMatches
+        if ($launcherProcessReused -or
+            (-not $launcherIdentityMatches -and -not $handoffAllowed)) {
+            return [pscustomobject]@{
+                status = 'launch_process_unverified'
+                application = $null
+                document = $null
+                processId = 0
+                processCreationTime = 0
+                attachedProcess = 0
+                mode = 'none'
+                needsSoleProcess = $false
+            }
+        }
+        $soleProcessPinned = $launcherIdentityMatches -and
+            (Test-UniqueProcessList `
+                @($processSnapshot.Processes) `
+                $executable `
+                $wantedProcessId)
+        foreach ($candidate in @(& $CandidateProvider $progId $document)) {
             $application = Get-ApplicationForCandidate $candidate $collectionName
             if ($null -eq $application) {
                 continue
             }
-            $identity = Get-ApplicationIdentity $application
-            $effectiveProcessId = [int64]$identity.processId
-            if ($effectiveProcessId -eq 0 -and $soleProcessPinned) {
-                $effectiveProcessId = [int64]$wantedProcessId
+            $identity = & $ApplicationIdentityProvider $application
+            $applicationProcessId = 0
+            $applicationCreationTime = 0
+            $needsSoleProcess = $false
+            $candidateMode = ''
+            if ($launcherIdentityMatches) {
+                if ([int64]$identity.processId -eq [int64]$wantedProcessId) {
+                    $applicationProcessId = $wantedProcessId
+                    $applicationCreationTime = $wantedCreationTime
+                    $candidateMode = 'direct'
+                } elseif ([int64]$identity.processId -eq 0 -and $soleProcessPinned) {
+                    $applicationProcessId = $wantedProcessId
+                    $applicationCreationTime = $wantedCreationTime
+                    $needsSoleProcess = $true
+                    $candidateMode = 'direct'
+                }
             }
-            if ($effectiveProcessId -ne [int64]$wantedProcessId) {
+            if ([string]::IsNullOrWhiteSpace($candidateMode) -and $handoffAllowed) {
+                $processEvidence = Get-ProcessEvidenceForApplication `
+                    $identity `
+                    $processSnapshot `
+                    $executable
+                if ($null -eq $processEvidence) {
+                    continue
+                }
+                $applicationProcessId = [int]$processEvidence.ProcessId
+                $applicationCreationTime = [int64]$processEvidence.CreationTime
+                $needsSoleProcess = [int64]$identity.processId -eq 0
+                $candidateMode = 'handoff'
+            }
+            if ([string]::IsNullOrWhiteSpace($candidateMode)) {
                 continue
             }
             $sawMatchingProcess = $true
@@ -547,17 +849,28 @@ function Resolve-UniqueOfficeTarget(
                     document = $null
                 }
             }
-            if (-not (Test-ExecutableVersion $suite $executable $applicationVersion)) {
+            if (-not (& $VersionProvider $suite $executable $applicationVersion)) {
                 return [pscustomobject]@{
                     status = 'application_version_unverified'
                     application = $null
                     document = $null
                 }
             }
-            $applicationKey = [string]$identity.processId
+            $applicationKey = "${candidateMode}-${applicationProcessId}"
             if (-not $applications.ContainsKey($applicationKey)) {
-                $applications[$applicationKey] = $application
+                $applications[$applicationKey] = [pscustomobject]@{
+                    application = $application
+                    processId = $applicationProcessId
+                    creationTime = $applicationCreationTime
+                    mode = $candidateMode
+                    needsSoleProcess = $needsSoleProcess
+                    matchingDocuments = @()
+                }
+            } elseif ($applications[$applicationKey].needsSoleProcess -and -not $needsSoleProcess) {
+                $applications[$applicationKey].application = $application
+                $applications[$applicationKey].needsSoleProcess = $false
             }
+            $applicationEntry = $applications[$applicationKey]
             $candidateFullName = $null
             try {
                 $candidateFullName = [string]$candidate.FullName
@@ -567,13 +880,17 @@ function Resolve-UniqueOfficeTarget(
             if (-not [string]::IsNullOrWhiteSpace($candidateFullName) -and
                 (Test-SamePath $candidateFullName $document)) {
                 Add-CandidateObject $documents $candidate
+                $applicationEntry.matchingDocuments += $candidate
             }
         }
-        foreach ($application in @($applications.Values)) {
-            foreach ($candidate in @(Get-OpenDocuments $application $collectionName)) {
+        foreach ($applicationEntry in @($applications.Values)) {
+            foreach ($candidate in @(Get-OpenDocuments `
+                $applicationEntry.application `
+                $collectionName)) {
                 try {
                     if (Test-SamePath ([string]$candidate.FullName) $document) {
                         Add-CandidateObject $documents $candidate
+                        $applicationEntry.matchingDocuments += $candidate
                     }
                 } catch {
                     $null = $_
@@ -586,20 +903,82 @@ function Resolve-UniqueOfficeTarget(
                 status = $matching.status
                 application = $null
                 document = $null
+                processId = 0
+                processCreationTime = 0
+                attachedProcess = 0
+                mode = 'none'
+                needsSoleProcess = $false
             }
         }
         if ($matching.status -eq 'unique') {
-            $application = $applications.Values | Select-Object -First 1
-            return [pscustomobject]@{
-                status = 'unique'
-                application = $application
-                document = $matching.document
+            $ownerEntries = @()
+            foreach ($applicationEntry in @($applications.Values)) {
+                if (@($applicationEntry.matchingDocuments).Count -gt 0) {
+                    $ownerEntries += $applicationEntry
+                }
             }
+            $directOwnerEntries = @(
+                $ownerEntries | Where-Object { $_.mode -eq 'direct' }
+            )
+            if ($directOwnerEntries.Count -gt 0) {
+                $ownerEntries = $directOwnerEntries
+            }
+            if ($ownerEntries.Count -gt 1) {
+                return [pscustomobject]@{
+                    status = 'ambiguous_open_target'
+                    application = $null
+                    document = $null
+                    processId = 0
+                    processCreationTime = 0
+                    attachedProcess = 0
+                    mode = 'none'
+                    needsSoleProcess = $false
+                }
+            }
+            if ($ownerEntries.Count -ne 1) {
+                if ($PollMilliseconds -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+                    Start-Sleep -Milliseconds $PollMilliseconds
+                }
+                continue
+            }
+            $applicationEntry = $ownerEntries[0]
+            $boundProcessId = [int]$applicationEntry.processId
+            $boundCreationTime = [int64]$applicationEntry.creationTime
+            $target = [pscustomobject]@{
+                status = 'unique'
+                application = $applicationEntry.application
+                document = $matching.document
+                processId = $boundProcessId
+                processCreationTime = $boundCreationTime
+                attachedProcess = $boundProcessId
+                mode = $applicationEntry.mode
+                handoffAllowed = $handoffAllowed
+                needsSoleProcess = [bool]$applicationEntry.needsSoleProcess
+            }
+            if (-not (Test-ResolvedTargetIdentity `
+                $target `
+                $executable `
+                $wantedProcessId `
+                $wantedCreationTime `
+                $ProcessSnapshotProvider)) {
+                return [pscustomobject]@{
+                    status = 'launch_process_unverified'
+                    application = $null
+                    document = $null
+                    processId = 0
+                    processCreationTime = 0
+                    attachedProcess = 0
+                    mode = 'none'
+                    needsSoleProcess = $false
+                }
+            }
+            return $target
         }
-        if ([DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 250
+        if ($PollMilliseconds -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds $PollMilliseconds
         }
-    } while ([DateTime]::UtcNow -lt $deadline)
+    } while ([DateTime]::UtcNow -lt $deadline -and
+        ($AttemptLimit -le 0 -or $attempt -lt $AttemptLimit))
     if ($sawMatchingProcess) {
         return [pscustomobject]@{
             status = 'document_not_open'
@@ -631,6 +1010,14 @@ function Test-WordActiveDocument($application, $document) {
         return Test-SamePath `
             ([string]$application.ActiveDocument.FullName) `
             ([string]$document.FullName)
+    } catch {
+        return $false
+    }
+}
+
+function Test-SingleOfficeWindow($windows) {
+    try {
+        return [int]$windows.Count -eq 1
     } catch {
         return $false
     }
@@ -671,6 +1058,9 @@ function Invoke-WordPositionRestore(
     if (-not (Test-WordActiveDocument $application $document)) {
         return New-RestoreOutcome $false 'word_active_document_unverified'
     }
+    if (-not (Test-SingleOfficeWindow $document.Windows)) {
+        return New-RestoreOutcome $false 'word_multi_window_ambiguous'
+    }
     if ($null -ne $wantedPosition.page) {
         $requestedPage = [int]$wantedPosition.page
         if ($requestedPage -lt 1 -or
@@ -708,6 +1098,9 @@ function Invoke-ExcelPositionRestore(
     $cellAddress = ([string]$wantedPosition.cell).Replace('$', '').ToUpperInvariant()
     try {
         $null = $workbook.Activate()
+        if (-not (Test-SingleOfficeWindow $workbook.Windows)) {
+            return New-RestoreOutcome $false 'excel_multi_window_ambiguous'
+        }
         $worksheet = $workbook.Worksheets.Item($sheetName)
         $null = $worksheet.Activate()
         $range = $worksheet.Range($cellAddress)
@@ -742,6 +1135,9 @@ function Invoke-PowerPointPositionRestore(
     if ($requestedSlide -lt 1 -or $requestedSlide -gt [int]$presentation.Slides.Count) {
         return New-RestoreOutcome $false 'powerpoint_slide_out_of_range'
     }
+    if (-not (Test-SingleOfficeWindow $presentation.Windows)) {
+        return New-RestoreOutcome $false 'powerpoint_multi_window_ambiguous'
+    }
     try {
         $window = $presentation.Windows.Item(1)
         $null = $window.Activate()
@@ -773,6 +1169,14 @@ function Invoke-OfficePositionRestore {
         ) -or $wantedProcessId -le 0) {
             Write-RestoreResult $false 'launch_process_unverified'
         }
+        [int64]$wantedCreationTime = 0
+        if (-not [int64]::TryParse(
+            [string]$env:THENDOCK_OFFICE_RESTORE_PROCESS_CREATION_TIME,
+            [ref]$wantedCreationTime
+        ) -or $wantedCreationTime -le 0) {
+            Write-RestoreResult $false 'launch_process_unverified'
+        }
+        $handoffAllowed = [string]$env:THENDOCK_OFFICE_RESTORE_HANDOFF_ALLOWED -eq '1'
         $wantedVersion = [string]$env:THENDOCK_OFFICE_RESTORE_VERSION
         $progId = switch ("$suite|$app") {
             'microsoft|word' { 'Word.Application' }
@@ -793,6 +1197,24 @@ function Invoke-OfficePositionRestore {
             Write-RestoreResult $false 'application_version_unverified'
         }
         Initialize-OfficeAutomationInterop
+        $processProvider = {
+            param($executableValue, $processIdValue)
+            Get-ProcessSnapshotForTarget $executableValue $processIdValue
+        }
+        $initialSnapshot = & $processProvider $wantedExecutable $wantedProcessId
+        $initialCreationTime = -1
+        if ($null -ne $initialSnapshot) {
+            $initialCreationTime = [int64]$initialSnapshot.CreationTime
+        }
+        $initialIdentityMatches = Test-LaunchedProcessIdentity `
+            $initialSnapshot `
+            $wantedProcessId `
+            $wantedCreationTime
+        $initialProcessReused = $initialCreationTime -gt 0 -and -not $initialIdentityMatches
+        if ($initialProcessReused -or
+            (-not $initialIdentityMatches -and -not $handoffAllowed)) {
+            Write-RestoreResult $false 'launch_process_unverified'
+        }
         $deadline = [DateTime]::UtcNow.AddSeconds(24)
         $target = Resolve-UniqueOfficeTarget `
             $progId `
@@ -801,10 +1223,20 @@ function Invoke-OfficePositionRestore {
             $wantedExecutable `
             $wantedDocument `
             $wantedProcessId `
+            $wantedCreationTime `
             $wantedVersion `
+            $handoffAllowed `
             $deadline
         if ($target.status -ne 'unique') {
             Write-RestoreResult $false $target.status
+        }
+        if (-not (Test-ResolvedTargetIdentity `
+            $target `
+            $wantedExecutable `
+            $wantedProcessId `
+            $wantedCreationTime `
+            $processProvider)) {
+            Write-RestoreResult $false 'launch_process_unverified'
         }
         $outcome = switch ($app) {
             'word' {
@@ -828,8 +1260,145 @@ function Invoke-OfficePositionRestore {
                 New-RestoreOutcome $false 'unsupported_application'
             }
         }
+        if (-not (Test-ResolvedTargetIdentity `
+            $target `
+            $wantedExecutable `
+            $wantedProcessId `
+            $wantedCreationTime `
+            $processProvider)) {
+            Write-RestoreResult $false 'launch_process_unverified'
+        }
         Write-RestoreResult ([bool]$outcome.verified) ([string]$outcome.detail)
     } catch {
         Write-RestoreResult $false 'automation_failed'
+    }
+}
+
+function Get-DocumentOpenBaselineFromCandidates(
+    $candidates,
+    [string]$collectionName,
+    [string]$document
+) {
+    $applications = @{}
+    $documents = @{}
+    foreach ($candidate in @($candidates)) {
+        $application = Get-ApplicationForCandidate $candidate $collectionName
+        if ($null -eq $application) {
+            return 'unknown'
+        }
+        $identity = Get-ApplicationIdentity $application
+        if ([string]::IsNullOrWhiteSpace($identity.directory)) {
+            return 'unknown'
+        }
+        $applicationKey = Get-ComIdentityKey $application
+        if ($null -eq $applicationKey) {
+            $applicationKey = "application-$($applications.Count)"
+        }
+        if (-not $applications.ContainsKey($applicationKey)) {
+            $applications[$applicationKey] = $application
+        }
+        $candidateFullName = $null
+        try {
+            $candidateFullName = [string]$candidate.FullName
+        } catch {
+            $candidateFullName = $null
+        }
+        if (-not [string]::IsNullOrWhiteSpace($candidateFullName) -and
+            (Test-SamePath $candidateFullName $document)) {
+            Add-CandidateObject $documents $candidate
+        }
+    }
+    foreach ($application in @($applications.Values)) {
+        try {
+            $collection = $application.$collectionName
+            foreach ($candidate in @($collection)) {
+                if ($null -ne $candidate -and
+                    (Test-SamePath ([string]$candidate.FullName) $document)) {
+                    Add-CandidateObject $documents $candidate
+                }
+            }
+        } catch {
+            return 'unknown'
+        }
+    }
+    $matching = Get-UniqueMatchingDocument @($documents.Values) $document
+    if ($matching.status -eq 'document_not_open') {
+        return 'known_closed'
+    }
+    return 'known_open_or_ambiguous'
+}
+
+function Write-BaselineResult([string]$status) {
+    [Console]::Out.Write(([ordered]@{ status = $status } | ConvertTo-Json -Compress))
+    exit 0
+}
+
+function Invoke-OfficePositionBaseline {
+    try {
+        $app = [string]$env:THENDOCK_OFFICE_BASELINE_APP
+        $suite = [string]$env:THENDOCK_OFFICE_BASELINE_SUITE
+        $executable = [IO.Path]::GetFullPath(
+            [string]$env:THENDOCK_OFFICE_BASELINE_EXECUTABLE
+        )
+        $document = [IO.Path]::GetFullPath(
+            [string]$env:THENDOCK_OFFICE_BASELINE_DOCUMENT
+        )
+        $version = [string]$env:THENDOCK_OFFICE_BASELINE_VERSION
+        $progId = switch ("$suite|$app") {
+            'microsoft|word' { 'Word.Application' }
+            'microsoft|excel' { 'Excel.Application' }
+            'microsoft|powerpoint' { 'PowerPoint.Application' }
+            'wps|word' { 'KWPS.Application' }
+            'wps|excel' { 'KET.Application' }
+            'wps|powerpoint' { 'KWPP.Application' }
+            default { '' }
+        }
+        $collectionName = switch ($app) {
+            'word' { 'Documents' }
+            'excel' { 'Workbooks' }
+            'powerpoint' { 'Presentations' }
+            default { '' }
+        }
+        if ([string]::IsNullOrWhiteSpace($progId) -or
+            [string]::IsNullOrWhiteSpace($collectionName) -or
+            $null -eq ([type]::GetTypeFromProgID($progId))) {
+            Write-BaselineResult 'unknown'
+        }
+        if ($suite -eq 'wps' -and [string]::IsNullOrWhiteSpace($version)) {
+            Write-BaselineResult 'unknown'
+        }
+        if (-not (Test-ExecutableVersion $suite $executable $version)) {
+            Write-BaselineResult 'unknown'
+        }
+        Initialize-OfficeAutomationInterop
+        try {
+            $rawCandidates = @(
+                [ThenDockOfficeAutomation.RunningObjects]::GetObjects(
+                    $progId,
+                    $document,
+                    $true
+                )
+            )
+        } catch {
+            Write-BaselineResult 'unknown'
+        }
+        $candidates = @{}
+        foreach ($candidate in $rawCandidates) {
+            Add-CandidateObject $candidates $candidate
+        }
+        try {
+            Add-CandidateObject `
+                $candidates `
+                ([Runtime.InteropServices.Marshal]::GetActiveObject($progId))
+        } catch {
+            $null = $_
+        }
+        $baseline = Get-DocumentOpenBaselineFromCandidates `
+            @($candidates.Values) `
+            $collectionName `
+            $document
+        Write-BaselineResult $baseline
+    } catch {
+        Write-BaselineResult 'unknown'
     }
 }
