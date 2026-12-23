@@ -9,8 +9,11 @@ param(
     [switch]$RemoveUserData,
     [string]$ConfirmDataDeletion = '',
     [switch]$SyntheticFixture,
-    [string]$WebView2VersionOverride = '',
-    [ValidateSet('None', 'AfterStage', 'BeforeStateCommit')]
+    [string]$SyntheticRoot = '',
+    [ValidateSet(
+        'None', 'AfterStage', 'BeforeStateCommit',
+        'BeforeStateCommitAndRollbackFailure'
+    )]
     [string]$SyntheticFailurePoint = 'None',
     [string]$OutputPath = ''
 )
@@ -294,47 +297,21 @@ function Verify-BundlePackage {
 }
 
 function Get-WebView2Prerequisite {
-    param(
-        [Parameter(Mandatory)][object]$Metadata,
-        [Parameter(Mandatory)][bool]$Synthetic,
-        [AllowEmptyString()][string]$Override = ''
-    )
-    $version = $null
-    if ($Synthetic -and -not [string]::IsNullOrWhiteSpace($Override)) {
-        if ($Override -cne 'missing') {
-            $parsed = $null
-            if (-not [version]::TryParse($Override, [ref]$parsed)) {
-                Stop-Installer 'invalid_webview2_override' 'Synthetic WebView2 override is invalid.' 2
-            }
-            $version = $parsed.ToString()
-        }
-    } else {
-        if (-not $Synthetic -and -not [string]::IsNullOrWhiteSpace($Override)) {
-            Stop-Installer 'invalid_webview2_override' 'WebView2VersionOverride is only allowed for synthetic fixtures.' 2
-        }
-        $version = Get-InstalledWebView2RuntimeVersion
-    }
+    param([Parameter(Mandatory)][object]$Metadata)
     $hostPlatform = Get-HostInstallerPlatform
     if ($hostPlatform -cne [string]$Metadata.platform) {
         Stop-Installer 'blocked_incompatible_architecture' `
             "This installer requires $($Metadata.platform), but the host is $hostPlatform." 4
     }
     $osBuild = [Environment]::OSVersion.Version.Build
-    if (-not $Synthetic -and $osBuild -lt 22000) {
+    if ($osBuild -lt 22000) {
         Stop-Installer 'blocked_windows_11_required' 'ThenDock requires Windows 11.' 4
     }
-    return [ordered]@{
-        status = if ($null -eq $version) { 'missing' } else { 'present' }
-        runtime = 'Microsoft Edge WebView2 Evergreen Runtime'
-        detected_version = $version
-        required_architecture = [string]$Metadata.platform
-        guidance = if ($null -eq $version) {
-            [string]$Metadata.webview2_requirement.missing_guidance
-        } else {
-            ''
-        }
-        installer_installs_prerequisite = $false
-    }
+    $version = Get-InstalledWebView2RuntimeVersion
+    return New-InstallerWebView2Prerequisite `
+        -RuntimeVersion ([string]$version) `
+        -Architecture ([string]$Metadata.platform) `
+        -Guidance ([string]$Metadata.webview2_requirement.missing_guidance)
 }
 
 function Assert-ReleaseId {
@@ -443,6 +420,37 @@ function Assert-ReleaseIntegrity {
         -ExpectedRelativeFiles $expected -Code 'installed_release_integrity_failed')
 }
 
+function Assert-RecordedReleaseIntegrity {
+    param(
+        [Parameter(Mandatory)][string]$InstallRoot,
+        [Parameter(Mandatory)][object]$State,
+        [Parameter(Mandatory)][object]$Release
+    )
+    $expectedId = "$($Release.version)-$($Release.package_sha256.Substring(0, 12))"
+    if ([string]$Release.id -cne $expectedId) {
+        Stop-Installer 'recorded_release_untrusted' `
+            'Recorded release identifier does not match its trusted package hash.' 3
+    }
+    Assert-ReleaseIntegrity -InstallRoot $InstallRoot -ReleaseId $expectedId
+    $releasePath = Get-ReleaseDirectory -InstallRoot $InstallRoot -ReleaseId $expectedId
+    $buildInfo = Read-InstallerJsonFile `
+        -Path (Join-Path $releasePath 'BUILD-INFO.json') `
+        -Code 'recorded_release_untrusted'
+    $targetPlatform = if ([string]$buildInfo.target -like 'x86_64-pc-windows-*') {
+        'windows-x64'
+    } elseif ([string]$buildInfo.target -like 'aarch64-pc-windows-*') {
+        'windows-arm64'
+    } else {
+        ''
+    }
+    if ([string]$buildInfo.version -cne [string]$Release.version -or
+        [string]$buildInfo.git_commit -cne [string]$Release.git_commit -or
+        $targetPlatform -cne [string]$State.platform) {
+        Stop-Installer 'recorded_release_untrusted' `
+            'Recorded release contents do not match trusted installation state.' 3
+    }
+}
+
 function Get-DataMarkerPath {
     param([Parameter(Mandatory)][string]$DataRoot)
     return Join-Path $DataRoot $script:DataMarkerName
@@ -452,6 +460,14 @@ function Read-DataMarker {
     param([Parameter(Mandatory)][string]$DataRoot)
     $path = Get-DataMarkerPath -DataRoot $DataRoot
     if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -and
+        (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        Stop-Installer 'data_marker_invalid' 'Data directory marker cannot be a reparse point.' 3
+    }
+    if ($item.PSIsContainer) {
+        Stop-Installer 'data_marker_invalid' 'Data directory marker is not a file.' 3
+    }
     $marker = Read-InstallerJsonFile -Path $path -Code 'data_marker_invalid'
     Assert-InstallerObjectFields -Value $marker -Code 'data_marker_invalid' -Expected @(
         'schema_version', 'kind', 'product', 'installation_id'
@@ -474,6 +490,57 @@ function New-DataMarkerValue {
         kind = 'thendock.data_root_marker'
         product = 'ThenDock'
         installation_id = $InstallationId
+    }
+}
+
+function Assert-UpgradeDataReady {
+    param(
+        [Parameter(Mandatory)][object]$State,
+        [Parameter(Mandatory)][string]$DataRoot
+    )
+    if (-not (Test-Path -LiteralPath $DataRoot -PathType Container)) {
+        Stop-Installer 'upgrade_data_directory_missing' `
+            'Upgrade requires the existing bound data directory and will not create it.' 3
+    }
+    Assert-InstallerPathHasNoReparsePoint -Path $DataRoot -Code 'upgrade_data_reparse_point'
+    $marker = Read-DataMarker -DataRoot $DataRoot
+    if ($null -eq $marker) {
+        Stop-Installer 'upgrade_data_marker_missing' `
+            'Upgrade requires the trusted matching data ownership marker.' 3
+    }
+    if ([string]$marker.installation_id -cne [string]$State.installation_id) {
+        Stop-Installer 'data_marker_installation_mismatch' `
+            'Data directory belongs to another ThenDock installation.' 3
+    }
+    $historyPath = Join-Path $DataRoot 'context.sqlite3'
+    if (-not (Test-Path -LiteralPath $historyPath -PathType Leaf)) {
+        Stop-Installer 'upgrade_history_missing' `
+            'Upgrade requires existing encrypted history at context.sqlite3.' 3
+    }
+    $historyItem = Get-Item -LiteralPath $historyPath -Force -ErrorAction Stop
+    if (($historyItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        $historyItem.Length -le 0) {
+        Stop-Installer 'upgrade_history_missing' `
+            'Upgrade requires a non-empty regular encrypted history file.' 3
+    }
+    $configurationFound = $false
+    foreach ($directoryName in @('policy', 'preferences')) {
+        $directory = Join-Path $DataRoot $directoryName
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) { continue }
+        Assert-InstallerPathHasNoReparsePoint -Path $directory -Code 'upgrade_config_reparse_point'
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force)) {
+            if ($file.Extension -ine '.tdj' -or $file.Length -le 0 -or
+                (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                continue
+            }
+            $configurationFound = $true
+            break
+        }
+        if ($configurationFound) { break }
+    }
+    if (-not $configurationFound) {
+        Stop-Installer 'upgrade_configuration_missing' `
+            'Upgrade requires an existing non-empty encrypted .tdj configuration record.' 3
     }
 }
 
@@ -562,6 +629,7 @@ function Initialize-InstallPlan {
     }
     if ($ModeName -ceq 'Upgrade') {
         Assert-ReleaseIntegrity -InstallRoot $InstallRoot -ReleaseId ([string]$state.active_release)
+        Assert-UpgradeDataReady -State $state -DataRoot $DataRoot
     }
 }
 
@@ -619,6 +687,9 @@ function Complete-InstallTransaction {
         [string]$PreviousState.installation_id
     }
 
+    if ($null -ne $PreviousState) {
+        Assert-UpgradeDataReady -State $PreviousState -DataRoot $DataRoot
+    }
     [void][IO.Directory]::CreateDirectory($InstallRoot)
     Assert-ProtectedInstallerPath -Path $InstallRoot -Label 'InstallDirectory'
     Assert-InstallerPathHasNoReparsePoint -Path $InstallRoot -Code 'install_directory_reparse_point'
@@ -649,20 +720,22 @@ function Complete-InstallTransaction {
             [IO.Directory]::Move($staging, $releasePath)
             $createdRelease = $true
         }
-        if (-not (Test-Path -LiteralPath $DataRoot)) {
-            [void][IO.Directory]::CreateDirectory($DataRoot)
-            $createdDataDirectory = $true
-        }
-        $dataMarker = Read-DataMarker -DataRoot $DataRoot
-        if ($null -eq $dataMarker) {
-            if (-not (Test-InstallDirectoryEmpty -Path $DataRoot)) {
-                Stop-Installer 'data_directory_unowned' 'Existing data directory has no trusted install marker.' 3
+        if ($null -eq $PreviousState) {
+            if (-not (Test-Path -LiteralPath $DataRoot)) {
+                [void][IO.Directory]::CreateDirectory($DataRoot)
+                $createdDataDirectory = $true
             }
-            Write-InstallerAtomicJson -Path (Get-DataMarkerPath -DataRoot $DataRoot) `
-                -Value (New-DataMarkerValue -InstallationId $installationId)
-            $wroteDataMarker = $true
-        } elseif ([string]$dataMarker.installation_id -cne $installationId) {
-            Stop-Installer 'data_marker_installation_mismatch' 'Data directory belongs to another ThenDock installation.' 3
+            $dataMarker = Read-DataMarker -DataRoot $DataRoot
+            if ($null -eq $dataMarker) {
+                if (-not (Test-InstallDirectoryEmpty -Path $DataRoot)) {
+                    Stop-Installer 'data_directory_unowned' 'Existing data directory has no trusted install marker.' 3
+                }
+                Write-InstallerAtomicJson -Path (Get-DataMarkerPath -DataRoot $DataRoot) `
+                    -Value (New-DataMarkerValue -InstallationId $installationId)
+                $wroteDataMarker = $true
+            } elseif ([string]$dataMarker.installation_id -cne $installationId) {
+                Stop-Installer 'data_marker_installation_mismatch' 'Data directory belongs to another ThenDock installation.' 3
+            }
         }
 
         $createdHeaderFiles = @(Set-ManagedHeaderFiles -InstallRoot $InstallRoot)
@@ -708,23 +781,36 @@ function Complete-InstallTransaction {
                 [IO.Path]::GetFullPath($DataRoot)
             )
         }
-        if ($FailurePoint -ceq 'BeforeStateCommit') {
+        if ($FailurePoint -cin @(
+            'BeforeStateCommit', 'BeforeStateCommitAndRollbackFailure'
+        )) {
             Stop-Installer 'synthetic_failure_before_state_commit' 'Synthetic failure was requested before the state commit.' 3
         }
         Write-InstallerAtomicJson -Path (Join-Path $InstallRoot $script:StateName) `
             -Value $newState
         $stateCommitted = $true
     } catch {
+        $caughtError = $_
+        $rollbackFailures = [Collections.Generic.List[string]]::new()
         if (-not $stateCommitted) {
             if ($createdRelease -and (Test-Path -LiteralPath $releasePath)) {
-                try {
-                    Remove-InstallerOwnedTree -Root $releasePath -Code 'rollback_failed' | Out-Null
-                } catch { }
+                if ($FailurePoint -ceq 'BeforeStateCommitAndRollbackFailure') {
+                    [void]$rollbackFailures.Add('synthetic_rollback_failure')
+                } else {
+                    try {
+                        Remove-InstallerOwnedTree -Root $releasePath -Code 'rollback_failed' |
+                            Out-Null
+                    } catch {
+                        [void]$rollbackFailures.Add('release_rollback_failed')
+                    }
+                }
             }
             if (Test-Path -LiteralPath $staging) {
                 try {
                     Remove-InstallerOwnedTree -Root $staging -Code 'rollback_failed' | Out-Null
-                } catch { }
+                } catch {
+                    [void]$rollbackFailures.Add('staging_rollback_failed')
+                }
             }
             foreach ($createdHeader in @($createdHeaderFiles)) {
                 if (Test-Path -LiteralPath $createdHeader -PathType Leaf) {
@@ -733,13 +819,19 @@ function Complete-InstallTransaction {
                         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
                             Remove-Item -LiteralPath $createdHeader -Force -ErrorAction Stop
                         }
-                    } catch { }
+                    } catch {
+                        [void]$rollbackFailures.Add('launcher_rollback_failed')
+                    }
                 }
             }
             if ($wroteDataMarker -and (Test-Path -LiteralPath $DataRoot)) {
                 $marker = Get-DataMarkerPath -DataRoot $DataRoot
                 if (Test-Path -LiteralPath $marker) {
-                    try { Remove-Item -LiteralPath $marker -Force -ErrorAction Stop } catch { }
+                    try {
+                        Remove-Item -LiteralPath $marker -Force -ErrorAction Stop
+                    } catch {
+                        [void]$rollbackFailures.Add('data_marker_rollback_failed')
+                    }
                 }
             }
             if ($createdDataDirectory -and (Test-Path -LiteralPath $DataRoot)) {
@@ -747,25 +839,56 @@ function Complete-InstallTransaction {
                     if (Test-InstallDirectoryEmpty -Path $DataRoot) {
                         [IO.Directory]::Delete($DataRoot, $false)
                     }
-                } catch { }
+                } catch {
+                    [void]$rollbackFailures.Add('data_directory_rollback_failed')
+                }
             }
-            if (Test-Path -LiteralPath $transactionPath) {
-                try { Remove-Item -LiteralPath $transactionPath -Force -ErrorAction Stop } catch { }
+            if ($rollbackFailures.Count -eq 0 -and
+                (Test-Path -LiteralPath $transactionPath)) {
+                try {
+                    Remove-Item -LiteralPath $transactionPath -Force -ErrorAction Stop
+                } catch {
+                    [void]$rollbackFailures.Add('transaction_rollback_failed')
+                }
             }
-            if ($createdReleasesDirectory -and (Test-Path -LiteralPath $releasesRoot)) {
+            if ($rollbackFailures.Count -eq 0 -and $createdReleasesDirectory -and
+                (Test-Path -LiteralPath $releasesRoot)) {
                 try {
                     if (@(Get-ChildItem -LiteralPath $releasesRoot -Force).Count -eq 0) {
                         Remove-Item -LiteralPath $releasesRoot -Force -ErrorAction Stop
                     }
-                } catch { }
+                } catch {
+                    [void]$rollbackFailures.Add('release_parent_rollback_failed')
+                }
             }
-            if ($createdInstallDirectory -and (Test-Path -LiteralPath $InstallRoot)) {
+            if ($rollbackFailures.Count -eq 0 -and $createdInstallDirectory -and
+                (Test-Path -LiteralPath $InstallRoot)) {
                 try {
                     if (@(Get-ChildItem -LiteralPath $InstallRoot -Force).Count -eq 0) {
                         Remove-Item -LiteralPath $InstallRoot -Force -ErrorAction Stop
                     }
-                } catch { }
+                } catch {
+                    [void]$rollbackFailures.Add('install_parent_rollback_failed')
+                }
             }
+        }
+        if ($rollbackFailures.Count -gt 0) {
+            $causeCode = if (
+                $caughtError.Exception.Data.Contains('InstallerCode')
+            ) {
+                [string]$caughtError.Exception.Data['InstallerCode']
+            } else {
+                'unexpected_installer_failure'
+            }
+            $rollbackError = [InvalidOperationException]::new(
+                'Installation rollback did not complete; residue remains and requires explicit recovery.'
+            )
+            $rollbackError.Data['InstallerCode'] = 'rollback_incomplete'
+            $rollbackError.Data['InstallerExitCode'] = 3
+            $rollbackError.Data['InstallerRollbackFailures'] =
+                $rollbackFailures.ToArray()
+            $rollbackError.Data['InstallerCauseCode'] = $causeCode
+            throw $rollbackError
         }
         throw
     }
@@ -777,19 +900,53 @@ function Complete-InstallTransaction {
     if (-not [string]::IsNullOrWhiteSpace([string]$newState.previous_release)) {
         $keep += [string]$newState.previous_release
     }
-    foreach ($child in @(Get-ChildItem -LiteralPath $releasesRoot -Directory -Force)) {
-        if ($child.Name -notin $keep -and
-            $child.Name -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
-            try {
-                Remove-InstallerOwnedTree -Root $child.FullName -Code 'old_release_cleanup_failed' |
-                    Out-Null
-            } catch { }
+    $trustedOldReleases = [Collections.Generic.List[object]]::new()
+    if ($null -ne $PreviousState) {
+        foreach ($oldRelease in @($PreviousState.releases)) {
+            if ([string]$oldRelease.id -notin $keep) {
+                $trustedOldReleases.Add($oldRelease)
+            }
         }
     }
+    $releaseCleanup = [ordered]@{
+        removed_recorded_releases = 0
+        preserved_unverified_releases = 0
+        preserved_untracked_entries = 0
+        issues = @()
+    }
+    $cleanupIssues = [Collections.Generic.List[string]]::new()
+    foreach ($child in @(Get-ChildItem -LiteralPath $releasesRoot -Force)) {
+        if ($child.Name -in $keep) { continue }
+        $trusted = @($trustedOldReleases | Where-Object {
+            [string]$_.id -ceq $child.Name
+        }) | Select-Object -First 1
+        if ($null -eq $trusted) {
+            $releaseCleanup.preserved_untracked_entries++
+            continue
+        }
+        try {
+            if (-not $child.PSIsContainer) {
+                Stop-Installer 'recorded_release_untrusted' `
+                    'A recorded release path is no longer a directory.' 3
+            }
+            Assert-RecordedReleaseIntegrity -InstallRoot $InstallRoot `
+                -State $PreviousState -Release $trusted
+            Remove-InstallerOwnedTree -Root $child.FullName `
+                -Code 'recorded_release_cleanup_failed' | Out-Null
+            $releaseCleanup.removed_recorded_releases++
+        } catch {
+            $releaseCleanup.preserved_unverified_releases++
+            if ('recorded_release_untrusted' -notin $cleanupIssues) {
+                $cleanupIssues.Add('recorded_release_untrusted')
+            }
+        }
+    }
+    $releaseCleanup.issues = $cleanupIssues.ToArray()
     return [pscustomobject]@{
         State = $newState
         ReleaseId = $releaseId
         PreviousRelease = $previousRelease
+        ReleaseCleanup = $releaseCleanup
     }
 }
 
@@ -904,9 +1061,31 @@ function Invoke-Setup {
         Stop-Installer 'invalid_synthetic_option' `
             'Synthetic failure injection is only permitted with SyntheticFixture.' 2
     }
+    if (-not $SyntheticFixture -and
+        -not [string]::IsNullOrWhiteSpace($SyntheticRoot)) {
+        Stop-Installer 'invalid_synthetic_option' `
+            'SyntheticRoot is only permitted with SyntheticFixture.' 2
+    }
+    $resolvedSyntheticRoot = $null
+    if ($SyntheticFixture) {
+        if ([string]::IsNullOrWhiteSpace($SyntheticRoot)) {
+            Stop-Installer 'synthetic_root_required' `
+                'SyntheticFixture requires an existing unique SyntheticRoot under the system temporary directory.' 2
+        }
+        $resolvedSyntheticRoot = Assert-InstallerSyntheticRoot -Root $SyntheticRoot
+        if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
+            $candidateOutput = [IO.Path]::GetFullPath($OutputPath)
+            Assert-InstallerPathWithinSyntheticRoot -Path $candidateOutput `
+                -SyntheticRoot $resolvedSyntheticRoot -Label 'OutputPath'
+        }
+    }
     $installRoot = Resolve-InstallerAbsolutePath -Path $InstallDirectory `
         -Label 'InstallDirectory'
     Assert-ProtectedInstallerPath -Path $installRoot -Label 'InstallDirectory'
+    if ($SyntheticFixture) {
+        Assert-InstallerPathWithinSyntheticRoot -Path $installRoot `
+            -SyntheticRoot $resolvedSyntheticRoot -Label 'InstallDirectory'
+    }
     if ($Mode -in @('Install', 'Upgrade', 'Uninstall') -and
         [string]::IsNullOrWhiteSpace($DataDirectory)) {
         Stop-Installer 'data_directory_required' `
@@ -920,6 +1099,10 @@ function Invoke-Setup {
     if (-not [string]::IsNullOrWhiteSpace($dataRoot)) {
         Assert-ProtectedInstallerPath -Path $dataRoot -Label 'DataDirectory'
         Assert-DisjointInstallerPaths -First $installRoot -Second $dataRoot
+        if ($SyntheticFixture) {
+            Assert-InstallerPathWithinSyntheticRoot -Path $dataRoot `
+                -SyntheticRoot $resolvedSyntheticRoot -Label 'DataDirectory'
+        }
     }
 
     if ($Mode -ceq 'Uninstall') {
@@ -954,8 +1137,7 @@ function Invoke-Setup {
     $bundle = Read-AndValidateBundle -Root $PSScriptRoot
     $metadata = $bundle.Metadata
     [void](Verify-BundlePackage -Bundle $bundle)
-    $webview = Get-WebView2Prerequisite -Metadata $metadata `
-        -Synthetic ([bool]$SyntheticFixture) -Override $WebView2VersionOverride
+    $webview = Get-WebView2Prerequisite -Metadata $metadata
     Initialize-InstallPlan -ModeName $Mode -InstallRoot $installRoot -DataRoot $dataRoot
     $result = New-BaseResult -Status 'inspected' -Metadata $metadata
     $result['webview2_prerequisite'] = $webview
@@ -992,6 +1174,7 @@ function Invoke-Setup {
     } else {
         [string]$transaction.PreviousRelease
     }
+    $result['release_cleanup'] = $transaction.ReleaseCleanup
     return [pscustomobject]@{ Result = $result; ExitCode = 0 }
 }
 
@@ -1030,6 +1213,15 @@ try {
             'Installer execution and synthetic fixtures do not establish clean Windows 11 acceptance.'
             'The installer never grants recording consent.'
         )
+    }
+    if ($_.Exception.Data.Contains('InstallerRollbackFailures')) {
+        $result['rollback_failures'] = @(
+            $_.Exception.Data['InstallerRollbackFailures']
+        )
+    }
+    if ($_.Exception.Data.Contains('InstallerCauseCode')) {
+        $result['rollback_cause_code'] =
+            [string]$_.Exception.Data['InstallerCauseCode']
     }
 }
 

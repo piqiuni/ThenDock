@@ -8,6 +8,7 @@ param(
     [string]$ExpectedPlatform = '',
     [Parameter(Mandatory)][string]$OutputDirectory,
     [switch]$SyntheticFixture,
+    [string]$SyntheticRoot = '',
     [string]$VerifierPath = ''
 )
 
@@ -237,6 +238,19 @@ try {
         Stop-Installer 'invalid_synthetic_option' `
             'VerifierPath override is only allowed with SyntheticFixture.' 2
     }
+    if (-not $SyntheticFixture -and
+        -not [string]::IsNullOrWhiteSpace($SyntheticRoot)) {
+        Stop-Installer 'invalid_synthetic_option' `
+            'SyntheticRoot is only allowed with SyntheticFixture.' 2
+    }
+    $resolvedSyntheticRoot = $null
+    if ($SyntheticFixture) {
+        if ([string]::IsNullOrWhiteSpace($SyntheticRoot)) {
+            Stop-Installer 'synthetic_root_required' `
+                'SyntheticFixture requires a unique run-owned SyntheticRoot.' 2
+        }
+        $resolvedSyntheticRoot = Assert-InstallerSyntheticRoot -Root $SyntheticRoot
+    }
     $zipPath = Resolve-InstallerAbsolutePath -Path $PackageZipPath `
         -Label 'PackageZipPath' -AllowExistingFile -MustExist
     if ([IO.Path]::GetExtension($zipPath) -ine '.zip') {
@@ -251,6 +265,16 @@ try {
     }
     $outputRoot = Resolve-InstallerAbsolutePath -Path $OutputDirectory `
         -Label 'OutputDirectory'
+    if ($SyntheticFixture) {
+        foreach ($syntheticPath in @(
+            @($zipPath, 'PackageZipPath'),
+            @($checksumPath, 'PackageChecksumPath'),
+            @($outputRoot, 'OutputDirectory')
+        )) {
+            Assert-InstallerPathWithinSyntheticRoot -Path $syntheticPath[0] `
+                -SyntheticRoot $resolvedSyntheticRoot -Label $syntheticPath[1]
+        }
+    }
     $packageName = [IO.Path]::GetFileNameWithoutExtension($zipPath)
     if ($packageName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
         Stop-Installer 'archive_name_invalid' 'Candidate package name is unsafe.' 2
@@ -266,6 +290,10 @@ try {
             -Label 'VerifierPath' -AllowExistingFile -MustExist
     } else {
         Join-Path $PSScriptRoot 'verify-windows-beta-package.ps1'
+    }
+    if ($SyntheticFixture) {
+        Assert-InstallerPathWithinSyntheticRoot -Path $verifier `
+            -SyntheticRoot $resolvedSyntheticRoot -Label 'VerifierPath'
     }
     $verifierArguments = @(
         '-ZipPath', $zipPath,

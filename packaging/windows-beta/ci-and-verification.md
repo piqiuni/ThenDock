@@ -18,7 +18,7 @@
 8. `pwsh -NoProfile -File scripts/build-windows-beta.ps1`
 9. 对生成的 zip 运行 `scripts/verify-windows-beta-package.ps1`
 10. 运行 `scripts/test-windows-beta-package-verifier.ps1 -PackageZipPath <真实生成包>`
-11. 运行 `scripts/test-windows-installer.ps1 -PackageZipPath <真实生成包> -ExpectedGitCommit <当前提交>`：先验证安装器包构建、清单、路径、升级失败与卸载选择的合成夹具，再用真实包 verifier 构建安装器并做无安装的只读检查。
+11. 运行 `scripts/test-windows-installer.ps1 -PackageZipPath <真实生成包> -ExpectedGitCommit <当前提交>`：先验证安装器包构建、清单、路径、升级历史/配置/所有权不变量、回滚清理失败与卸载选择的合成夹具，再用真实包 verifier 构建安装器并做无安装的只读检查。合成模式也执行真实 Windows 11/WebView2 前置检查，且全部目标位于唯一 run-owned 临时根。
 
 工作流固定 Node 22，并让验证入口从 `tests/e2e/package-lock.json` 安装
 `playwright-core@1.56.1`。该开发依赖位于忽略目录，不进入发布包。第 4 步运行

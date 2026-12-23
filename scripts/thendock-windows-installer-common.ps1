@@ -210,6 +210,79 @@ function Assert-DisjointInstallerPaths {
     }
 }
 
+function Assert-InstallerSyntheticRoot {
+    param([Parameter(Mandatory)][string]$Root)
+    $full = Resolve-InstallerAbsolutePath -Path $Root -Label 'SyntheticRoot' -MustExist
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) {
+        Stop-Installer 'invalid_synthetic_root' 'SyntheticRoot must name a directory.' 2
+    }
+    $tempBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    if (-not (Test-InstallerPathWithin -Child $full -Parent $tempBase)) {
+        Stop-Installer 'invalid_synthetic_root' 'SyntheticRoot must be below the system temporary directory.' 2
+    }
+    $leaf = [IO.Path]::GetFileName($full)
+    if ($leaf -cnotmatch '^ThenDock-synthetic-[0-9a-f]{32}$') {
+        Stop-Installer 'invalid_synthetic_root' `
+            'SyntheticRoot must use a unique ThenDock-synthetic-<32-hex> directory name.' 2
+    }
+    Assert-InstallerPathHasNoReparsePoint -Path $full -Code 'invalid_synthetic_root'
+    return $full
+}
+
+function Assert-InstallerPathWithinSyntheticRoot {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$SyntheticRoot,
+        [Parameter(Mandatory)][string]$Label
+    )
+    $full = [IO.Path]::GetFullPath($Path)
+    if (-not (Test-InstallerPathWithin -Child $full -Parent $SyntheticRoot)) {
+        Stop-Installer 'synthetic_path_outside_root' `
+            "$Label must be strictly inside SyntheticRoot." 2
+    }
+}
+
+function New-InstallerWebView2Prerequisite {
+    param(
+        [AllowEmptyString()][string]$RuntimeVersion,
+        [Parameter(Mandatory)][string]$Architecture,
+        [AllowEmptyString()][string]$Guidance
+    )
+    if ($Architecture -cnotin @('windows-x64', 'windows-arm64')) {
+        Stop-Installer 'invalid_architecture' 'Architecture must identify a supported Windows platform.' 2
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RuntimeVersion)) {
+        $parsed = $null
+        if (-not [version]::TryParse($RuntimeVersion, [ref]$parsed) -or
+            ($parsed.Major -le 0 -and $parsed.Minor -le 0 -and
+                $parsed.Build -le 0 -and $parsed.Revision -le 0)) {
+            Stop-Installer 'webview2_version_invalid' `
+                'Detected WebView2 runtime version is invalid.' 2
+        }
+        $RuntimeVersion = $parsed.ToString()
+    }
+    return [ordered]@{
+        status = if ([string]::IsNullOrWhiteSpace($RuntimeVersion)) {
+            'missing'
+        } else {
+            'present'
+        }
+        runtime = 'Microsoft Edge WebView2 Evergreen Runtime'
+        detected_version = if ([string]::IsNullOrWhiteSpace($RuntimeVersion)) {
+            $null
+        } else {
+            $RuntimeVersion
+        }
+        required_architecture = $Architecture
+        guidance = if ([string]::IsNullOrWhiteSpace($RuntimeVersion)) {
+            $Guidance
+        } else {
+            ''
+        }
+        installer_installs_prerequisite = $false
+    }
+}
+
 function Assert-SafeRelativePackagePath {
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string]$RelativePath,

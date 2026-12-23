@@ -44,8 +44,10 @@ Installer delivery tooling is buildable through
 `scripts/build-windows-installer.ps1`. `scripts/thendock-windows-setup.ps1`
 defaults to a read-only plan and requires `-Apply` for install, upgrade or
 uninstall. Its isolated synthetic suite covers manifest/path rejection,
-missing WebView2 guidance, upgrade rollback, data preservation and explicit
-deletion. The real clean-machine result is still `BLOCKED` until an authorized
+WebView2 prerequisite behavior, upgrade data ownership/history/configuration
+invariants, rollback-failure reporting, recorded-only release cleanup, data
+preservation and explicit deletion. Synthetic runs also enforce the Windows 11
+and WebView2 checks and a unique run-owned temporary root. The real clean-machine result is still `BLOCKED` until an authorized
 dedicated run executes the installer, captures all stage evidence and
 completes the manual attestation. The installer artifact or synthetic suite is
 not a clean-machine PASS.

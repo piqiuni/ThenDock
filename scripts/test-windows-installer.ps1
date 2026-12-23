@@ -15,7 +15,7 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $builderScript = Join-Path $PSScriptRoot 'build-windows-installer.ps1'
 $tempBase = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $tempRoot = Join-Path $tempBase (
-    '.thendock-installer-test-' + [guid]::NewGuid().ToString('N')
+    'ThenDock-synthetic-' + [guid]::NewGuid().ToString('N')
 )
 $testsRun = 0
 
@@ -287,6 +287,7 @@ function Invoke-Builder {
         '-ExpectedPlatform', 'windows-x64',
         '-OutputDirectory', $Output,
         '-SyntheticFixture',
+        '-SyntheticRoot', $tempRoot,
         '-VerifierPath', $Verifier
     )
 }
@@ -300,9 +301,14 @@ function Expand-InstallerBundle {
 
 function Invoke-Setup {
     param([string]$BundleRoot, [string[]]$Arguments)
+    $effective = @($Arguments)
+    if ($effective -contains '-SyntheticFixture' -and
+        $effective -notcontains '-SyntheticRoot') {
+        $effective += @('-SyntheticRoot', $tempRoot)
+    }
     return Invoke-ProcessResult `
         -ScriptPath (Join-Path $BundleRoot 'ThenDock-Setup.ps1') `
-        -Arguments $Arguments
+        -Arguments $effective
 }
 
 function Get-FileDigest {
@@ -317,7 +323,7 @@ function Remove-TestRoot {
         [IO.Path]::DirectorySeparatorChar
     $leaf = [IO.Path]::GetFileName($full)
     if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
-        $leaf -notmatch '^\.thendock-installer-test-[0-9a-f]{32}$') {
+        $leaf -notmatch '^ThenDock-synthetic-[0-9a-f]{32}$') {
         return
     }
     $item = Get-Item -LiteralPath $full -Force
@@ -351,6 +357,17 @@ try {
         'installer bundle is deterministic'
     $testsRun++
 
+    $outsideBuilderOutput = Join-Path $tempBase (
+        'ThenDock-installer-outside-' + [guid]::NewGuid().ToString('N')
+    )
+    $outsideBuild = Invoke-Builder -Candidate $candidateA `
+        -Output $outsideBuilderOutput -Verifier $verifier
+    Assert-Test ($outsideBuild.ExitCode -eq 2 -and
+        $outsideBuild.Json.error_code -ceq 'synthetic_path_outside_root' -and
+        -not (Test-Path -LiteralPath $outsideBuilderOutput)) `
+        'synthetic builder rejects output outside its run-owned root'
+    $testsRun++
+
     $bundleA = Expand-InstallerBundle -Archive $build1.Json.archive `
         -InstallerName $build1.Json.installer_name `
         -Destination (Join-Path $tempRoot 'extract-a')
@@ -359,6 +376,11 @@ try {
     Assert-Test (Test-Path -LiteralPath `
         (Join-Path $bundleA "package/$($candidateA.Name).zip")) `
         'installer bundle keeps the verified portable package unchanged'
+    $setupSource = [IO.File]::ReadAllText((Join-Path $bundleA 'ThenDock-Setup.ps1'))
+    Assert-Test (-not $setupSource.Contains('WebView2VersionOverride') -and
+        $setupSource.Contains('osBuild -lt 22000') -and
+        $setupSource.Contains('Get-InstalledWebView2RuntimeVersion')) `
+        'synthetic fixtures cannot override Windows 11 or WebView2 prerequisite checks'
     $testsRun++
 
     $buildB = Invoke-Builder -Candidate $candidateB `
@@ -373,23 +395,46 @@ try {
     $baseArgs = @(
         '-InstallDirectory', $installRoot,
         '-DataDirectory', $dataRoot,
-        '-SyntheticFixture',
-        '-WebView2VersionOverride', '120.0.0.0'
+        '-SyntheticFixture'
     )
 
-    $missingWebView = Invoke-Setup -BundleRoot $bundleA -Arguments @(
-        '-Mode', 'Install', '-InstallDirectory', $installRoot,
-        '-DataDirectory', $dataRoot, '-SyntheticFixture',
-        '-WebView2VersionOverride', 'missing'
+    $missingWebView = New-InstallerWebView2Prerequisite `
+        -RuntimeVersion '' -Architecture 'windows-x64' `
+        -Guidance 'Install Microsoft Edge WebView2 Evergreen Runtime, then rerun.'
+    Assert-Test ($missingWebView.status -ceq 'missing' -and
+        $missingWebView.guidance -like '*WebView2*' -and
+        $missingWebView.installer_installs_prerequisite -eq $false) `
+        'missing WebView2 has an explicit prerequisite result'
+    $testsRun++
+
+    $missingRoot = Invoke-ProcessResult `
+        -ScriptPath (Join-Path $bundleA 'ThenDock-Setup.ps1') `
+        -Arguments @(
+            '-Mode', 'Install', '-InstallDirectory',
+            (Join-Path $tempRoot 'missing-root-app'),
+            '-DataDirectory', (Join-Path $tempRoot 'missing-root-data'),
+            '-SyntheticFixture'
+        )
+    Assert-Test ($missingRoot.ExitCode -eq 2 -and
+        $missingRoot.Json.error_code -ceq 'synthetic_root_required') `
+        'synthetic fixture requires an explicit run-owned root'
+    $testsRun++
+
+    $outsideSyntheticBase = Join-Path $tempBase (
+        'ThenDock-synthetic-' + [guid]::NewGuid().ToString('N')
     )
-    Assert-Test ($missingWebView.ExitCode -eq 4 -and
-        $missingWebView.Json.status -ceq 'blocked' -and
-        $missingWebView.Json.error_code -ceq 'blocked_webview2_runtime_missing' -and
-        $missingWebView.Json.error -like '*WebView2*') `
-        'missing WebView2 is blocked with explicit guidance'
-    Assert-Test (-not (Test-Path -LiteralPath $installRoot) -and
-        -not (Test-Path -LiteralPath $dataRoot)) `
-        'blocked prerequisite check has no install side effects'
+    $outsideSynthetic = Join-Path $outsideSyntheticBase 'app'
+    $outsideResult = Invoke-Setup -BundleRoot $bundleA -Arguments @(
+        '-Mode', 'Install', '-InstallDirectory', $outsideSynthetic,
+        '-DataDirectory', (Join-Path $outsideSyntheticBase 'data'),
+        '-SyntheticFixture',
+        '-SyntheticRoot', $tempRoot
+    )
+    Assert-Test ($outsideResult.ExitCode -eq 2 -and
+        $outsideResult.Json.error_code -ceq 'synthetic_path_outside_root') `
+        'synthetic fixture rejects paths outside its run-owned root'
+    Assert-Test (-not (Test-Path -LiteralPath $outsideSynthetic)) `
+        'rejected synthetic root creates no target path'
     $testsRun++
 
     $plan = Invoke-Setup -BundleRoot $bundleA -Arguments (
@@ -410,7 +455,7 @@ try {
     $inspectOnly = Invoke-Setup -BundleRoot $bundleA -Arguments @(
         '-Mode', 'Inspect',
         '-InstallDirectory', (Join-Path $tempRoot 'inspect-without-data'),
-        '-SyntheticFixture', '-WebView2VersionOverride', '120.0.0.0'
+        '-SyntheticFixture'
     )
     Assert-Test ($inspectOnly.ExitCode -eq 0 -and
         $inspectOnly.Json.status -ceq 'inspected' -and
@@ -423,7 +468,6 @@ try {
     $freshFailure = Invoke-Setup -BundleRoot $bundleA -Arguments @(
         '-Mode', 'Install', '-InstallDirectory', $failedFreshInstall,
         '-DataDirectory', $failedFreshData, '-Apply', '-SyntheticFixture',
-        '-WebView2VersionOverride', '120.0.0.0',
         '-SyntheticFailurePoint', 'BeforeStateCommit'
     )
     Assert-Test ($freshFailure.ExitCode -eq 3 -and
@@ -439,8 +483,7 @@ try {
     $relatedBlocked = Invoke-Setup -BundleRoot $bundleA -Arguments @(
         '-Mode', 'Install', '-InstallDirectory', $unrelatedRoot,
         '-DataDirectory', (Join-Path $tempRoot 'unrelated-data'),
-        '-Apply', '-SyntheticFixture',
-        '-WebView2VersionOverride', '120.0.0.0'
+        '-Apply', '-SyntheticFixture'
     )
     Assert-Test ($relatedBlocked.ExitCode -eq 3 -and
         $relatedBlocked.Json.error_code -ceq 'unrelated_install_directory' -and
@@ -466,27 +509,94 @@ try {
         'active release contains the packaged executable'
     $testsRun++
 
-    Write-FixtureText -Root $dataRoot -Relative 'context.sqlite3' -Text 'encrypted synthetic history'
-    Write-FixtureText -Root $dataRoot -Relative 'module-config.bin' -Text 'encrypted synthetic config'
+    $markerPath = Join-Path $dataRoot '.thendock-installation-data.json'
+    $markerBefore = Get-FileDigest -Path $markerPath
+    $stateBeforeInvariant = Get-FileDigest -Path $statePath
+    $releaseBId = "$($candidateB.Version)-$($buildB.Json.package_sha256.Substring(0, 12))"
+    $releaseBPath = Join-Path $installRoot "releases/$releaseBId"
+
+    $missingHistory = Invoke-Setup -BundleRoot $bundleB -Arguments @(
+        '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
+        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture'
+    )
+    Assert-Test ($missingHistory.ExitCode -eq 3 -and
+        $missingHistory.Json.error_code -ceq 'upgrade_history_missing' -and
+        (Get-FileDigest -Path $statePath) -ceq $stateBeforeInvariant -and
+        (Get-FileDigest -Path $markerPath) -ceq $markerBefore -and
+        -not (Test-Path -LiteralPath $releaseBPath)) `
+        'upgrade fails without mutation when encrypted history is missing'
+    $testsRun++
+
+    Write-FixtureText -Root $dataRoot -Relative 'context.sqlite3' `
+        -Text 'encrypted synthetic history'
+    $missingConfiguration = Invoke-Setup -BundleRoot $bundleB -Arguments @(
+        '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
+        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture'
+    )
+    Assert-Test ($missingConfiguration.ExitCode -eq 3 -and
+        $missingConfiguration.Json.error_code -ceq 'upgrade_configuration_missing' -and
+        (Get-FileDigest -Path $statePath) -ceq $stateBeforeInvariant -and
+        -not (Test-Path -LiteralPath $releaseBPath)) `
+        'upgrade fails without mutation when encrypted configuration is missing'
+    $testsRun++
+
+    $configRelative = 'policy/73656e7369746976652d6d6f64756c652d636f6e666967.tdj'
+    Write-FixtureText -Root $dataRoot -Relative $configRelative `
+        -Text 'encrypted synthetic configuration'
     $historyHash = Get-FileDigest -Path (Join-Path $dataRoot 'context.sqlite3')
-    $configHash = Get-FileDigest -Path (Join-Path $dataRoot 'module-config.bin')
+    $configHash = Get-FileDigest -Path (Join-Path $dataRoot $configRelative)
+
+    $markerBytes = [IO.File]::ReadAllBytes($markerPath)
+    Remove-Item -LiteralPath $markerPath -Force
+    $missingMarker = Invoke-Setup -BundleRoot $bundleB -Arguments @(
+        '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
+        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture'
+    )
+    Assert-Test ($missingMarker.ExitCode -eq 3 -and
+        $missingMarker.Json.error_code -ceq 'upgrade_data_marker_missing' -and
+        -not (Test-Path -LiteralPath $markerPath)) `
+        'upgrade refuses a missing ownership marker without recreating it'
+    [IO.File]::WriteAllBytes($markerPath, $markerBytes)
+    $testsRun++
+
+    $markerObject = (
+        [IO.File]::ReadAllText($markerPath) | ConvertFrom-Json
+    )
+    $markerObject.installation_id = '00000000000000000000000000000000'
+    [IO.File]::WriteAllText(
+        $markerPath,
+        (($markerObject | ConvertTo-Json -Depth 8) + "`n"),
+        [Text.UTF8Encoding]::new($false)
+    )
+    $mismatchedMarker = Invoke-Setup -BundleRoot $bundleB -Arguments @(
+        '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
+        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture'
+    )
+    Assert-Test ($mismatchedMarker.ExitCode -eq 3 -and
+        $mismatchedMarker.Json.error_code -ceq 'data_marker_installation_mismatch' -and
+        (Get-FileDigest -Path $statePath) -ceq $stateBeforeInvariant -and
+        -not (Test-Path -LiteralPath $releaseBPath)) `
+        'upgrade refuses a marker owned by another installation'
+    [IO.File]::WriteAllBytes($markerPath, $markerBytes)
+    $testsRun++
 
     $wrongData = Join-Path $tempRoot 'wrong-upgrade-data'
     $wrongUpgrade = Invoke-Setup -BundleRoot $bundleB -Arguments @(
         '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
-        '-DataDirectory', $wrongData, '-Apply', '-SyntheticFixture',
-        '-WebView2VersionOverride', '120.0.0.0'
+        '-DataDirectory', $wrongData, '-Apply', '-SyntheticFixture'
     )
     Assert-Test ($wrongUpgrade.ExitCode -eq 3 -and
         $wrongUpgrade.Json.error_code -ceq 'data_directory_mismatch') `
         'upgrade rejects a different data directory'
     $testsRun++
 
+    $untrackedRelease = Join-Path $installRoot 'releases/0.0.0-aaaaaaaaaaaa'
+    Write-FixtureText -Root $untrackedRelease -Relative 'unrelated.txt' `
+        -Text 'must remain outside installer ownership'
     $stateBeforeFailure = Get-FileDigest -Path $statePath
     $failedUpgrade = Invoke-Setup -BundleRoot $bundleB -Arguments @(
         '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
         '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture',
-        '-WebView2VersionOverride', '120.0.0.0',
         '-SyntheticFailurePoint', 'BeforeStateCommit'
     )
     Assert-Test ($failedUpgrade.ExitCode -eq 3 -and
@@ -495,27 +605,72 @@ try {
     Assert-Test ((Get-FileDigest -Path $statePath) -ceq $stateBeforeFailure) `
         'failed upgrade leaves installation state byte-identical'
     Assert-Test ((Get-FileDigest -Path (Join-Path $dataRoot 'context.sqlite3')) -ceq
-        $historyHash -and (Get-FileDigest -Path (Join-Path $dataRoot 'module-config.bin')) -ceq
+        $historyHash -and (Get-FileDigest -Path (Join-Path $dataRoot $configRelative)) -ceq
         $configHash) 'failed upgrade never changes encrypted synthetic data or config'
-    Assert-Test (-not (Test-Path -LiteralPath (Join-Path $installRoot (
-        "releases/$($candidateB.Version)-$($buildB.Json.package_sha256.Substring(0, 12))"
-    )))) 'failed upgrade rolls back its staged release'
+    Assert-Test (-not (Test-Path -LiteralPath $releaseBPath)) `
+        'failed upgrade rolls back its staged release'
     $testsRun++
 
     $upgrade = Invoke-Setup -BundleRoot $bundleB -Arguments @(
         '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
-        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture',
-        '-WebView2VersionOverride', '120.0.0.0'
+        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture'
     )
     Assert-Test ($upgrade.ExitCode -eq 0 -and $upgrade.Json.status -ceq 'applied' -and
         $upgrade.Json.previous_release -eq $state1.active_release) `
         'upgrade activates the new release and records the rollback release'
     Assert-Test ((Get-FileDigest -Path (Join-Path $dataRoot 'context.sqlite3')) -ceq
-        $historyHash -and (Get-FileDigest -Path (Join-Path $dataRoot 'module-config.bin')) -ceq
+        $historyHash -and (Get-FileDigest -Path (Join-Path $dataRoot $configRelative)) -ceq
         $configHash) 'successful upgrade preserves encrypted history and configuration'
     Assert-Test (Test-Path -LiteralPath (Join-Path $installRoot (
         "releases/$($state1.active_release)"
     ))) 'successful upgrade retains the previous active release for recovery'
+    Assert-Test ((Get-Content -LiteralPath (Join-Path $untrackedRelease 'unrelated.txt') -Raw) -eq
+        'must remain outside installer ownership' -and
+        $upgrade.Json.release_cleanup.preserved_untracked_entries -ge 1) `
+        'upgrade preserves untracked release-like directories'
+    $testsRun++
+
+    $buildC = Invoke-Builder -Candidate $candidateC `
+        -Output (Join-Path $tempRoot 'bundle-c') -Verifier $verifier
+    Assert-Test ($buildC.ExitCode -eq 0) 'third candidate bundle builds'
+    $bundleC = Expand-InstallerBundle -Archive $buildC.Json.archive `
+        -InstallerName $buildC.Json.installer_name `
+        -Destination (Join-Path $tempRoot 'extract-c')
+    $releaseCId = "$($candidateC.Version)-$($buildC.Json.package_sha256.Substring(0, 12))"
+    $releaseCPath = Join-Path $installRoot "releases/$releaseCId"
+    $stateBeforeRollbackFailure = Get-FileDigest -Path $statePath
+
+    $rollbackFailure = Invoke-Setup -BundleRoot $bundleC -Arguments @(
+        '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
+        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture',
+        '-SyntheticFailurePoint', 'BeforeStateCommitAndRollbackFailure'
+    )
+    Assert-Test ($rollbackFailure.ExitCode -eq 3 -and
+        $rollbackFailure.Json.error_code -ceq 'rollback_incomplete' -and
+        $rollbackFailure.Json.rollback_cause_code -ceq
+            'synthetic_failure_before_state_commit' -and
+        'synthetic_rollback_failure' -in @($rollbackFailure.Json.rollback_failures)) `
+        'rollback cleanup failure is reported as explicit non-success'
+    Assert-Test ((Get-FileDigest -Path $statePath) -ceq
+        $stateBeforeRollbackFailure -and (Test-Path -LiteralPath $releaseCPath) -and
+        (Test-Path -LiteralPath (Join-Path $installRoot '.thendock-install-transaction.json'))) `
+        'incomplete rollback leaves recoverable residue without switching state'
+    $testsRun++
+
+    $upgradeC = Invoke-Setup -BundleRoot $bundleC -Arguments @(
+        '-Mode', 'Upgrade', '-InstallDirectory', $installRoot,
+        '-DataDirectory', $dataRoot, '-Apply', '-SyntheticFixture'
+    )
+    Assert-Test ($upgradeC.ExitCode -eq 0 -and
+        $upgradeC.Json.previous_release -ceq $releaseBId -and
+        $upgradeC.Json.release_cleanup.removed_recorded_releases -eq 1 -and
+        $upgradeC.Json.release_cleanup.preserved_untracked_entries -ge 1) `
+        'upgrade resumes after rollback residue and cleans only recorded old releases'
+    Assert-Test (-not (Test-Path -LiteralPath $release1) -and
+        (Test-Path -LiteralPath $releaseBPath) -and
+        (Test-Path -LiteralPath $releaseCPath) -and
+        (Test-Path -LiteralPath (Join-Path $untrackedRelease 'unrelated.txt'))) `
+        'release cleanup removes trusted old release but preserves previous and untracked entries'
     $testsRun++
 
     $corruptBundle = Join-Path $tempRoot 'corrupt-bundle'
@@ -666,8 +821,7 @@ try {
     $purgeData = Join-Path $tempRoot 'purge-data'
     $purgeInstallResult = Invoke-Setup -BundleRoot $bundleA -Arguments @(
         '-Mode', 'Install', '-InstallDirectory', $purgeInstall,
-        '-DataDirectory', $purgeData, '-Apply', '-SyntheticFixture',
-        '-WebView2VersionOverride', '120.0.0.0'
+        '-DataDirectory', $purgeData, '-Apply', '-SyntheticFixture'
     )
     Assert-Test ($purgeInstallResult.ExitCode -eq 0) 'separate install for purge test'
     Write-FixtureText -Root $purgeData -Relative 'synthetic-secret.bin' -Text 'synthetic only'
@@ -720,7 +874,7 @@ try {
         $realInstall = Join-Path $tempRoot 'real-package-plan-install'
         $realInspect = Invoke-Setup -BundleRoot $realBundle -Arguments @(
             '-Mode', 'Inspect', '-InstallDirectory', $realInstall,
-            '-SyntheticFixture', '-WebView2VersionOverride', '120.0.0.0'
+            '-SyntheticFixture'
         )
         Assert-Test ($realInspect.ExitCode -eq 0 -and
             $realInspect.Json.status -ceq 'inspected' -and
@@ -737,6 +891,7 @@ try {
 } catch {
     Write-Output 'FAIL: synthetic Windows installer delivery checks'
     Write-Output ("error: " + $_.Exception.Message)
+    Write-Output ("line: " + $_.InvocationInfo.ScriptLineNumber)
     exit 1
 } finally {
     try { Remove-TestRoot } catch { }

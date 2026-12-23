@@ -25,7 +25,7 @@
 - `scripts/windows-beta-common.ps1`、`scripts/test-windows-beta-acceptance-harness.ps1`：共享写前校验与短时合成进程冒烟。
 - `scripts/verify-windows-beta-package.ps1`、`scripts/test-windows-beta-package-verifier.ps1`：包哈希/清单/构建元数据、隔离 `doctor` 冒烟及反例测试。
 - `scripts/build-windows-installer.ps1`、`scripts/thendock-windows-setup.ps1`、`scripts/thendock-windows-installer-common.ps1`：把已核验的 13 文件便携包包装成独立安装器介质，并提供默认只预览、显式 `-Apply` 才执行的安装、事务化升级与默认保留数据的卸载。安装器使用独立清单，不改变原包 verifier 契约。
-- `scripts/test-windows-installer.ps1`：用隔离合成夹具验证确定性构建、清单/路径负例、WebView2 缺失阻断、升级失败回滚、卸载数据选择和无关目录保护；传入真实候选 ZIP 时再由现有 verifier 走一次无安装的构建与只读检查。
+- `scripts/test-windows-installer.ps1`：在唯一 run-owned 临时根中用合成夹具验证确定性构建、清单/路径负例、真实 Windows 11/WebView2 前置检查、升级历史/配置/所有权不变量、回滚失败显式上报、受信旧版本清理、卸载数据选择和无关目录保护；传入真实候选 ZIP 时再由现有 verifier 走一次无安装的构建与只读检查。
 - `installer-delivery.md`：安装器包格式、安装/升级/卸载边界、合成证据和另行授权的干净 Windows 11 操作与读回清单。
 - `ci-and-verification.md`：GitHub Actions 自动范围、包验证检查和仍未覆盖的真实验收边界。
 
