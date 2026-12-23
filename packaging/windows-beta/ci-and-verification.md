@@ -1,6 +1,6 @@
 # Windows Beta CI 与包验证
 
-状态日期：2026-12-21
+状态日期：2026-12-23
 
 ## GitHub Actions 自动范围
 
@@ -21,9 +21,10 @@
 
 工作流固定 Node 22，并让验证入口从 `tests/e2e/package-lock.json` 安装
 `playwright-core@1.56.1`。该开发依赖位于忽略目录，不进入发布包。第 4 步运行
-CI 必测的 UTC 搜索与 `Asia/Shanghai` 本地日期/UTC 边界闭环；第 5 步同时启动
-两次正常搜索和一次模拟启动失败，使用本机 Edge、独立浏览器配置和
-`--no-runtime`，核对进程归属、报告、清理与缺必测项非零退出。
+manifest 的全部必测合成旅程：UTC 搜索与 `Asia/Shanghai` 本地日期/UTC 边界、
+时间轴与密集布局、证据缩放/删除、设置/E2E、隔离目录恢复、原生会话桥、
+模块/快捷搜索和恢复计划面板。第 5 步同时启动两次正常搜索和一次模拟启动失败，
+使用本机 Edge、独立浏览器配置和 `--no-runtime`，核对进程归属、报告、清理与缺必测项非零退出。
 第 6 步只验证模块测量脚本的语法、授权门禁和无副作用失败路径，不会切换真实模块或采集桌面；真实逐模块测量仍需另行授权。
 第 7 步只用临时目录中的合成测量/包记录验证五场景 8 小时候选门禁、预算/哈希/设备/模块负例、便携 ZIP 缺安装器阻塞和干净 Windows 11 证据聚合。输出只能是 `SYNTHETIC_PASS`，不会写入真实 8 小时或干净机成绩。
 
@@ -58,12 +59,13 @@ pwsh -NoProfile -File scripts/test-windows-beta-package-verifier.ps1 `
 
 ## 不等于 Beta 验收
 
-Windows runner 自动通过只证明：当前提交的格式、测试、Clippy、合成搜索与验证
-隔离负例、可复现打包接线、zip/清单完整性、构建元数据与临时目录 `doctor`
-冒烟可用。
+Windows runner 自动通过只证明：当前提交的格式、测试、Clippy、九条隔离合成 UI
+旅程与验证隔离负例、托盘/会话/模块/恢复权限的合成测试、可复现打包接线、
+zip/清单完整性、构建元数据与临时目录 `doctor` 冒烟可用。
 
-它不证明也不替代：真实显示与采集、真实第三方应用重开/定位、连续 8 小时
-办公、资源预算实测、安装器执行、干净 Windows 11 安装/升级迁移/卸载、用户数据处置或人工证据。`check-windows-beta-release.ps1` 与 `check-windows11-clean-release.ps1` 在缺少真实授权证据时分别保持 `BLOCKED`，不能被第 7 步合成自测替代。未在
+它不证明也不替代：真实 WebView2 窗口、跨应用 OS 全局热键、微软拼音候选窗、
+多屏 DPI、真实独显/WARP 与显存回落、真实显示与采集、真实第三方应用重开/定位、
+连续 8 小时办公、资源预算实测、安装器执行、干净 Windows 11 安装/升级迁移/卸载、用户数据处置或人工证据。`check-windows-beta-release.ps1` 与 `check-windows11-clean-release.ps1` 在缺少真实授权证据时分别保持 `BLOCKED`，不能被第 7 步合成自测替代。未在
 GitHub 实际触发的 workflow 也仍只是可运行配置；相关缺口继续按
 `capability-matrix.md` 与 `clean-windows11-acceptance-checklist.md` 保持“未实测
 （未达标）”。

@@ -44,6 +44,12 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
 
 2026-12-23 的本地与 CI 合成证据：
 
+- `PASS`：最终集成生产组装审计确认 native tray 只发现打包的
+  `thendock-ui.exe`，Open 与 `Ctrl+Alt+K` 复用唯一按需 UI 会话；旧浏览器仅由显式
+  `--diagnostic-browser` 启用，裸 `run/ui` 强制从 stdin 读取一次性会话。
+- `PASS`：受保护 API 覆盖时间轴、证据、授权、OCR、托盘、删除、恢复计划与模块/
+  资源操作；Bearer、Host、Origin、CSRF 和 CSP 拒绝矩阵以及真实 Edge 页面注入测试
+  通过。
 - `PASS`：`thendock-ui` session 单测、`thendock-ui-webview` 5 个单测、三 crate 严格
   Clippy、`thendock-ui` 全量测试。
 - `PASS`：`native-shell` 真实 Edge 页面回归（无 Playwright context HTTP 头）；验证
@@ -58,6 +64,11 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
 - `PASS`：`modules-quick-search` 合成 E2E、模块/资源面板依赖与 `fail_closed` 显式重置、
   独立快捷搜索页认证、中文/路径/标点结果、方向键选择、Enter 目标 IPC 与 Esc 关闭；
   Rust 测试覆盖生产托盘热键注册/注销与同一 UI 会话命令复用。
+- `PASS`：本地最终集成与 `Windows Beta CI` 均运行 fmt、workspace all-targets tests、
+  严格 Clippy、九条 `Mode CI` Edge 合成旅程、`test-verify`、模块生命周期门禁自测、
+  release-gates 合成自测、13 文件/5 可执行包构建与整包 verifier。`Mode CI` 报告为
+  `status=PASS`、`selected_features=9`、`missing_required_features=[]`、
+  `cleanup.status=PASS`、`scratch_removed=true`、`evidence_retained=true`。
 - `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
   原生关闭、主题栏、数据目录清理、跨应用全局热键或 20 次资源回落通过。
 

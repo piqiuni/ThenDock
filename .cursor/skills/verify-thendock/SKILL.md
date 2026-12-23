@@ -19,9 +19,12 @@ pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
 pwsh -NoProfile -File scripts/verify.ps1 -Mode Feature -Feature search
 ```
 
-`Quick` is the developer search subset, `CI` requires the manifest's search,
-`Asia/Shanghai` local-date and timeline-search coverage, and `Feature` chooses a
-single indexed journey. Missing required runners and failed steps exit nonzero.
+`Quick` is the developer search subset. `CI` runs every feature required by the
+manifest: search, `Asia/Shanghai` local-date, timeline-search,
+evidence-inspector, settings, settings-empty, the native-shell page bridge,
+modules-quick-search and restore-panel. `Feature` chooses one or more indexed
+journeys. Each run owns its encrypted temporary store, loopback port, isolated
+Edge profile and stopped runtime; missing runners and failed steps exit nonzero.
 The direct search wrapper uses the same shared harness:
 
 ```powershell
