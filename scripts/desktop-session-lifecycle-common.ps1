@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 Set-StrictMode -Version Latest
 
 $script:DesktopMemoryLimitMb = 200.0
@@ -121,6 +121,9 @@ public static class ThenDockDesktopLifecycleNative
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hwnd);
 
     [DllImport("user32.dll")]
     private static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
@@ -377,6 +380,17 @@ public static class ThenDockDesktopLifecycleNative
         uint processId;
         GetWindowThreadProcessId(foreground, out processId);
         return unchecked((int)processId);
+    }
+
+    public static long GetForegroundWindowHandle()
+    {
+        return GetForegroundWindow().ToInt64();
+    }
+
+    public static bool RestoreForegroundWindow(long handle)
+    {
+        if (handle == 0) { return false; }
+        return SetForegroundWindow(new IntPtr(handle));
     }
 }
 '@

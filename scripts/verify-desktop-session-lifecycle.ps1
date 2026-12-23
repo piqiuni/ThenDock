@@ -174,6 +174,7 @@ function Wait-TrayWindow {
         [Parameter(Mandatory)][Diagnostics.Process]$Process,
         [Parameter(Mandatory)][int]$TimeoutSeconds
     )
+    Initialize-ThenDockDesktopLifecycleNative
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     do {
         if ($Process.HasExited) { return [long]0 }
@@ -195,6 +196,7 @@ function Wait-ProcessExitBounded {
 
 function Close-ObservedUi {
     param([Parameter(Mandatory)]$Observation)
+    Initialize-ThenDockDesktopLifecycleNative
     $posted = 0
     foreach ($handle in @(
         @($Observation.MainHandles) + @($Observation.QuickHandles)
@@ -375,24 +377,27 @@ $harnessCleanup = [ordered]@{
     cleanup_identity_mismatches_rejected = 0
 }
 
+$initialExternalForeground = [long]0
 try {
+    Initialize-ThenDockDesktopLifecycleNative
+    $initialExternalForeground = [ThenDockDesktopLifecycleNative]::GetForegroundWindowHandle()
     $initialProfiles = @(Get-DesktopTemporaryProfileNameSet)
     $tempToken = [guid]::NewGuid().ToString('N')
     $tempDataPath = Join-Path ([IO.Path]::GetTempPath()) "thendock-desktop-acceptance-$tempToken"
     $tempDataDirectory = Resolve-SafeDirectoryPath -Path $tempDataPath
 
     $trayProcess = Start-IsolatedTray -Executable $resolvedExe -DataDirectory $tempDataDirectory
-    $trayHandle = Wait-TrayWindow -Process $trayProcess -TimeoutSeconds $OperationTimeoutSeconds
-    if ($trayHandle -eq 0) {
-        Add-DesktopFailure 'tray_start:tray_window_not_ready'
-        throw 'tray_window_not_ready'
-    }
     $rootIdentity = Get-DesktopRootIdentity -ProcessId $trayProcess.Id
     if ([string]::IsNullOrEmpty($rootIdentity)) {
         Add-DesktopFailure 'tray_start:root_identity_unavailable'
         throw 'tray_root_identity_unavailable'
     }
     [void]$script:SeenIdentities.Add($rootIdentity)
+    $trayHandle = Wait-TrayWindow -Process $trayProcess -TimeoutSeconds $OperationTimeoutSeconds
+    if ($trayHandle -eq 0) {
+        Add-DesktopFailure 'tray_start:tray_window_not_ready'
+        throw 'tray_window_not_ready'
+    }
 
     $cold = Get-DesktopSessionObservation `
         -RootProcessId $trayProcess.Id `
@@ -464,6 +469,11 @@ try {
         failures = $repeatedFailures
     }
 
+    if ($initialExternalForeground -ne 0 -and
+        @($repeated.ProcessIds).Contains([ThenDockDesktopLifecycleNative]::GetForegroundProcessId())) {
+        [void][ThenDockDesktopLifecycleNative]::RestoreForegroundWindow($initialExternalForeground)
+        Start-Sleep -Milliseconds 200
+    }
     $foregroundPid = [ThenDockDesktopLifecycleNative]::GetForegroundProcessId()
     $foregroundExternal = -not @($repeated.ProcessIds).Contains($foregroundPid)
     [ThenDockDesktopLifecycleNative]::SendQuickSearchHotkey()
@@ -764,17 +774,17 @@ try {
     }
 
     $trayProcess = Start-IsolatedTray -Executable $resolvedExe -DataDirectory $tempDataDirectory
-    $trayHandle = Wait-TrayWindow -Process $trayProcess -TimeoutSeconds $OperationTimeoutSeconds
-    if ($trayHandle -eq 0) {
-        Add-DesktopFailure 'restart_after_host_crash:tray_window_not_ready'
-        throw 'restart_after_host_crash_failed'
-    }
     $rootIdentity = Get-DesktopRootIdentity -ProcessId $trayProcess.Id
     if ([string]::IsNullOrEmpty($rootIdentity)) {
         Add-DesktopFailure 'restart_after_host_crash:root_identity_unavailable'
         throw 'restart_after_host_crash_identity_unavailable'
     }
     [void]$script:SeenIdentities.Add($rootIdentity)
+    $trayHandle = Wait-TrayWindow -Process $trayProcess -TimeoutSeconds $OperationTimeoutSeconds
+    if ($trayHandle -eq 0) {
+        Add-DesktopFailure 'restart_after_host_crash:tray_window_not_ready'
+        throw 'restart_after_host_crash_failed'
+    }
     $restartedTray = Get-DesktopSessionObservation `
         -RootProcessId $trayProcess.Id `
         -RootIdentity $rootIdentity `
@@ -1072,6 +1082,13 @@ try {
             $harnessCleanup.final_cleanup_processes_stopped += [int]$stoppedRoot.stopped
             $harnessCleanup.cleanup_identity_mismatches_rejected +=
                 [int]$stoppedRoot.identity_mismatches_rejected
+        } elseif ($null -ne $trayProcess -and -not $trayProcess.HasExited) {
+            try {
+                $trayProcess.Kill($true)
+                if ($trayProcess.WaitForExit(5000)) {
+                    $harnessCleanup.final_cleanup_processes_stopped += 1
+                }
+            } catch {}
         }
         if ($allKnown.Count -gt 0) {
             $stoppedKnown = Stop-DesktopOwnedIdentities -Identities $allKnown -Force
