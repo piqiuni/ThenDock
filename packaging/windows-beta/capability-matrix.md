@@ -1,6 +1,6 @@
 # ThenDock Beta Windows 实测能力矩阵
 
-状态日期：2026-12-22
+状态日期：2026-12-23
 
 本工作树已在临时目录合成验证生产组合根、加密 SQLite 元数据与 blob、重启解锁、撤销授权、doctor、CLI/HTTP/MCP 一致结果与资源释放，也验证了资源治理、合成模块生命周期和报告计算；真实屏幕/活动采集、真实第三方应用恢复仍未在真实 Windows 环境完成验收，也未在干净 Windows 11 上完成安装与卸载实测。下表“未实测”不得解释为支持或达标；**目标能力与适配器声明不等于实测结果**。
 
@@ -21,6 +21,20 @@
 | Claude Code | 未实测 | 未实测 | 未实测 | 未实测 | 未实测 | 未提供 | 未实测（未达标） |
 | Cursor | 未实测 | 未实测 | 未实测 | 未实测 | 未实测 | 未提供 | 未实测（未达标） |
 | ChatGPT 网页版 | 未实测 | 未实测 | 未实测 | 未实测 | 未实测 | 未提供 | 未实测（未达标） |
+
+> 应用恢复的最新授权实测记录见
+> [`docs/RESTORE_WINDOWS_ACCEPTANCE.md`](../../docs/RESTORE_WINDOWS_ACCEPTANCE.md)：
+> Edge/Chrome 的隔离重开与 UIA 定位通过；VS Code、WPS 与 Microsoft Office 的真实启动
+> 通过，但位置读回仍为 `BLOCKED`。上表保留产品级能力矩阵口径，未把局部能力替换为
+> 完整记录、检索、恢复全链路达标。
+
+## 独立桌面 App
+
+| 验收项 | 合成/自动化验证 | 真实环境证据 | 判定 |
+|---|---|---|---|
+| 按需受控 shell、会话监听与凭据边界 | `thendock-ui.exe` stdin launch、只读内存桥、同源导航、blob 证据、主题/关闭 IPC、单实例与退出回收测试通过 | 未运行真实 WebView2 窗口 | `SYNTHETIC_PASS`；真实窗口/资源 `BLOCKED` |
+| 时间轴、证据、恢复计划、模块与快捷搜索 | 九条隔离 Edge 合成 E2E、真实 Edge 原生会话桥等价路径、后端权限/模块生命周期/恢复权限测试通过 | 未执行真实 IME/DPI、跨应用全局热键、WARP 与原生窗口证据 | `SYNTHETIC_PASS`；真实桌面 `BLOCKED` |
+| 旧浏览器排障入口 | 仅显式 `--diagnostic-browser`，隔离 Chromium Profile 与同鉴权；默认托盘只发现 `thendock-ui.exe` | 未在本轮真实桌面执行显式排障入口 | 默认隔离 `PASS`（合成）；真实入口 `BLOCKED` |
 
 ## 资源与运行场景
 
