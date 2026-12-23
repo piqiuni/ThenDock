@@ -11,7 +11,7 @@ Issue #8 的终端与 Office 恢复适配器，实现 `thendock-core::RestoreAda
 - 远程目标在预览中固定为 `ViewOnly`；即使被确认，`execute` 也返回 `Skipped`，不会自动重连或启动本地 shell。
 - Office 只向应用传递当前文档路径，不写入、不覆盖、不回滚。版本不一致或无法核对时仍默认打开当前版本，并在 `VersionDiff` 中说明。
 - Office 套件身份分为 `microsoft` 与 `wps`。适配器首次有效预览会绑定套件、可执行文件和可执行文件版本；后续探测返回不同套件、未知套件、与声明套件不符的可执行文件或变化后的版本时拒绝执行，避免同一文档被另一个套件接管。
-- Windows 系统的 Office 位置恢复只附着到刚打开且路径已确认的运行中实例；它从不创建第二个 Office 应用、打开第二份文档或修改正文。成功只在页码、表/单元格或幻灯片可独立读回时标记 `verified=true`。
+- Windows 系统的 Office 位置恢复只附着到刚启动的 pid、套件目录、可执行文件版本和完整文档路径均已确认的唯一目标；它从不创建第二个 Office 应用、打开第二份文档或修改正文。多进程、同名文档或多份匹配文档会降级为 `ambiguous_open_target`，不会挑选其中一个冒充成功。
 - 取消（未确认）或计划 ID 不匹配时不会调用任何 launcher。
 
 ## 适配器与目标格式
@@ -68,9 +68,9 @@ WPS 版本只使用可执行文件的 Windows file version，不回退 Microsoft
 |---|---|---|---|---|---|
 | PowerShell | Supported | Supported | Supported | Supported | 本地目录打开；含远程目标时该项降级为 ViewOnly |
 | Windows Terminal | Supported | Supported | Supported | Supported | `wt.exe -d <cwd>`；含远程目标时该项降级为 ViewOnly |
-| Word | Supported | Partial | Supported | 由 restorer 决定 | Microsoft Word 与 WPS Writer 均可选择；Windows locate 保守为 Partial，未实机验收前不声明 Supported |
-| Excel | Supported | Partial | Supported | 由 restorer 决定 | Microsoft Excel 与 WPS Spreadsheets 均验证 sheet/cell 并尝试读回；真实结果取决于实例与授权验收 |
-| PowerPoint | Supported | Partial | Supported | 由 restorer 决定 | Microsoft PowerPoint 与 WPS Presentation 均验证 slide 并尝试读回；真实结果取决于实例与授权验收 |
+| Word | Supported | Partial | Supported | 由 restorer 决定 | Microsoft Word 与 WPS Writer 分别绑定套件、可执行文件版本和启动 pid；只有页、段落/偏移与滚动字段的快照读回全部匹配才声明定位成功 |
+| Excel | Supported | Partial | Supported | 由 restorer 决定 | Microsoft Excel 与 WPS Spreadsheets 分别绑定套件、可执行文件版本和启动 pid；独立核对活动工作簿、工作表和 A1 单元格 |
+| PowerPoint | Supported | Partial | Supported | 由 restorer 决定 | Microsoft PowerPoint 与 WPS Presentation 分别绑定套件、可执行文件版本和启动 pid；独立核对活动演示文稿和 slide 序号 |
 
 `locate=Unsupported/Unknown/ViewOnly` 时，预览会给出 `Degraded:` 原因，执行后仍可打开当前文档但 `verified=false`。若 restorer 执行失败，结果为 `Failed`、`verified=false`，消息明确标记 `Partial restore`；若 restorer 返回未经验证的结果，也不会声称位置已验证。
 
@@ -82,8 +82,10 @@ WPS 版本只使用可执行文件的 Windows file version，不回退 Microsoft
   - Windows Terminal `1.25.2611.9001`
   - Word / Excel / PowerPoint `16.0.17932.21222`
   - 版本来源均为 `windows_file_version`。这些版本是可变的观测值，可用同一命令重新探测。
-- 真实应用启动与位置恢复（待人工/实机验证）：自动测试未打开真实终端窗口、Microsoft Office、WPS 或真实桌面。Windows 生产构造器接入 `SystemOfficePositionRestorer`，能力仍保守声明为 `Partial`；固定、非交互的 Windows PowerShell COM 辅助脚本按套件选择 Microsoft ProgID 或 `KWPS.Application` / `KET.Application` / `KWPP.Application`，通过 `GetActiveObject` 附着已打开文档，核对 `Application.Path` 与所选可执行文件目录一致后，才尝试设置/读回位置。脚本不创建 Office/WPS 实例、不打开新文档、不保存或修改正文，路径、位置与套件只经环境变量传入固定脚本。
-- 真实 Microsoft Office 与 WPS 的工作簿内 sheet/cell、阅读位置以及 slide/page 仍需按获准的专用桌面步骤分别实测；合成测试覆盖套件选择、Microsoft 保持、auto 回退、缺失 WPS、错误/变更套件、精确启动、一次确认及位置成功/降级，不构成真实 GUI 验收。
+- 真实应用启动与位置恢复（待人工/实机验证）：自动测试未打开真实终端窗口、Microsoft Office、WPS 或真实桌面。Windows 生产构造器接入 `SystemOfficePositionRestorer`，能力仍保守声明为 `Partial`；固定、非交互的 Windows PowerShell COM 辅助脚本按套件选择 Microsoft ProgID 或 `KWPS.Application` / `KET.Application` / `KWPP.Application`，枚举运行对象表并只附着到刚启动 pid 与所选可执行文件目录、版本、完整文档路径一致且没有歧义的实例。脚本不创建 Office/WPS 实例、不打开新文档、不保存或修改正文，路径、位置、版本和 pid 只经环境变量传入固定脚本。
+- Word 会在修改前确认活动文档就是唯一目标，并在全部设置完成后重新核对活动文档、选择区页码、段落起点、字符选择边界与滚动百分比；Excel 重新读取活动工作簿、工作表和单元格；PowerPoint 重新读取活动演示文稿和 slide。任何字段缺失、越界、身份不符或读回不一致都返回固定状态码且 `verified=false`。
+- 真实 Microsoft Office 与 WPS 的工作簿内 sheet/cell、阅读位置以及 slide/page 仍需按获准的专用桌面步骤分别按组件和确切版本实测；合成测试覆盖套件选择、Microsoft 保持、auto 回退、缺失 WPS、错误/变更套件、精确启动、一次确认、pid 绑定、歧义/不可用、逐字段读回及保守降级，不构成真实 GUI 验收。
+- 辅助脚本源码位于 `src/office_position_helper.ps1`，由 `include_str!` 编译进固定 Rust 程序；合成契约脚本 `tests/office_position_helper_contract.ps1` 使用假对象验证其纯判定函数，不调用真实 COM 应用。
 
 ## 快速用法
 
@@ -153,7 +155,7 @@ let results = execute_confirmed(&plan, &confirmation, &adapters);
 
 ## 已知限制
 
-- Windows COM 位置恢复是保守的最佳努力实现：仅附着已经运行且套件目录、完整路径匹配的现有实例；受保护视图、多个未注册实例、没有可用 Windows PowerShell、WPS 不提供兼容的 `Application.Path` / 定位读回、组合 Word 位置或无法读回目标时返回未验证/降级，不会创建第二个应用或修改文档。真实 WPS 与 Microsoft Office 启动/位置读回须分别记录。
+- Windows COM 位置恢复是保守的最佳努力实现：只接受刚启动 pid 可核验或由唯一同路径进程绑定且套件目录、可执行文件版本、完整路径一致的现有实例；受保护视图、多个未注册或身份不明实例、没有可用 Windows PowerShell、WPS 不提供该组件/版本的兼容读回，或无法读回任一请求字段时返回未验证/降级，不会创建第二个应用或修改文档。真实 WPS Writer/Spreadsheets/Presentation 与 Microsoft Word/Excel/PowerPoint 须按组件和确切版本分别记录。
 - `SystemFileProbe` 默认不读取文档内容计算 hash；需要 hash 场景可注入带 `content_hash` 的 `FileProbe` 实现。
 - Windows Terminal 的 `wt.exe` 若只暴露 0.0.0.0 的执行别名版本，视为未知版本。
 - `verify` 返回适配器记录的执行/核验结果，不启动或修改真实应用来重复核验。

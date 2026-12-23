@@ -51,11 +51,20 @@ targets in fresh temporary state.
   `VersionDiff.changed`; execution opens only the current file and never
   overwrites or rolls it back.
 - `office-locator`: Windows production construction attempts position readback
-  through a fixed non-interactive PowerShell COM helper attached to the already
-  opened document. It selects Microsoft or WPS suite-specific ProgIDs and
-  verifies `Application.Path` against the selected executable directory. It
-  never creates/opens another Office/WPS instance, saves or edits content.
-  Unsupported/unverified positions degrade without a success claim.
+  through a fixed non-interactive PowerShell COM helper embedded from
+  `office_position_helper.ps1`. It binds the launched process id, enumerates
+  the running object table, rejects ambiguous or differently identified
+  processes/documents, and verifies the selected executable directory and
+  component version. It never creates/opens another Office/WPS instance, saves
+  or edits content. Word page, paragraph/offset, scroll and combined snapshots,
+  Excel workbook/sheet/cell, and PowerPoint presentation/slide must each pass a
+  second independent read. Unsupported, unavailable, mismatched or unverified
+  results degrade without a success claim.
+- `office-suites`: Microsoft Word/Excel/PowerPoint and WPS
+  Writer/Spreadsheets/Presentation are recorded separately with the selected
+  executable and exact observed version. WPS without an observed executable
+  version is rejected before the helper runs; opening a document in one suite
+  never counts as verified position readback for another suite or version.
 
 ## Synthetic commands
 
@@ -84,6 +93,8 @@ Key regression names:
 - `office_suite_identity_mismatch_and_post_preview_switch_never_launch`
 - `wps_word_excel_and_powerpoint_launch_exact_executables_and_confirm_once`
 - `wps_position_readback_is_required_before_claiming_location_success`
+- `helper_synthetic_contract_covers_ambiguity_unavailable_and_readback`
+- `missing_launch_process_is_rejected_before_the_com_helper_runs`
 
 ## Real application evidence
 
@@ -156,13 +167,22 @@ remain `BLOCKED`.
   position requests.
 - `PASS` (synthetic): the system Office host is tested with a stub; the fixed
   helper script is parsed and checked not to contain Office creation/open or
-  command evaluation.
+  command evaluation. Its PowerShell contract uses synthetic objects to cover
+  one exact target, a same-name document in another directory, duplicate
+  ambiguous targets, unavailable targets, exact-path process selection, WPS
+  version absence, Word page/paragraph/selection/scroll mismatch, Excel
+  workbook/sheet/cell mismatch and PowerPoint presentation/slide mismatch.
+- `PASS` (synthetic): confirmed restore requests carry the launched process id
+  and observed component version into the platform restorer; missing process
+  identity and missing WPS version are rejected before any COM helper runs.
 - `PASS`: permission revocation/cancellation through the shared MCP service is
   covered by the existing production-oriented `restore_permissions` tests.
 - `BLOCKED`: verified WPS Writer/Spreadsheets/Presentation, Microsoft
   Word/Excel/PowerPoint and VS Code line/column position readback. Browser
   launch/reuse is covered for Edge and Chrome; opening a document is not a
-  substitute for verified Office or editor positions.
+  substitute for verified Office or editor positions. The strengthened target
+  binding and independent readback must be re-run on the authorized desktop
+  with the final candidate; prior builds do not verify this implementation.
 
 ## Gotchas
 
@@ -172,3 +192,7 @@ is not a successful restore. Never treat an Office preview with
 `verified=true` result in the authorized desktop checklist counts as real
 evidence. `THENDOCK_OFFICE_SUITE` is read at discovery time and the Office
 adapter binds its first valid suite; restart the process to change suite.
+Offsets require a recorded paragraph and are bounded to that paragraph.
+Ambiguous open documents, unavailable target processes, version mismatches and
+missing WPS versions all report fixed unverified status codes; do not translate
+them into location success.

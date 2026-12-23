@@ -1051,11 +1051,17 @@ fn wps_position_readback_is_required_before_claiming_location_success() {
     assert!(report.results[0]
         .message
         .contains("location was not independently verified"));
+    assert!(report.results[0].message.contains("version 12.1.0.30323"));
     assert_eq!(fixture.launcher.requests()[0].program, executable);
     let requests = fixture.restorer.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].suite, OfficeSuite::Wps);
     assert_eq!(requests[0].position, position);
+    assert_eq!(
+        requests[0].application_version.as_deref(),
+        Some("12.1.0.30323")
+    );
+    assert!(requests[0].process_id.is_some());
 }
 
 #[test]
