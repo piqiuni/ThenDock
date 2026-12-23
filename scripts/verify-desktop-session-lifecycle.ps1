@@ -485,7 +485,8 @@ try {
         $hotkeyFailures += @(
             Get-DesktopOpenFailures -Observation $hotkey `
                 -ExpectedMainWindows 1 -ExpectedQuickSearchWindows 1
-            Test-DesktopReuseObservation -First $firstOpen -Reused $hotkey
+            Test-DesktopReuseObservation -First $firstOpen -Reused $hotkey `
+                -Roles @('main')
         )
     }
     if (-not $foregroundExternal) {
@@ -511,7 +512,8 @@ try {
     $hotkeyRepeatedFailures = @(
         Get-DesktopOpenFailures -Observation $hotkeyRepeated `
             -ExpectedMainWindows 1 -ExpectedQuickSearchWindows 1
-        Test-DesktopReuseObservation -First $hotkey -Reused $hotkeyRepeated
+        Test-DesktopReuseObservation -First $hotkey -Reused $hotkeyRepeated `
+            -Roles @('main', 'quick_search')
     )
     Add-PhaseFailures -Phase 'hotkey_reuse' -Reasons $hotkeyRepeatedFailures
     $report.phases.hotkey_reuse = [ordered]@{

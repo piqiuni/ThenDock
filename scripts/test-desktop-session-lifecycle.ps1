@@ -62,8 +62,30 @@ function New-Snapshot {
         [string]$VramStatus = 'measured',
         [string]$IdentityStatus = 'measured',
         [bool]$Loopback = $true,
-        [string[]]$UiIdentities = @()
+        [string[]]$UiIdentities = @(),
+        [long]$MainHandle = 10,
+        [long]$QuickHandle = 11,
+        [int]$WindowProcessId = 101,
+        [string]$WindowProcessIdentity = '101:2'
     )
+    $mainBindings = if ($MainWindows -gt 0) {
+        @([pscustomobject]@{
+            Handle = $MainHandle
+            ProcessId = $WindowProcessId
+            ProcessIdentity = $WindowProcessIdentity
+        })
+    } else {
+        @()
+    }
+    $quickBindings = if ($QuickWindows -gt 0) {
+        @([pscustomobject]@{
+            Handle = $QuickHandle
+            ProcessId = $WindowProcessId
+            ProcessIdentity = $WindowProcessIdentity
+        })
+    } else {
+        @()
+    }
     $metrics = [ordered]@{
         handles = $HandlesStatus
         private_working_set = $MemoryStatus
@@ -108,8 +130,10 @@ function New-Snapshot {
         ProcessIds = @(100, 101)
         Identities = @('100:1', '101:2')
         UiIdentities = @($UiIdentities)
-        MainHandles = @(10)
-        QuickHandles = @(11)
+        MainHandles = @($mainBindings | ForEach-Object { [long]$_.Handle })
+        QuickHandles = @($quickBindings | ForEach-Object { [long]$_.Handle })
+        MainWindowBindings = @($mainBindings)
+        QuickWindowBindings = @($quickBindings)
         NewTemporaryProfileNames = @()
         ProfileClaims = @()
     }
@@ -273,6 +297,24 @@ try {
     Assert-FailureCode @(
         Test-DesktopReuseObservation -First $openGood -Reused $differentUi
     ) 'ui_process_changed_on_reuse'
+    $sameWindowReuse = New-Snapshot `
+        -OwnedProcesses 4 -UiProcesses 1 -WebviewProcesses 2 -MainWindows 1 `
+        -Listeners 1 -Profiles 1 -UiIdentities @('101:2') `
+        -MainHandle 10 -WindowProcessId 101 -WindowProcessIdentity '101:2'
+    $sameWindowFailures = @(
+        Test-DesktopReuseObservation `
+            -First $openGood -Reused $sameWindowReuse -Roles @('main')
+    )
+    Assert-Test ($sameWindowFailures.Count -eq 0) `
+        'unchanged main window was not recognized as reused'
+    $recreatedWindow = New-Snapshot `
+        -OwnedProcesses 4 -UiProcesses 1 -WebviewProcesses 2 -MainWindows 1 `
+        -Listeners 1 -Profiles 1 -UiIdentities @('101:2') `
+        -MainHandle 12 -WindowProcessId 101 -WindowProcessIdentity '101:2'
+    Assert-FailureCode @(
+        Test-DesktopReuseObservation `
+            -First $openGood -Reused $recreatedWindow -Roles @('main')
+    ) 'main_window_identity_changed_on_reuse'
 
     $shortCycles = @(
         [pscustomobject]@{ round = 1; status = 'PASS' }
@@ -591,6 +633,8 @@ Start-Sleep -Seconds 45
         present_gpu_dataset_no_match_measured_zero = $true
         non_loopback_rejected = $true
         wrong_exit_rejected = $true
+        same_window_reuse_verified = $true
+        recreated_window_with_same_ui_pid_rejected = $true
         identity_reuse_rejected_before_termination = $true
         cleanup_limited_to_explicit_identity = $true
         verified_profile_claim_requires_live_ui_identity = $true

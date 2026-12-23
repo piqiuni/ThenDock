@@ -79,6 +79,11 @@ roles, the full run-owned process tree, loopback listener ports, newly created
 `thendock-ui-session-*` directories, handles, private working set and GPU
 Process Memory dedicated/shared usage.
 
+Repeated tray and hotkey activation compare the actual visible top-level HWND,
+owning UI PID and that process's creation identity for each relevant role.
+An unchanged UI process and loopback port do not pass reuse when the window was
+destroyed and recreated with a different handle.
+
 The process identity includes the PID creation time. Previously observed
 run-owned identities remain attributable after their parent exits, so an
 orphaned `thendock-ui.exe` or WebView2 child is reported as residue rather than

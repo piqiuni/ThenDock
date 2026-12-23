@@ -687,21 +687,47 @@ function Get-DesktopSessionObservation {
                 $_.Visible -and -not $_.HasOwner -and -not $_.IsToolWindow
             }
     )
-    $mainWindows = @($visibleTopLevel | Where-Object { $_.Title -ceq 'ThenDock · 时光坞' })
-    $quickWindows = @($visibleTopLevel | Where-Object { $_.Title -ceq 'ThenDock 快捷搜索' })
-    $otherWindows = @(
-        $visibleTopLevel |
-            Where-Object {
-                $_.Title -cne 'ThenDock · 时光坞' -and
-                $_.Title -cne 'ThenDock 快捷搜索'
-            }
-    )
-
     $processRows = @($owned.Rows)
     $uiRows = @(
         $processRows |
             Where-Object { $_.Name -ieq 'thendock-ui.exe' -or $_.Name -ieq 'thendock-ui' }
     )
+    $uiPidSet = [Collections.Generic.HashSet[int]]::new()
+    $uiIdentityByPid = @{}
+    foreach ($uiRow in $uiRows) {
+        $uiPid = [int]$uiRow.Id
+        [void]$uiPidSet.Add($uiPid)
+        if ($uiRow.CreatedFileTime -gt 0) {
+            $uiIdentityByPid[$uiPid] = Get-DesktopProcessIdentity `
+                -Id $uiPid `
+                -CreatedFileTime ([long]$uiRow.CreatedFileTime)
+        }
+    }
+    $mainWindows = @(
+        $visibleTopLevel |
+            Where-Object {
+                $uiPidSet.Contains([int]$_.ProcessId) -and
+                $_.Title -ceq 'ThenDock · 时光坞'
+            }
+    )
+    $quickWindows = @(
+        $visibleTopLevel |
+            Where-Object {
+                $uiPidSet.Contains([int]$_.ProcessId) -and
+                $_.Title -ceq 'ThenDock 快捷搜索'
+            }
+    )
+    $otherWindows = @(
+        $visibleTopLevel |
+            Where-Object {
+                -not $uiPidSet.Contains([int]$_.ProcessId) -or
+                (
+                    $_.Title -cne 'ThenDock · 时光坞' -and
+                    $_.Title -cne 'ThenDock 快捷搜索'
+                )
+            }
+    )
+
     $webviewRows = @($processRows | Where-Object { $_.Name -ieq 'msedgewebview2.exe' })
     $trayRows = @(
         $processRows |
@@ -788,6 +814,26 @@ function Get-DesktopSessionObservation {
         UiIdentities = @($owned.UiIdentities)
         MainHandles = @($mainWindows | ForEach-Object { [long]$_.Handle })
         QuickHandles = @($quickWindows | ForEach-Object { [long]$_.Handle })
+        MainWindowBindings = @(
+            $mainWindows |
+                ForEach-Object {
+                    [pscustomobject]@{
+                        Handle = [long]$_.Handle
+                        ProcessId = [int]$_.ProcessId
+                        ProcessIdentity = [string]$uiIdentityByPid[[int]$_.ProcessId]
+                    }
+                }
+        )
+        QuickWindowBindings = @(
+            $quickWindows |
+                ForEach-Object {
+                    [pscustomobject]@{
+                        Handle = [long]$_.Handle
+                        ProcessId = [int]$_.ProcessId
+                        ProcessIdentity = [string]$uiIdentityByPid[[int]$_.ProcessId]
+                    }
+                }
+        )
         NewTemporaryProfileNames = @($newProfiles)
         ProfileClaims = @($profileClaims)
     }
@@ -939,7 +985,8 @@ function Get-DesktopOpenFailures {
 function Test-DesktopReuseObservation {
     param(
         [Parameter(Mandatory)]$First,
-        [Parameter(Mandatory)]$Reused
+        [Parameter(Mandatory)]$Reused,
+        [ValidateSet('main', 'quick_search')][string[]]$Roles = @('main')
     )
     $reasons = [Collections.Generic.List[string]]::new()
     $firstUi = @($First.UiIdentities | Sort-Object)
@@ -951,6 +998,34 @@ function Test-DesktopReuseObservation {
     $reusedPorts = @($Reused.Report.managed_listener_ports | Sort-Object)
     if (($firstPorts -join '|') -cne ($reusedPorts -join '|')) {
         $reasons.Add('listener_changed_on_reuse')
+    }
+    foreach ($role in @($Roles)) {
+        $property = if ($role -eq 'main') {
+            'MainWindowBindings'
+        } else {
+            'QuickWindowBindings'
+        }
+        $firstBindings = @($First.$property)
+        $reusedBindings = @($Reused.$property)
+        $firstValue = @(
+            $firstBindings |
+                ForEach-Object {
+                    "$([long]$_.Handle):$([int]$_.ProcessId):$([string]$_.ProcessIdentity)"
+                } |
+                Sort-Object
+        ) -join '|'
+        $reusedValue = @(
+            $reusedBindings |
+                ForEach-Object {
+                    "$([long]$_.Handle):$([int]$_.ProcessId):$([string]$_.ProcessIdentity)"
+                } |
+                Sort-Object
+        ) -join '|'
+        if ($firstBindings.Count -eq 0 -or $reusedBindings.Count -eq 0) {
+            $reasons.Add("$role`_window_identity_missing")
+        } elseif ($firstValue -cne $reusedValue) {
+            $reasons.Add("$role`_window_identity_changed_on_reuse")
+        }
     }
     return @($reasons)
 }
