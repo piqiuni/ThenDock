@@ -14,8 +14,8 @@ use thendock_terminal_office::testing::{
 };
 use thendock_terminal_office::{
     build_office_observation, execute_confirmed, AppInfo, ExcelAdapter, FileMetadata,
-    LaunchRequest, OfficeApp, OfficeObservationSpec, OfficePosition, OfficeSuite,
-    PowerPointAdapter, WordAdapter, WordReadingPosition,
+    LaunchRequest, OfficeApp, OfficeDocumentOpenBaseline, OfficeObservationSpec, OfficePosition,
+    OfficeSuite, PowerPointAdapter, WordAdapter, WordReadingPosition,
 };
 
 struct Fixture {
@@ -1021,6 +1021,9 @@ fn wps_position_readback_is_required_before_claiming_location_success() {
         .restorer
         .set_support(OfficeApp::Excel, CapabilitySupport::Partial);
     fixture.restorer.set_success(OfficeApp::Excel, false);
+    fixture
+        .restorer
+        .set_document_open_baseline(OfficeDocumentOpenBaseline::KnownClosed);
     let position = OfficePosition::Excel {
         sheet: "MissingSheet".to_owned(),
         cell: "Z99".to_owned(),
@@ -1051,11 +1054,19 @@ fn wps_position_readback_is_required_before_claiming_location_success() {
     assert!(report.results[0]
         .message
         .contains("location was not independently verified"));
+    assert!(report.results[0].message.contains("version 12.1.0.30323"));
     assert_eq!(fixture.launcher.requests()[0].program, executable);
     let requests = fixture.restorer.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].suite, OfficeSuite::Wps);
     assert_eq!(requests[0].position, position);
+    assert_eq!(
+        requests[0].application_version.as_deref(),
+        Some("12.1.0.30323")
+    );
+    assert!(requests[0].process_id.is_some());
+    assert!(requests[0].process_creation_time_100ns.is_some());
+    assert!(requests[0].handoff_allowed);
 }
 
 #[test]

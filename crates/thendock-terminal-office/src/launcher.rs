@@ -37,6 +37,7 @@ impl LaunchRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOutcome {
     pub pid: Option<u32>,
+    pub process_creation_time_100ns: Option<u64>,
 }
 
 #[derive(Debug, Error)]
@@ -70,6 +71,70 @@ impl ProcessLauncher for SystemProcessLauncher {
             })?;
         Ok(LaunchOutcome {
             pid: Some(child.id()),
+            process_creation_time_100ns: process_creation_time(&child),
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_launcher_captures_process_creation_time_with_the_pid() {
+        let outcome = SystemProcessLauncher
+            .launch(
+                &LaunchRequest::new(PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+                    .args(["/C", "exit", "0"]),
+            )
+            .expect("launch synthetic system process");
+        assert!(outcome.pid.is_some_and(|pid| pid > 0));
+        assert!(outcome
+            .process_creation_time_100ns
+            .is_some_and(|creation| creation > 0));
+    }
+}
+
+fn process_creation_time(child: &std::process::Child) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let captured = unsafe {
+            GetProcessTimes(
+                child.as_raw_handle(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if captured == 0 {
+            return None;
+        }
+        Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        None
     }
 }

@@ -9,7 +9,8 @@ use crate::launcher::{LaunchError, LaunchOutcome, LaunchRequest, ProcessLauncher
 use crate::office::OfficeApp;
 use crate::probe::{AppInfo, AppProbe, FileMetadata, FileProbe, OfficeSuite, ProbeError};
 use crate::restorer::{
-    OfficePositionRequest, OfficePositionRestorer, PositionRestoreError, PositionRestoreOutcome,
+    OfficeDocumentOpenBaseline, OfficePositionRequest, OfficePositionRestorer,
+    PositionRestoreError, PositionRestoreOutcome,
 };
 
 #[derive(Debug)]
@@ -90,7 +91,10 @@ impl ProcessLauncher for FakeProcessLauncher {
             return Err(LaunchError::Rejected(message.clone()));
         }
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        Ok(LaunchOutcome { pid: Some(pid) })
+        Ok(LaunchOutcome {
+            pid: Some(pid),
+            process_creation_time_100ns: Some(1_700_000_000_000_000_000_u64 + u64::from(pid)),
+        })
     }
 }
 
@@ -261,6 +265,7 @@ pub struct FakeOfficePositionRestorer {
     supports: Mutex<HashMap<OfficeApp, CapabilitySupport>>,
     outcomes: Mutex<HashMap<OfficeApp, Result<PositionRestoreOutcome, PositionRestoreError>>>,
     requests: Mutex<Vec<OfficePositionRequest>>,
+    baseline: Mutex<Option<OfficeDocumentOpenBaseline>>,
 }
 
 impl FakeOfficePositionRestorer {
@@ -299,6 +304,13 @@ impl FakeOfficePositionRestorer {
             .insert(app, Err(PositionRestoreError::Failed(message.into())));
     }
 
+    pub fn set_document_open_baseline(&self, baseline: OfficeDocumentOpenBaseline) {
+        *self
+            .baseline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(baseline);
+    }
+
     pub fn requests(&self) -> Vec<OfficePositionRequest> {
         self.requests
             .lock()
@@ -315,6 +327,20 @@ impl OfficePositionRestorer for FakeOfficePositionRestorer {
             .get(&app)
             .copied()
             .unwrap_or(CapabilitySupport::Unsupported)
+    }
+
+    fn document_open_baseline(
+        &self,
+        _app: OfficeApp,
+        _suite: OfficeSuite,
+        _executable: &Path,
+        _application_version: Option<&str>,
+        _document: &Path,
+    ) -> OfficeDocumentOpenBaseline {
+        self.baseline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or(OfficeDocumentOpenBaseline::Unknown)
     }
 
     fn restore_position(

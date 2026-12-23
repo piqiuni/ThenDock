@@ -12,6 +12,8 @@
   不记录账户名、机器名或真实个人路径。
 - 先运行 `cargo test --locked -p thendock-restore -- --test-threads=1` 与
   `cargo test --locked -p thendock-terminal-office -- --test-threads=1`，确认合成回归通过。
+- 另核对 `office_position_helper_contract.ps1` 的合成结果；它使用假候选对象和隔离的
+  PowerShell 测试进程，不得启动真实 Office/WPS，也不得作为实机定位证据。
 - 记录授权后的进程、窗口、监听和临时文件基线。不得把已有个人窗口当作基线，也不得用
   浏览器按钮替代原生应用操作。
 - 在同时安装 Microsoft Office 与 WPS 的机器上分别以
@@ -41,19 +43,28 @@
    `verified=false`。文件缺失或配置身份不明时记录降级/跳过。
 4. **Microsoft Word / Excel / PowerPoint：** 强制
    `THENDOCK_OFFICE_SUITE=microsoft`。使用合成 `.docx`、`.xlsx`、`.pptx`。确认后核对
-   同一文档只在对应 Microsoft 实例中打开，
-   位置读回与页码一致；组合的 page/paragraph/scroll 位置若不能全部读回，记录
+   直接打开只附着到 pid 与启动时立即记录的创建时间均一致的 Microsoft 进程；若 Office
+   将文档转交给既有或新服务器，必须先以严格读回证明目标文档在启动前未打开，并证明
+   服务器可执行文件目录、组件版本、pid/创建时间、完整文档路径和打开对象均唯一，不能
+   仅凭同名路径附着预存窗口。任一条件未知或出现歧义均保持未验证。Word 分别核对
+   page、paragraph/offset、scroll 及组合位置；只有最终选择区重新
+   读回的每个已记录字段都一致才可记录 `verified=true`。组合中任一字段不一致均记录
    `Succeeded, verified=false`，不得写成定位通过。
    对 Excel 分别指定存在的 sheet/cell 与不存在的 sheet/cell；
-   确认后核对工作簿只打开一次、活动 sheet 与 A1 地址准确；不存在目标应显示未验证/失败，
-   不能声称定位成功。PowerPoint 核对同一演示文稿只打开一次、
-   当前 slide 页码准确；越界页和受保护视图应降级为未验证或失败。
+   确认后核对活动工作簿、活动 sheet 与 A1 地址准确；不存在目标应显示未验证/失败，
+   不能声称定位成功。PowerPoint 核对同一演示文稿只打开一次、活动窗口当前 slide 准确；
+   越界页和受保护视图应降级为未验证或失败。
 5. **WPS Writer / Spreadsheets / Presentation：** 强制
-   `THENDOCK_OFFICE_SUITE=wps`。先确认预览显示 `WPS Office` 与
-   `wps.exe`/`et.exe`/`wpp.exe` 的版本，而不是 Microsoft Office。确认后分别核对
-   Writer 页码、Spreadsheets sheet/cell 和 Presentation slide；只有
-   `verified=true` 才记录定位通过。`KWPS/KET/KWPP` 无法读回、`Application.Path`
-   身份不匹配或受保护视图必须记录为未验证/降级，不能因为 WPS 窗口已打开而声称位置成功。
+   `THENDOCK_OFFICE_SUITE=wps`。按 Writer (`wps.exe`)、Spreadsheets (`et.exe`) 和
+   Presentation (`wpp.exe`) 分别记录组件、确切文件版本和结果，不得把三者合成一个
+   `WPS` 布尔值，也不得使用 Microsoft 版本代替。先确认预览显示 `WPS Office`、对应组件与
+   确切版本，再确认启动目标绑定到 pid/创建时间，或满足上述严格 `KnownClosed` handoff
+   条件；若启动 pid 被复用或消失、同一可执行路径存在多个无法裁决的进程、服务器/文档
+   不唯一、多窗口、版本缺失或 `Application.Path` 不符，应记录固定降级原因且零位置声明。确认后
+   分别核对 Writer page/paragraph/offset/scroll、Spreadsheets workbook/sheet/cell 和
+   Presentation presentation/slide；只有独立读回 `verified=true` 才记录该组件、该版本
+   定位通过。`KWPS/KET/KWPP` 无法读回或受保护视图必须记录为未验证/降级，不能因为
+   WPS 窗口已打开而声称位置成功。
 6. **套件隔离：** 在 Microsoft 套件中预览同一合成文档，再改变套件选择或可执行身份并确认；
    必须拒绝且不启动。不得让 WPS 与 Microsoft 同时持有同一文档并互相附着。
 7. **确认前变动：** 在每种应用中先预览，再删除、重命名或以合成新版本替换目标。确认时
@@ -75,7 +86,12 @@
 | Microsoft Word | 待记录 | 专用临时文档 + 显式 microsoft | 恢复 page/paragraph/scroll | 只打开当前 Microsoft 文档；仅完整读回时 verified | 待执行 | `BLOCKED` | |
 | Microsoft Excel | 待记录 | 专用临时文档 + 显式 microsoft | 恢复 sheet/cell 与不存在目标 | 正确目标精确读回；不存在目标不报成功 | 待执行 | `BLOCKED` | |
 | Microsoft PowerPoint | 待记录 | 专用临时文档 + 显式 microsoft | 恢复 slide 与越界页 | 正确页精确读回；越界页降级 | 待执行 | `BLOCKED` | |
-| WPS Writer / Spreadsheets / Presentation | 待记录 | 专用临时文档 + 显式 wps | 分别恢复页码/sheet-cell/slide | 只启动 wps/et/wpp；仅读回时 verified | 待执行 | `BLOCKED` | |
+| WPS Writer | 待记录（精确版本） | 专用临时文档 + 显式 wps | 恢复页码/段落/滚动 | 只启动 wps；pid 与版本唯一，仅读回时 verified | 待执行 | `BLOCKED` | |
+| WPS Spreadsheets | 待记录（精确版本） | 专用临时文档 + 显式 wps | 恢复 sheet/cell | 只启动 et；pid 与版本唯一，仅读回时 verified | 待执行 | `BLOCKED` | |
+| WPS Presentation | 待记录（精确版本） | 专用临时文档 + 显式 wps | 恢复 slide | 只启动 wpp；pid 与版本唯一，仅读回时 verified | 待执行 | `BLOCKED` | |
+| 目标不唯一 / 进程身份不可用 | 待记录 | 同名文档或多实例 | 确认后的位置读回 | 拒绝附着，零位置声明 | 待执行 | `BLOCKED` | |
+| Single-instance handoff | 待记录（精确版本） | 目标文档启动前已严格确认未打开 | launcher 退出或转交服务器后读回 | 仅唯一服务器可绑定；否则 `launch_process_unverified` | 待执行 | `BLOCKED` | |
+| pid 复用 / 多窗口 | 待记录（精确版本） | 合成竞态或同一文档多窗口 | 轮询与确认阶段 | 创建时间不匹配或多窗口即降级，零位置声明 | 待执行 | `BLOCKED` | |
 | 套件身份切换 | 待记录 | 预览后切换 microsoft/wps | 使用旧计划确认 | 拒绝且零启动 | 待执行 | `BLOCKED` | |
 | 确认前变动 | 待记录 | 专用临时文档 | 预览后删除/改版 | 缺失零启动；改版只打开当前版本 | 待执行 | `BLOCKED` | |
 | 确认前撤权 | 待记录 | 隔离数据目录 | 预览后撤销 restore | 拒绝且零启动 | 待执行 | `BLOCKED` | |
@@ -95,12 +111,18 @@
 | Microsoft Edge | 159.0.4402.78 | 预览零副作用；唯一窗口/tab 复用 `verified=true`；重放、确认前撤权、取消后确认均拒绝；窗口/tab 1/1 | 标签与地址栏由原生 UIA 确认 | `PASS` |
 | Google Chrome | 159.0.8154.113 | 独立 user-data-dir；预览零副作用；唯一窗口/tab 复用 `verified=true`；重放、撤权、取消均拒绝 | 标签与地址栏由原生 UIA 确认 | `PASS` |
 | Visual Studio Code | 1.151.1 Portable | 独立 `data`；预览零进程/窗口；确认后单一窗口标题含 workspace 与 `sample.txt`；重放 `not_found` 且 PID 集合不变 | 行列位置 `verified=false` | 启动/复用 `PASS`，定位 `BLOCKED` |
-| WPS Writer / Spreadsheets / Presentation | 12.1.0.30323 | 三份文档均 `succeeded`；重放、撤权、取消均拒绝；无测试自有进程残留 | 位置 `0/3 verified`；12 秒 helper 等待在冷启动复现超时，候选改为 30 秒后通过打开检查 | 启动 `PASS`，定位 `BLOCKED` |
+| WPS Writer | 12.1.0.30323 | 合成 DOCX `succeeded`；重放、撤权、取消均拒绝；无测试自有进程残留 | 位置未验证；12 秒 helper 等待在冷启动复现超时，候选改为 30 秒后通过打开检查 | 历史启动 `PASS`，定位 `BLOCKED` |
+| WPS Spreadsheets | 12.1.0.30323 | 合成 XLSX `succeeded`；重放、撤权、取消均拒绝；无测试自有进程残留 | 位置未验证；须用新候选复验 pid/版本绑定与读回 | 历史启动 `PASS`，定位 `BLOCKED` |
+| WPS Presentation | 12.1.0.30323 | 合成 PPTX `succeeded`；重放、撤权、取消均拒绝；无测试自有进程残留 | 位置未验证；须用新候选复验 pid/版本绑定与读回 | 历史启动 `PASS`，定位 `BLOCKED` |
 | Microsoft Word / Excel / PowerPoint | 16.0.19127.20154 | 强制 `microsoft` 后三份文档均 `succeeded`；重放、撤权、取消均拒绝；无测试自有进程残留 | 位置 `0/3 verified`；首次冷运行 Excel/PowerPoint 曾超时报 `unknown`，第二次运行通过 | 启动 `PASS`，定位 `BLOCKED` |
 
 浏览器负例使用尚未打开的第二、第三目标：确认前由独立管理员账户撤销 `local-user`
 的恢复授权，或关闭 MCP 使原计划失效；两次确认均未新增窗口、标签、进程或文档。
 VS Code 与其他 Office 应用仍缺可信位置读回，因此 #33 保持开放。
+
+上表是旧候选的历史观测，不验证本提交新增的 pid 绑定、唯一目标裁决和逐字段读回。
+本提交的实机位置结果在获准环境用同一新候选重新执行前一律为 `BLOCKED`；不得把历史
+“启动成功”或合成对象测试拼成新候选的完整定位验收。
 
 ## #87 合成核验边界
 

@@ -37,8 +37,9 @@ pub use probe::{
     OFFICE_SUITE_ENV,
 };
 pub use restorer::{
-    NoOfficePositionRestorer, OfficePositionRequest, OfficePositionRestorer, PositionRestoreError,
-    PositionRestoreOutcome, SystemOfficePositionRestorer,
+    NoOfficePositionRestorer, OfficeDocumentOpenBaseline, OfficePositionRequest,
+    OfficePositionRestorer, PositionRestoreError, PositionRestoreOutcome,
+    SystemOfficePositionRestorer,
 };
 pub use system_probe::SystemFileProbe;
 pub use terminal::{PowerShellAdapter, TerminalApp, WindowsTerminalAdapter};

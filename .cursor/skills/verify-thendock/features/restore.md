@@ -70,11 +70,26 @@ targets in fresh temporary state.
   `VersionDiff.changed`; execution opens only the current file and never
   overwrites or rolls it back.
 - `office-locator`: Windows production construction attempts position readback
-  through a fixed non-interactive PowerShell COM helper attached to the already
-  opened document. It selects Microsoft or WPS suite-specific ProgIDs and
-  verifies `Application.Path` against the selected executable directory. It
-  never creates/opens another Office/WPS instance, saves or edits content.
-  Unsupported/unverified positions degrade without a success claim.
+  through a fixed non-interactive PowerShell COM helper embedded from
+  `office_position_helper.ps1`. Direct restore binds the launched process id
+  and the process creation time captured immediately after spawn. A
+  single-instance handoff is allowed only when a strict pre-launch readback
+  proved the exact document was not already open and exactly one
+  suite/executable-directory/version/process-creation-time server and exact
+  document can be proven after launch. It enumerates the running object table,
+  rejects ambiguous, reused, disappeared or differently identified
+  processes/documents, and never attaches a pre-existing window merely because
+  its path happens to match. It never creates/opens another Office/WPS
+  instance, saves or edits content. Word page, paragraph/offset, scroll and
+  combined snapshots, Excel workbook/sheet/cell, and PowerPoint
+  presentation/slide must each pass a second independent read. Multiple
+  document windows and unsupported, unavailable, mismatched or unverified
+  results degrade without a success claim.
+- `office-suites`: Microsoft Word/Excel/PowerPoint and WPS
+  Writer/Spreadsheets/Presentation are recorded separately with the selected
+  executable and exact observed version. WPS without an observed executable
+  version is rejected before the helper runs; opening a document in one suite
+  never counts as verified position readback for another suite or version.
 
 ## Synthetic commands
 
@@ -114,6 +129,10 @@ Key regression names:
 - `office_suite_identity_mismatch_and_post_preview_switch_never_launch`
 - `wps_word_excel_and_powerpoint_launch_exact_executables_and_confirm_once`
 - `wps_position_readback_is_required_before_claiming_location_success`
+- `helper_synthetic_contract_covers_ambiguity_unavailable_and_readback`
+- `missing_launch_process_is_rejected_before_the_com_helper_runs`
+- `system_launcher_captures_process_creation_time_with_the_pid`
+- `helper_baseline_entry_rejects_invalid_identity_without_touching_office`
 
 ## Real application evidence
 
@@ -193,7 +212,26 @@ remain `BLOCKED`.
   position requests.
 - `PASS` (synthetic): the system Office host is tested with a stub; the fixed
   helper script is parsed and checked not to contain Office creation/open or
-  command evaluation.
+  command evaluation. Its PowerShell contract uses synthetic objects to cover
+  one exact target, a same-name document in another directory, duplicate
+  ambiguous targets, unavailable targets, exact-path process selection, WPS
+  version absence, Word page/paragraph/selection/scroll mismatch, Excel
+  workbook/sheet/cell mismatch and PowerPoint presentation/slide mismatch.
+  Injected candidate/process orchestration cases cover direct identity,
+  multiple applications with one owned process, disappearance and pid reuse,
+  a target opening during polling, timeout, per-attempt and final process
+  uniqueness, strict known-closed/known-open baseline reads, live or exited
+  bootstrap handoff, multiple possible servers and multiple document windows.
+- `PASS` (isolated real-process snapshot): the production
+  `Get-ProcessSnapshotForTarget` keeps the requested pid's creation time while
+  another same-name process exists, and returns no creation time for an exited
+  launcher while a same-name server remains alive. Only isolated PowerShell
+  test processes are used; no Office/WPS is launched.
+- `PASS` (synthetic): confirmed restore requests carry the launched process id
+  plus creation time and observed component version into the platform restorer;
+  a known-closed baseline is required for handoff, and missing process
+  identity, creation time or WPS version is rejected before any COM helper
+  runs.
 - `PASS`: permission revocation/cancellation through the shared MCP service is
   covered by the existing production-oriented `restore_permissions` tests.
 - `BLOCKED`: real authorized Visual Studio Code position readback through the
@@ -203,7 +241,9 @@ remain `BLOCKED`.
 - `BLOCKED`: verified WPS Writer/Spreadsheets/Presentation, Microsoft
   Word/Excel/PowerPoint position readback. Browser
   launch/reuse is covered for Edge and Chrome; opening a document is not a
-  substitute for verified Office or editor positions.
+  substitute for verified Office or editor positions. The strengthened target
+  binding and independent readback must be re-run on the authorized desktop
+  with the final candidate; prior builds do not verify this implementation.
 
 ## Gotchas
 
@@ -213,3 +253,10 @@ is not a successful restore. Never treat an Office preview with
 `verified=true` result in the authorized desktop checklist counts as real
 evidence. `THENDOCK_OFFICE_SUITE` is read at discovery time and the Office
 adapter binds its first valid suite; restart the process to change suite.
+Offsets require a recorded paragraph and are bounded to that paragraph.
+Ambiguous windows/documents, unavailable or reused target processes, version
+mismatches and missing WPS versions all report fixed unverified status codes;
+do not translate them into location success. A handoff is not verified from a
+directory match alone: its launch baseline must be `KnownClosed`, and the
+server identity, version and exact document must remain unique at return and
+before final success.

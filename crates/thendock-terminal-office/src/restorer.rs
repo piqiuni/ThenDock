@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::Arc;
 
@@ -14,9 +14,12 @@ pub struct OfficePositionRequest {
     pub app: OfficeApp,
     pub suite: OfficeSuite,
     pub executable: PathBuf,
+    pub application_version: Option<String>,
     pub document: PathBuf,
     pub position: OfficePosition,
     pub process_id: Option<u32>,
+    pub process_creation_time_100ns: Option<u64>,
+    pub handoff_allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,10 +36,27 @@ pub enum PositionRestoreError {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeDocumentOpenBaseline {
+    KnownClosed,
+    KnownOpenOrAmbiguous,
+    Unknown,
+}
+
 /// Optional Office automation boundary. Real COM/UI Automation support can be
 /// injected without changing the restore adapters.
 pub trait OfficePositionRestorer: Send + Sync {
     fn support(&self, app: OfficeApp) -> CapabilitySupport;
+    fn document_open_baseline(
+        &self,
+        _app: OfficeApp,
+        _suite: OfficeSuite,
+        _executable: &Path,
+        _application_version: Option<&str>,
+        _document: &Path,
+    ) -> OfficeDocumentOpenBaseline {
+        OfficeDocumentOpenBaseline::Unknown
+    }
     fn restore_position(
         &self,
         request: &OfficePositionRequest,
@@ -117,6 +137,37 @@ impl OfficePositionRestorer for SystemOfficePositionRestorer {
         }
     }
 
+    fn document_open_baseline(
+        &self,
+        app: OfficeApp,
+        suite: OfficeSuite,
+        executable: &Path,
+        application_version: Option<&str>,
+        document: &Path,
+    ) -> OfficeDocumentOpenBaseline {
+        #[cfg(windows)]
+        {
+            if !executable_matches_suite(app, suite, executable)
+                || !executable.is_absolute()
+                || !document.is_absolute()
+                || (suite == OfficeSuite::Wps
+                    && application_version
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .is_empty())
+            {
+                return OfficeDocumentOpenBaseline::Unknown;
+            }
+            self.host
+                .document_open_baseline(app, suite, executable, application_version, document)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (app, suite, executable, application_version, document);
+            OfficeDocumentOpenBaseline::Unknown
+        }
+    }
+
     fn restore_position(
         &self,
         request: &OfficePositionRequest,
@@ -141,6 +192,38 @@ impl OfficePositionRestorer for SystemOfficePositionRestorer {
             if !request.document.is_absolute() {
                 return Err(PositionRestoreError::Failed(
                     "Office position restore requires an absolute document path".into(),
+                ));
+            }
+            if request.suite == OfficeSuite::Wps
+                && request
+                    .application_version
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty()
+            {
+                return Err(PositionRestoreError::Failed(
+                    "WPS position readback requires the observed executable version".into(),
+                ));
+            }
+            let Some(process_id) = request.process_id else {
+                return Err(PositionRestoreError::Failed(
+                    "Office position restore requires the launched process id".into(),
+                ));
+            };
+            if process_id == 0 {
+                return Err(PositionRestoreError::Failed(
+                    "Office position restore requires a nonzero launched process id".into(),
+                ));
+            }
+            let Some(creation_time) = request.process_creation_time_100ns else {
+                return Err(PositionRestoreError::Failed(
+                    "Office position restore requires the launched process creation time".into(),
+                ));
+            };
+            if creation_time == 0 {
+                return Err(PositionRestoreError::Failed(
+                    "Office position restore requires a nonzero process creation time".into(),
                 ));
             }
             self.host.run(request)
@@ -174,232 +257,35 @@ const AUTOMATION_EXECUTABLE_ENV: &str = "THENDOCK_OFFICE_RESTORE_EXECUTABLE";
 const AUTOMATION_DOCUMENT_ENV: &str = "THENDOCK_OFFICE_RESTORE_DOCUMENT";
 #[cfg(windows)]
 const AUTOMATION_POSITION_ENV: &str = "THENDOCK_OFFICE_RESTORE_POSITION";
+#[cfg(windows)]
+const AUTOMATION_PROCESS_ID_ENV: &str = "THENDOCK_OFFICE_RESTORE_PROCESS_ID";
+#[cfg(windows)]
+const AUTOMATION_VERSION_ENV: &str = "THENDOCK_OFFICE_RESTORE_VERSION";
+#[cfg(windows)]
+const AUTOMATION_PROCESS_CREATION_ENV: &str = "THENDOCK_OFFICE_RESTORE_PROCESS_CREATION_TIME";
+#[cfg(windows)]
+const AUTOMATION_HANDOFF_ENV: &str = "THENDOCK_OFFICE_RESTORE_HANDOFF_ALLOWED";
+#[cfg(windows)]
+const BASELINE_APP_ENV: &str = "THENDOCK_OFFICE_BASELINE_APP";
+#[cfg(windows)]
+const BASELINE_SUITE_ENV: &str = "THENDOCK_OFFICE_BASELINE_SUITE";
+#[cfg(windows)]
+const BASELINE_EXECUTABLE_ENV: &str = "THENDOCK_OFFICE_BASELINE_EXECUTABLE";
+#[cfg(windows)]
+const BASELINE_DOCUMENT_ENV: &str = "THENDOCK_OFFICE_BASELINE_DOCUMENT";
+#[cfg(windows)]
+const BASELINE_VERSION_ENV: &str = "THENDOCK_OFFICE_BASELINE_VERSION";
 
 #[cfg(windows)]
-const OFFICE_AUTOMATION_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-function Write-RestoreResult([bool]$verified, [string]$detail) {
-    [Console]::Out.Write(([ordered]@{ verified = $verified; detail = $detail } | ConvertTo-Json -Compress))
-    exit 0
-}
-function Test-SamePath([string]$left, [string]$right) {
-    try {
-        return [string]::Equals(
-            [IO.Path]::GetFullPath($left),
-            [IO.Path]::GetFullPath($right),
-            [StringComparison]::OrdinalIgnoreCase
-        )
-    } catch {
-        return $false
-    }
-}
-function Test-ApplicationDirectory([string]$attached, [string]$wantedDirectory) {
-    try {
-        $attachedFull = [IO.Path]::GetFullPath($attached).TrimEnd([char[]]@('\', '/'))
-        $wantedFull = [IO.Path]::GetFullPath($wantedDirectory).TrimEnd([char[]]@('\', '/'))
-        return ([string]::Equals($attachedFull, $wantedFull, [StringComparison]::OrdinalIgnoreCase) -or
-            [string]::Equals($attachedFull, [IO.Path]::GetDirectoryName($wantedFull), [StringComparison]::OrdinalIgnoreCase))
-    } catch {
-        return $false
-    }
-}
-function Get-AttachedApplication([string]$progId, [DateTime]$deadline) {
-    $application = $null
-    do {
-        try {
-            $application = [Runtime.InteropServices.Marshal]::GetActiveObject($progId)
-        } catch {
-            $application = $null
-        }
-        if ($null -eq $application -and [DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 250
-        }
-    } while ($null -eq $application -and [DateTime]::UtcNow -lt $deadline)
-    return $application
-}
-function Get-ApplicationDirectory($application, [DateTime]$deadline) {
-    do {
-        $attachedDirectory = $null
-        try {
-            $attachedDirectory = [string]$application.Path
-        } catch {
-            $attachedDirectory = $null
-        }
-        if ([string]::IsNullOrWhiteSpace($attachedDirectory)) {
-            try {
-                $attachedDirectory = [string]$application.Application.Path
-            } catch {
-                $attachedDirectory = $null
-            }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($attachedDirectory)) {
-            return $attachedDirectory
-        }
-        if ([DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 250
-        }
-    } while ([DateTime]::UtcNow -lt $deadline)
-    return $null
-}
-function Find-OpenDocument($application, [string]$collectionName, [string]$wantedDocument, [DateTime]$deadline) {
-    do {
-        try {
-            $collection = $application.$collectionName
-            foreach ($candidate in $collection) {
-                try {
-                    if (Test-SamePath ([string]$candidate.FullName) $wantedDocument) {
-                        return $candidate
-                    }
-                } catch {
-                    $null = $_
-                }
-            }
-        } catch {
-            $null = $_
-        }
-        if ([DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 250
-        }
-    } while ([DateTime]::UtcNow -lt $deadline)
-    return $null
-}
-try {
-    $app = [string]$env:THENDOCK_OFFICE_RESTORE_APP
-    $suite = [string]$env:THENDOCK_OFFICE_RESTORE_SUITE
-    $wantedExecutable = [IO.Path]::GetFullPath([string]$env:THENDOCK_OFFICE_RESTORE_EXECUTABLE)
-    $wantedDirectory = [IO.Path]::GetDirectoryName($wantedExecutable)
-    $wantedDocument = [IO.Path]::GetFullPath([string]$env:THENDOCK_OFFICE_RESTORE_DOCUMENT)
-    $wantedPosition = ([string]$env:THENDOCK_OFFICE_RESTORE_POSITION) | ConvertFrom-Json
-    $progId = switch ("$suite|$app") {
-        'microsoft|word' { 'Word.Application' }
-        'microsoft|excel' { 'Excel.Application' }
-        'microsoft|powerpoint' { 'PowerPoint.Application' }
-        'wps|word' { 'KWPS.Application' }
-        'wps|excel' { 'KET.Application' }
-        'wps|powerpoint' { 'KWPP.Application' }
-        default { '' }
-    }
-    if ([string]::IsNullOrWhiteSpace($progId)) {
-        Write-RestoreResult $false 'unsupported_application'
-    }
-    $attachDeadline = [DateTime]::UtcNow.AddSeconds(24)
-    $application = Get-AttachedApplication $progId $attachDeadline
-    if ($null -eq $application) {
-        Write-RestoreResult $false 'active_application_unavailable'
-    }
-    $attachedDirectory = Get-ApplicationDirectory $application $attachDeadline
-    if ([string]::IsNullOrWhiteSpace($attachedDirectory)) {
-        Write-RestoreResult $false 'application_identity_unavailable'
-    }
-    if (-not (Test-ApplicationDirectory $attachedDirectory $wantedDirectory)) {
-        Write-RestoreResult $false 'application_identity_mismatch'
-    }
-
-    if ($app -eq 'word') {
-        $document = Find-OpenDocument $application 'Documents' $wantedDocument $attachDeadline
-        if ($null -eq $document) {
-            Write-RestoreResult $false 'document_not_open'
-        }
-        $document.Activate()
-        $selection = $application.Selection
-        $requestedFields = 0
-        foreach ($value in @($wantedPosition.page, $wantedPosition.paragraph, $wantedPosition.offset, $wantedPosition.scroll_percent)) {
-            if ($null -ne $value) { $requestedFields += 1 }
-        }
-        if ($null -ne $wantedPosition.page) {
-            $requestedPage = [int]$wantedPosition.page
-            $null = $selection.GoTo(1, 1, $requestedPage)
-            $actualPage = [int]$selection.Information(3)
-            $verified = $actualPage -eq $requestedPage
-            if ($requestedFields -gt 1) {
-                Write-RestoreResult $false 'word_combined_position_unverified'
-            }
-            if ($verified) {
-                Write-RestoreResult $true 'word_page_verified'
-            }
-            Write-RestoreResult $false 'word_page_unverified'
-        }
-        if ($null -ne $wantedPosition.paragraph) {
-            $paragraphNumber = [int]$wantedPosition.paragraph
-            if ($paragraphNumber -lt 1 -or $paragraphNumber -gt [int]$document.Paragraphs.Count) {
-                Write-RestoreResult $false 'word_paragraph_out_of_range'
-            }
-            $paragraph = $document.Paragraphs.Item($paragraphNumber)
-            $range = $paragraph.Range
-            $offset = 0
-            if ($null -ne $wantedPosition.offset) { $offset = [int]$wantedPosition.offset }
-            if ($offset -lt 0 -or $offset -gt [int]$range.Characters.Count) {
-                Write-RestoreResult $false 'word_offset_out_of_range'
-            }
-            if ($offset -gt 0) { $null = $range.MoveStart(1, $offset) }
-            $range.Collapse(1)
-            $range.Select()
-            if ($requestedFields -gt 1) {
-                Write-RestoreResult $false 'word_combined_position_unverified'
-            }
-            Write-RestoreResult $true 'word_paragraph_verified'
-        }
-        if ($null -ne $wantedPosition.scroll_percent) {
-            $requestedPercent = [int][Math]::Round([double]$wantedPosition.scroll_percent)
-            $application.ActiveWindow.VerticalPercentScrolled = $requestedPercent
-            $actualPercent = [int]$application.ActiveWindow.VerticalPercentScrolled
-            $verified = [Math]::Abs($actualPercent - $requestedPercent) -le 2
-            if ($verified) {
-                Write-RestoreResult $true 'word_scroll_verified'
-            }
-            Write-RestoreResult $false 'word_scroll_unverified'
-        }
-        Write-RestoreResult $false 'position_not_recorded'
-    }
-
-    if ($app -eq 'excel') {
-        $workbook = Find-OpenDocument $application 'Workbooks' $wantedDocument $attachDeadline
-        if ($null -eq $workbook) {
-            Write-RestoreResult $false 'document_not_open'
-        }
-        $sheetName = [string]$wantedPosition.sheet
-        $cellAddress = ([string]$wantedPosition.cell).Replace('$', '').ToUpperInvariant()
-        $workbook.Activate()
-        $worksheet = $workbook.Worksheets.Item($sheetName)
-        $worksheet.Activate()
-        $range = $worksheet.Range($cellAddress)
-        $range.Select()
-        $application.Goto($range, $true) | Out-Null
-        $actualSheet = [string]$application.ActiveSheet.Name
-        $actualCell = ([string]$application.ActiveCell.Address($false, $false)).Replace('$', '').ToUpperInvariant()
-        $verified = (Test-SamePath ([string]$application.ActiveWorkbook.FullName) $wantedDocument) -and
-            ($actualSheet -ceq $sheetName) -and ($actualCell -ceq $cellAddress)
-        if ($verified) {
-            Write-RestoreResult $true 'excel_sheet_cell_verified'
-        }
-        Write-RestoreResult $false 'excel_sheet_cell_unverified'
-    }
-
-    if ($app -eq 'powerpoint') {
-        $presentation = Find-OpenDocument $application 'Presentations' $wantedDocument $attachDeadline
-        if ($null -eq $presentation) {
-            Write-RestoreResult $false 'document_not_open'
-        }
-        $requestedSlide = [int]$wantedPosition.slide
-        if ($requestedSlide -lt 1 -or $requestedSlide -gt [int]$presentation.Slides.Count) {
-            Write-RestoreResult $false 'powerpoint_slide_out_of_range'
-        }
-        $presentation.Windows.Item(1).Activate()
-        $slide = $presentation.Slides.Item($requestedSlide)
-        $slide.Select()
-        $actualSlide = [int]$application.ActiveWindow.View.Slide.SlideIndex
-        $verified = $actualSlide -eq $requestedSlide
-        if ($verified) {
-            Write-RestoreResult $true 'powerpoint_slide_verified'
-        }
-        Write-RestoreResult $false 'powerpoint_slide_unverified'
-    }
-    Write-RestoreResult $false 'unsupported_application'
-} catch {
-    Write-RestoreResult $false 'automation_failed'
-}
-"#;
+const OFFICE_AUTOMATION_SCRIPT: &str = concat!(
+    include_str!("office_position_helper.ps1"),
+    "\nInvoke-OfficePositionRestore\n"
+);
+#[cfg(windows)]
+const OFFICE_BASELINE_SCRIPT: &str = concat!(
+    include_str!("office_position_helper.ps1"),
+    "\nInvoke-OfficePositionBaseline\n"
+);
 
 #[cfg(windows)]
 trait OfficeAutomationHost: Send + Sync {
@@ -407,6 +293,17 @@ trait OfficeAutomationHost: Send + Sync {
         &self,
         request: &OfficePositionRequest,
     ) -> Result<PositionRestoreOutcome, PositionRestoreError>;
+
+    fn document_open_baseline(
+        &self,
+        _app: OfficeApp,
+        _suite: OfficeSuite,
+        _executable: &Path,
+        _application_version: Option<&str>,
+        _document: &Path,
+    ) -> OfficeDocumentOpenBaseline {
+        OfficeDocumentOpenBaseline::Unknown
+    }
 }
 
 #[cfg(windows)]
@@ -418,79 +315,39 @@ impl OfficeAutomationHost for WindowsPowerShellOfficeAutomation {
         &self,
         request: &OfficePositionRequest,
     ) -> Result<PositionRestoreOutcome, PositionRestoreError> {
-        use std::io::Read;
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
-
-        let powershell = windows_powershell_path().ok_or_else(|| {
-            PositionRestoreError::Failed("Windows PowerShell is unavailable".into())
-        })?;
         let position = serde_json::to_string(&request.position.to_json())
             .map_err(|_| PositionRestoreError::Failed("position could not be encoded".into()))?;
-        let mut child = Command::new(powershell)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-STA",
-                "-Command",
-                OFFICE_AUTOMATION_SCRIPT,
-            ])
-            .env(AUTOMATION_APP_ENV, request.app.adapter_id())
-            .env(AUTOMATION_SUITE_ENV, request.suite.as_str())
-            .env(AUTOMATION_EXECUTABLE_ENV, &request.executable)
-            .env(AUTOMATION_DOCUMENT_ENV, &request.document)
-            .env(AUTOMATION_POSITION_ENV, position)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|_| {
-                PositionRestoreError::Failed("Office automation helper could not start".into())
-            })?;
-
-        let deadline = Instant::now() + HELPER_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(PositionRestoreError::Failed(
-                        "Office automation helper timed out".into(),
-                    ));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(PositionRestoreError::Failed(
-                        "Office automation helper could not be monitored".into(),
-                    ));
-                }
-            }
-        };
-        if !status.success() {
-            return Err(PositionRestoreError::Failed(
-                "Office automation helper failed".into(),
-            ));
-        }
-        let mut output = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            stdout.read_to_end(&mut output).map_err(|_| {
-                PositionRestoreError::Failed("Office automation output failed".into())
-            })?;
-        }
-        let reply: serde_json::Value = serde_json::from_slice(&output).map_err(|_| {
-            PositionRestoreError::Failed("Office automation response was invalid".into())
-        })?;
+        let reply = run_office_helper(
+            OFFICE_AUTOMATION_SCRIPT,
+            std::time::Duration::from_secs(30),
+            |command| {
+                command
+                    .env(AUTOMATION_APP_ENV, request.app.adapter_id())
+                    .env(AUTOMATION_SUITE_ENV, request.suite.as_str())
+                    .env(AUTOMATION_EXECUTABLE_ENV, &request.executable)
+                    .env(
+                        AUTOMATION_VERSION_ENV,
+                        request.application_version.as_deref().unwrap_or_default(),
+                    )
+                    .env(AUTOMATION_DOCUMENT_ENV, &request.document)
+                    .env(AUTOMATION_POSITION_ENV, position)
+                    .env(
+                        AUTOMATION_PROCESS_ID_ENV,
+                        request.process_id.unwrap_or_default().to_string(),
+                    )
+                    .env(
+                        AUTOMATION_PROCESS_CREATION_ENV,
+                        request
+                            .process_creation_time_100ns
+                            .unwrap_or_default()
+                            .to_string(),
+                    )
+                    .env(
+                        AUTOMATION_HANDOFF_ENV,
+                        if request.handoff_allowed { "1" } else { "0" },
+                    );
+            },
+        )?;
         let verified = reply
             .get("verified")
             .and_then(serde_json::Value::as_bool)
@@ -510,6 +367,110 @@ impl OfficeAutomationHost for WindowsPowerShellOfficeAutomation {
             .map(str::to_owned);
         Ok(PositionRestoreOutcome { verified, detail })
     }
+
+    fn document_open_baseline(
+        &self,
+        app: OfficeApp,
+        suite: OfficeSuite,
+        executable: &Path,
+        application_version: Option<&str>,
+        document: &Path,
+    ) -> OfficeDocumentOpenBaseline {
+        let Ok(reply) = run_office_helper(
+            OFFICE_BASELINE_SCRIPT,
+            std::time::Duration::from_secs(8),
+            |command| {
+                command
+                    .env(BASELINE_APP_ENV, app.adapter_id())
+                    .env(BASELINE_SUITE_ENV, suite.as_str())
+                    .env(BASELINE_EXECUTABLE_ENV, executable)
+                    .env(
+                        BASELINE_VERSION_ENV,
+                        application_version.unwrap_or_default(),
+                    )
+                    .env(BASELINE_DOCUMENT_ENV, document);
+            },
+        ) else {
+            return OfficeDocumentOpenBaseline::Unknown;
+        };
+        match reply.get("status").and_then(serde_json::Value::as_str) {
+            Some("known_closed") => OfficeDocumentOpenBaseline::KnownClosed,
+            Some("known_open_or_ambiguous") => OfficeDocumentOpenBaseline::KnownOpenOrAmbiguous,
+            _ => OfficeDocumentOpenBaseline::Unknown,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_office_helper(
+    script: &str,
+    helper_timeout: std::time::Duration,
+    configure: impl FnOnce(&mut std::process::Command),
+) -> Result<serde_json::Value, PositionRestoreError> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let powershell = windows_powershell_path()
+        .ok_or_else(|| PositionRestoreError::Failed("Windows PowerShell is unavailable".into()))?;
+    let mut command = Command::new(powershell);
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-Command",
+        script,
+    ]);
+    configure(&mut command);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|_| {
+            PositionRestoreError::Failed("Office automation helper could not start".into())
+        })?;
+
+    let deadline = Instant::now() + helper_timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PositionRestoreError::Failed(
+                    "Office automation helper timed out".into(),
+                ));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PositionRestoreError::Failed(
+                    "Office automation helper could not be monitored".into(),
+                ));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(PositionRestoreError::Failed(
+            "Office automation helper failed".into(),
+        ));
+    }
+    let mut output = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout
+            .read_to_end(&mut output)
+            .map_err(|_| PositionRestoreError::Failed("Office automation output failed".into()))?;
+    }
+    serde_json::from_slice(&output)
+        .map_err(|_| PositionRestoreError::Failed("Office automation response was invalid".into()))
 }
 
 #[cfg(windows)]
@@ -549,9 +510,12 @@ mod system_restorer_tests {
             app: OfficeApp::Word,
             suite: OfficeSuite::Microsoft,
             executable: PathBuf::from(r"C:\Synthetic\WINWORD.EXE"),
+            application_version: Some("16.0.0".into()),
             document: PathBuf::from(r"C:\Synthetic\document.docx"),
             position: OfficePosition::PowerPoint { slide: 1 },
-            process_id: None,
+            process_id: Some(101),
+            process_creation_time_100ns: Some(1_700_000_000_000_000_101),
+            handoff_allowed: false,
         };
         assert!(matches!(
             restorer.restore_position(&mismatch),
@@ -563,12 +527,15 @@ mod system_restorer_tests {
             app: OfficeApp::Excel,
             suite: OfficeSuite::Microsoft,
             executable: PathBuf::from(r"C:\Synthetic\EXCEL.EXE"),
+            application_version: Some("16.0.0".into()),
             document: PathBuf::from("relative.xlsx"),
             position: OfficePosition::Excel {
                 sheet: "Sheet1".to_owned(),
                 cell: "A1".to_owned(),
             },
-            process_id: None,
+            process_id: Some(102),
+            process_creation_time_100ns: Some(1_700_000_000_000_000_102),
+            handoff_allowed: false,
         };
         #[cfg(windows)]
         assert!(matches!(
@@ -586,9 +553,12 @@ mod system_restorer_tests {
             app: OfficeApp::Word,
             suite: OfficeSuite::Wps,
             executable: PathBuf::from(r"C:\Synthetic\WINWORD.EXE"),
+            application_version: Some("12.1.0.30323".into()),
             document: PathBuf::from(r"C:\Synthetic\document.docx"),
             position: OfficePosition::Word(WordReadingPosition::page(1)),
-            process_id: None,
+            process_id: Some(103),
+            process_creation_time_100ns: Some(1_700_000_000_000_000_103),
+            handoff_allowed: false,
         };
         #[cfg(windows)]
         assert!(matches!(
@@ -609,6 +579,10 @@ mod system_restorer_tests {
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_EXECUTABLE"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_DOCUMENT"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_POSITION"));
+        assert!(
+            OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_PROCESS_CREATION_TIME")
+        );
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("$env:THENDOCK_OFFICE_RESTORE_HANDOFF_ALLOWED"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'Word.Application'"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'Excel.Application'"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'PowerPoint.Application'"));
@@ -616,8 +590,8 @@ mod system_restorer_tests {
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'KET.Application'"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'KWPP.Application'"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("Test-ApplicationDirectory"));
-        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Get-AttachedApplication"));
-        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Find-OpenDocument"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Resolve-UniqueOfficeTarget"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Get-UniqueMatchingDocument"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("AddSeconds(24)"));
         assert!(OFFICE_AUTOMATION_SCRIPT.contains("'application_identity_mismatch'"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains("New-Object -ComObject"));
@@ -629,6 +603,166 @@ mod system_restorer_tests {
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains(".TypeText"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains(".Paste"));
         assert!(!OFFICE_AUTOMATION_SCRIPT.contains(".Delete"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_pins_the_launched_process_and_verifies_word_readback() {
+        assert!(
+            OFFICE_AUTOMATION_SCRIPT.contains("THENDOCK_OFFICE_RESTORE_PROCESS_ID"),
+            "the helper must identify the application launched for this confirmed restore"
+        );
+        assert!(
+            OFFICE_AUTOMATION_SCRIPT.contains("Get-UniqueMatchingDocument"),
+            "multiple matching instances or documents must be rejected conservatively"
+        );
+        assert!(
+            OFFICE_AUTOMATION_SCRIPT.contains("Test-WordPositionReadback"),
+            "Word success must come from an independent selection readback"
+        );
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("THENDOCK_OFFICE_RESTORE_VERSION"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("THENDOCK_OFFICE_RESTORE_PROCESS_CREATION_TIME"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Test-ResolvedTargetIdentity"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("Get-DocumentOpenBaselineFromCandidates"));
+        assert!(OFFICE_AUTOMATION_SCRIPT.contains("word_multi_window_ambiguous"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_synthetic_contract_covers_ambiguity_unavailable_and_readback() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("office_position_helper_contract.ps1");
+        let output = std::process::Command::new(
+            windows_powershell_path().expect("Windows PowerShell is installed"),
+        )
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+        ])
+        .arg("-File")
+        .arg(&script)
+        .output()
+        .expect("run the synthetic Office helper contract");
+        assert!(
+            output.status.success(),
+            "Office helper contract failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_entry_without_launch_pid_returns_conservative_json() {
+        let directory = tempfile::tempdir().expect("temporary helper directory");
+        let script = directory.path().join("entry.ps1");
+        std::fs::write(&script, OFFICE_AUTOMATION_SCRIPT).expect("write synthetic entry script");
+        let output = std::process::Command::new(
+            windows_powershell_path().expect("Windows PowerShell is installed"),
+        )
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+        ])
+        .arg("-File")
+        .arg(&script)
+        .env(AUTOMATION_APP_ENV, "word")
+        .env(AUTOMATION_SUITE_ENV, "wps")
+        .env(AUTOMATION_EXECUTABLE_ENV, r"C:\Synthetic\wps.exe")
+        .env(AUTOMATION_DOCUMENT_ENV, r"C:\Synthetic\document.docx")
+        .env(AUTOMATION_POSITION_ENV, r#"{"page":1}"#)
+        .env(AUTOMATION_PROCESS_ID_ENV, "")
+        .env(AUTOMATION_PROCESS_CREATION_ENV, "")
+        .env(AUTOMATION_VERSION_ENV, "12.1.0.30323")
+        .env(AUTOMATION_HANDOFF_ENV, "0")
+        .output()
+        .expect("run the Office helper entry");
+        assert!(output.status.success(), "{output:?}");
+        let reply: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid helper JSON");
+        assert_eq!(reply["verified"], serde_json::Value::Bool(false));
+        assert_eq!(reply["detail"], "launch_process_unverified");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_baseline_entry_rejects_invalid_identity_without_touching_office() {
+        let directory = tempfile::tempdir().expect("temporary baseline helper directory");
+        let script = directory.path().join("baseline.ps1");
+        std::fs::write(&script, OFFICE_BASELINE_SCRIPT).expect("write baseline entry script");
+        let output = std::process::Command::new(
+            windows_powershell_path().expect("Windows PowerShell is installed"),
+        )
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+        ])
+        .arg("-File")
+        .arg(&script)
+        .env(BASELINE_APP_ENV, "unsupported")
+        .env(BASELINE_SUITE_ENV, "wps")
+        .env(BASELINE_EXECUTABLE_ENV, r"C:\Synthetic\wps.exe")
+        .env(BASELINE_DOCUMENT_ENV, r"C:\Synthetic\document.docx")
+        .env(BASELINE_VERSION_ENV, "12.1.0.30323")
+        .output()
+        .expect("run the Office baseline helper entry");
+        assert!(output.status.success(), "{output:?}");
+        let reply: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid baseline helper JSON");
+        assert_eq!(reply["status"], "unknown");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_launch_process_is_rejected_before_the_com_helper_runs() {
+        let restorer = SystemOfficePositionRestorer::new();
+        let mut request = OfficePositionRequest {
+            app: OfficeApp::Word,
+            suite: OfficeSuite::Microsoft,
+            executable: PathBuf::from(r"C:\Synthetic\WINWORD.EXE"),
+            application_version: Some("16.0.0".into()),
+            document: PathBuf::from(r"C:\Synthetic\document.docx"),
+            position: OfficePosition::Word(WordReadingPosition::page(1)),
+            process_id: None,
+            process_creation_time_100ns: Some(1_700_000_000_000_000_105),
+            handoff_allowed: false,
+        };
+        assert!(matches!(
+            restorer.restore_position(&request),
+            Err(PositionRestoreError::Failed(message))
+                if message.contains("launched process id")
+        ));
+
+        request.suite = OfficeSuite::Wps;
+        request.executable = PathBuf::from(r"C:\Synthetic\wps.exe");
+        request.application_version = None;
+        request.process_id = Some(101);
+        request.process_creation_time_100ns = Some(1_700_000_000_000_000_101);
+        assert!(matches!(
+            restorer.restore_position(&request),
+            Err(PositionRestoreError::Failed(message))
+                if message.contains("observed executable version")
+        ));
+
+        request.suite = OfficeSuite::Microsoft;
+        request.executable = PathBuf::from(r"C:\Synthetic\WINWORD.EXE");
+        request.application_version = Some("16.0.0".into());
+        request.process_creation_time_100ns = None;
+        assert!(matches!(
+            restorer.restore_position(&request),
+            Err(PositionRestoreError::Failed(message))
+                if message.contains("process creation time")
+        ));
     }
 
     #[cfg(windows)]
@@ -654,6 +788,13 @@ mod system_restorer_tests {
             ) -> Result<PositionRestoreOutcome, PositionRestoreError> {
                 assert_eq!(request.app, OfficeApp::Word);
                 assert_eq!(request.suite, OfficeSuite::Wps);
+                assert_eq!(request.application_version.as_deref(), Some("12.1.0.30323"));
+                assert_eq!(request.process_id, Some(104));
+                assert!(request.handoff_allowed);
+                assert_eq!(
+                    request.process_creation_time_100ns,
+                    Some(1_700_000_000_000_000_104)
+                );
                 assert_eq!(
                     request.position,
                     OfficePosition::Word(WordReadingPosition::page(3))
@@ -663,6 +804,22 @@ mod system_restorer_tests {
                     detail: Some("word_page_verified".into()),
                 })
             }
+
+            fn document_open_baseline(
+                &self,
+                app: OfficeApp,
+                suite: OfficeSuite,
+                executable: &Path,
+                application_version: Option<&str>,
+                document: &Path,
+            ) -> OfficeDocumentOpenBaseline {
+                assert_eq!(app, OfficeApp::Word);
+                assert_eq!(suite, OfficeSuite::Wps);
+                assert_eq!(executable, Path::new(r"C:\Synthetic\wps.exe"));
+                assert_eq!(application_version, Some("12.1.0.30323"));
+                assert_eq!(document, Path::new(r"C:\Synthetic\document.docx"));
+                OfficeDocumentOpenBaseline::KnownClosed
+            }
         }
 
         let restorer = SystemOfficePositionRestorer::with_host(Arc::new(StubHost));
@@ -670,9 +827,12 @@ mod system_restorer_tests {
             app: OfficeApp::Word,
             suite: OfficeSuite::Wps,
             executable: PathBuf::from(r"C:\Synthetic\wps.exe"),
+            application_version: Some("12.1.0.30323".into()),
             document: PathBuf::from(r"C:\Synthetic\document.docx"),
             position: OfficePosition::Word(WordReadingPosition::page(3)),
-            process_id: None,
+            process_id: Some(104),
+            process_creation_time_100ns: Some(1_700_000_000_000_000_104),
+            handoff_allowed: true,
         };
         assert_eq!(
             restorer.restore_position(&request).unwrap(),
@@ -684,6 +844,16 @@ mod system_restorer_tests {
         assert_eq!(
             restorer.support(OfficeApp::Word),
             CapabilitySupport::Partial
+        );
+        assert_eq!(
+            restorer.document_open_baseline(
+                OfficeApp::Word,
+                OfficeSuite::Wps,
+                Path::new(r"C:\Synthetic\wps.exe"),
+                Some("12.1.0.30323"),
+                Path::new(r"C:\Synthetic\document.docx"),
+            ),
+            OfficeDocumentOpenBaseline::KnownClosed
         );
     }
 }

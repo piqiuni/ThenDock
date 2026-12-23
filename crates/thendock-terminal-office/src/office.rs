@@ -13,7 +13,8 @@ use crate::launcher::{LaunchRequest, ProcessLauncher, SystemProcessLauncher};
 use crate::positions::{parse_office_position, OfficePosition};
 use crate::probe::{AppProbe, FileProbe, OfficeSuite};
 use crate::restorer::{
-    OfficePositionRequest, OfficePositionRestorer, SystemOfficePositionRestorer,
+    OfficeDocumentOpenBaseline, OfficePositionRequest, OfficePositionRestorer,
+    SystemOfficePositionRestorer,
 };
 use crate::system_probe::SystemFileProbe;
 use crate::version::compare_file_version;
@@ -766,7 +767,21 @@ impl OfficeAdapter {
             self.store_outcome(item.id.clone(), result.clone());
             return Ok(result);
         }
-        let application_label = application_name(action.suite, self.app);
+        let application_label = match action
+            .app_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+        {
+            Some(version) => format!(
+                "{} version {version}",
+                application_name(action.suite, self.app)
+            ),
+            None => format!(
+                "{} (version unavailable)",
+                application_name(action.suite, self.app)
+            ),
+        };
         let document_ready = matches!(
             self.files.metadata(&action.document),
             Ok(metadata) if metadata.exists && metadata.is_file
@@ -779,6 +794,14 @@ impl OfficeAdapter {
             self.store_outcome(item.id.clone(), result.clone());
             return Ok(result);
         }
+        let handoff_allowed = matches!(&action.position, PreparedPosition::Attempt(_))
+            && self.restorer.document_open_baseline(
+                self.app,
+                action.suite,
+                &action.executable,
+                action.app_version.as_deref(),
+                &action.document,
+            ) == OfficeDocumentOpenBaseline::KnownClosed;
         let request = LaunchRequest::new(action.executable.clone()).arg(action.document.clone());
         let result = match self.launcher.launch(&request) {
             Err(error) => RestoreItemResult {
@@ -798,9 +821,12 @@ impl OfficeAdapter {
                         app: self.app,
                         suite: action.suite,
                         executable: action.executable.clone(),
+                        application_version: action.app_version.clone(),
                         document: action.document.clone(),
                         position: position.clone(),
                         process_id: outcome.pid,
+                        process_creation_time_100ns: outcome.process_creation_time_100ns,
+                        handoff_allowed,
                     };
                     match self.restorer.restore_position(&restore_request) {
                         Ok(position_outcome) if position_outcome.verified => RestoreItemResult {
@@ -1175,6 +1201,14 @@ mod tests {
         assert_eq!(
             position_readback_status(Some("word_combined_position_unverified")),
             Some("word_combined_position_unverified")
+        );
+        assert_eq!(
+            position_readback_status(Some("ambiguous_open_target")),
+            Some("ambiguous_open_target")
+        );
+        assert_eq!(
+            position_readback_status(Some("application_version_unverified")),
+            Some("application_version_unverified")
         );
         assert_eq!(position_readback_status(Some(" C:/private/path ")), None);
         assert_eq!(position_readback_status(Some("two words")), None);
