@@ -25,7 +25,10 @@ use thendock_mcp::{ApplicationService, DeleteHistoryRequest, EvidenceAccess, Ser
 use thiserror::Error;
 
 use crate::{
-    assets::{APP_JS, INDEX_HTML, STYLES_CSS},
+    assets::{
+        APP_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML, QUICK_SEARCH_JS,
+        SHELL_BRIDGE_JS, STYLES_CSS,
+    },
     demo::{MemoryBlobStore, MemoryContextStore},
     lifecycle::{ThemePreference, TrayStatus, UiLifecycle},
     ocr::{OcrAction, OcrService, OcrStatus, OcrStatusProvider, SyntheticOcrEngine},
@@ -673,6 +676,26 @@ async fn styles_css() -> Response {
     asset_response(STYLES_CSS, "text/css; charset=utf-8")
 }
 
+async fn modules_panel_js() -> Response {
+    asset_response(MODULES_PANEL_JS, "text/javascript; charset=utf-8")
+}
+
+async fn shell_bridge_js() -> Response {
+    asset_response(SHELL_BRIDGE_JS, "text/javascript; charset=utf-8")
+}
+
+async fn quick_search_html() -> Response {
+    asset_response(QUICK_SEARCH_HTML, "text/html; charset=utf-8")
+}
+
+async fn quick_search_js() -> Response {
+    asset_response(QUICK_SEARCH_JS, "text/javascript; charset=utf-8")
+}
+
+async fn quick_search_css() -> Response {
+    asset_response(QUICK_SEARCH_CSS, "text/css; charset=utf-8")
+}
+
 fn asset_response(body: &'static str, content_type: &'static str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
@@ -1048,6 +1071,11 @@ fn build_router(
     let public = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/modules-panel.js", get(modules_panel_js))
+        .route("/shell-bridge.js", get(shell_bridge_js))
+        .route("/quick-search.html", get(quick_search_html))
+        .route("/quick-search.js", get(quick_search_js))
+        .route("/quick-search.css", get(quick_search_css))
         .route("/styles.css", get(styles_css));
     let protected = Router::new()
         .route("/healthz", get(health))

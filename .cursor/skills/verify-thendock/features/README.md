@@ -38,6 +38,9 @@ JSON `cli` helper from `scripts/search.cjs`. Never load a personal fixture.
 - [Module switches and resource release](modules.md): persisted independent
   switches, dependencies, cross-process stop/restart, OCR resource interface and
   the separately authorized Windows measurement procedure.
+- [Modules and native quick search](modules-quick-search.md): controlled module
+  panel, dependency/fail-closed states, authenticated quick-search surface,
+  keyboard target IPC and host hotkey/session reuse.
 - [Local OCR](ocr.md): default-off Windows.Media.Ocr, masked evidence
   eligibility, English/Chinese synthetic fixtures, progress/cancel/restart,
   missing-language degradation and deletion/expiry cleanup.

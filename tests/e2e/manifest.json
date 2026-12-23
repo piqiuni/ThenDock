@@ -11,7 +11,8 @@
       "evidence-inspector",
       "settings",
       "settings-empty",
-      "native-shell"
+      "native-shell",
+      "modules-quick-search"
     ]
   },
   "required_features": [
@@ -21,7 +22,8 @@
     "evidence-inspector",
     "settings",
     "settings-empty",
-    "native-shell"
+    "native-shell",
+    "modules-quick-search"
   ],
   "features": {
     "search": {
@@ -50,6 +52,10 @@
     },
     "native-shell": {
       "runner": "features/native-shell.cjs",
+      "synthetic": true
+    },
+    "modules-quick-search": {
+      "runner": "features/modules-quick-search.cjs",
       "synthetic": true
     }
   }

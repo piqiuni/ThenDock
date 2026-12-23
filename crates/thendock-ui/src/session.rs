@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +105,15 @@ impl UiSessionSecret {
 pub struct UiSessionLaunch {
     endpoint: String,
     secret: UiSessionSecret,
+    presentation: UiPresentation,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UiPresentation {
+    #[default]
+    Main,
+    QuickSearch,
 }
 
 impl fmt::Debug for UiSessionLaunch {
@@ -112,6 +121,7 @@ impl fmt::Debug for UiSessionLaunch {
         formatter
             .debug_struct("UiSessionLaunch")
             .field("endpoint", &self.endpoint)
+            .field("presentation", &self.presentation)
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -119,17 +129,40 @@ impl fmt::Debug for UiSessionLaunch {
 
 impl UiSessionLaunch {
     pub fn new(endpoint: String, secret: UiSessionSecret) -> Self {
-        Self { endpoint, secret }
+        Self {
+            endpoint,
+            secret,
+            presentation: UiPresentation::Main,
+        }
+    }
+
+    pub fn with_presentation(mut self, presentation: UiPresentation) -> Self {
+        self.presentation = presentation;
+        self
     }
 
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
-    pub fn read_stdin(reader: &mut impl Read) -> io::Result<Self> {
-        let mut input = String::new();
-        reader.take(16 * 1024).read_to_string(&mut input)?;
-        Self::from_json(&input)
+    pub fn presentation(&self) -> UiPresentation {
+        self.presentation
+    }
+
+    /// Reads exactly one launch line while leaving the stream open for host
+    /// commands. The resident tray keeps this stdin pipe for the UI lifetime.
+    pub fn read_stdin(reader: &mut impl BufRead) -> io::Result<Self> {
+        let mut input = Vec::new();
+        reader.take(16 * 1024).read_until(b'\n', &mut input)?;
+        if input.is_empty() || input.len() >= 16 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "UI session launch line is missing or too large",
+            ));
+        }
+        let text = std::str::from_utf8(&input)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        Self::from_json(text)
     }
 
     pub fn from_json(input: &str) -> io::Result<Self> {
@@ -139,6 +172,8 @@ impl UiSessionLaunch {
             endpoint: String,
             bearer_token: String,
             csrf_token: String,
+            #[serde(default)]
+            presentation: UiPresentation,
         }
 
         let wire: LaunchWire = serde_json::from_str(input)
@@ -151,7 +186,11 @@ impl UiSessionLaunch {
         }
         let endpoint = validated_loopback_endpoint(&wire.endpoint)?;
         let secret = UiSessionSecret::from_tokens(&wire.bearer_token, &wire.csrf_token)?;
-        Ok(Self { endpoint, secret })
+        Ok(Self {
+            endpoint,
+            secret,
+            presentation: wire.presentation,
+        })
     }
 
     pub fn bearer_token(&self) -> &str {
@@ -169,6 +208,7 @@ impl UiSessionLaunch {
             endpoint: &'a str,
             bearer_token: &'a str,
             csrf_token: &'a str,
+            presentation: UiPresentation,
         }
         serde_json::to_writer(
             &mut *writer,
@@ -177,6 +217,7 @@ impl UiSessionLaunch {
                 endpoint: &self.endpoint,
                 bearer_token: self.secret.bearer_token(),
                 csrf_token: self.secret.csrf_token(),
+                presentation: self.presentation,
             },
         )
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -311,5 +352,22 @@ mod tests {
             );
             assert!(UiSessionLaunch::from_json(&wire).is_err(), "{endpoint}");
         }
+    }
+
+    #[test]
+    fn launch_line_keeps_the_control_stream_open_for_followup_commands() {
+        let secret = UiSessionSecret::generate().expect("session");
+        let launch = UiSessionLaunch::new("http://127.0.0.1:45678".to_owned(), secret)
+            .with_presentation(UiPresentation::QuickSearch);
+        let mut wire = Vec::new();
+        launch.write_stdin(&mut wire).expect("serialize launch");
+        wire.extend_from_slice(b"{\"action\":\"focus_quick_search\"}\n");
+        let mut reader = wire.as_slice();
+
+        let decoded = UiSessionLaunch::read_stdin(&mut reader).expect("decode launch line");
+        assert_eq!(decoded.presentation(), UiPresentation::QuickSearch);
+        let mut command = String::new();
+        reader.read_line(&mut command).expect("next command");
+        assert_eq!(command, "{\"action\":\"focus_quick_search\"}\n");
     }
 }

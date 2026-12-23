@@ -143,11 +143,12 @@ selection, intentional missing-image isolation and independent CLI readback),
 `evidence-inspector` (side-by-side observation review, controlled zoom,
 stale-image isolation, explicit permission denial and confirmed deletion with
 derived OCR cleanup), `settings` (application theme, graceful close, new-port
-and abnormal recovery) and `settings-empty` (fresh-directory close/restart).
-`Quick` remains the short `search` profile; `native-shell` proves the read-only
-native session bridge, authenticated image fetch, theme IPC and native close
-message without test harness HTTP-header injection. Every required CI feature
-is checked for manifest coverage.
+and abnormal recovery), `settings-empty` (fresh-directory close/restart),
+`native-shell` (read-only session bridge, authenticated image fetch, theme IPC
+and native close without harness HTTP headers), and `modules-quick-search`
+(eight-module dependency and fail-closed controls, resource snapshot,
+authenticated quick-search window keyboard flow and main-window target
+navigation). Every required CI feature is checked for manifest coverage.
 
 These results are synthetic automation evidence. They do not establish real
 recording, lock-screen behavior, native tray operation, third-party restore,

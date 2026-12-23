@@ -1,12 +1,14 @@
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use thendock_core::{CoreError, CoreResult};
 use thendock_ui::{
-    UiServer, UiServerConfig, UiServerError, UiService, UiSessionLaunch, UiSessionSecret,
+    UiPresentation, UiServer, UiServerConfig, UiServerError, UiService, UiSessionLaunch,
+    UiSessionSecret, UiShellCommand,
 };
 use tokio::sync::{watch, Mutex};
 
@@ -20,6 +22,14 @@ pub(crate) enum UiSessionOpen {
 pub(crate) trait UiChildHandle: Send {
     fn is_running(&mut self) -> bool;
     fn focus(&mut self) -> CoreResult<()>;
+    fn supports_commands(&self) -> bool {
+        false
+    }
+    fn send_command(&mut self, _command: &UiShellCommand) -> CoreResult<()> {
+        Err(CoreError::Unavailable(
+            "ui_child_commands_unavailable".into(),
+        ))
+    }
     fn terminate(&mut self);
 }
 
@@ -62,14 +72,73 @@ impl OnDemandUiHost {
         let mut active = self.active.lock().await;
         if let Some(session) = active.as_mut() {
             if !session.join.is_finished() && session.child.is_running() {
-                session.child.focus()?;
-                return Ok(UiSessionOpen::Focused);
+                if session.child.supports_commands() {
+                    if session
+                        .child
+                        .send_command(&UiShellCommand::ShowMain { target: None })
+                        .is_ok()
+                    {
+                        return Ok(UiSessionOpen::Focused);
+                    }
+                } else {
+                    session.child.focus()?;
+                    return Ok(UiSessionOpen::Focused);
+                }
             }
             if let Some(expired) = active.take() {
                 stop_session(expired).await;
             }
         }
+        self.start_session(&mut active, UiPresentation::Main).await
+    }
 
+    pub(crate) async fn dispatch(&self, command: UiShellCommand) -> CoreResult<()> {
+        let mut active = self.active.lock().await;
+        if let Some(session) = active.as_mut() {
+            if !session.join.is_finished() && session.child.is_running() {
+                if !session.child.supports_commands() {
+                    if matches!(&command, UiShellCommand::ShowMain { .. }) {
+                        session.child.focus()?;
+                        return Ok(());
+                    }
+                    return Err(CoreError::Unavailable(
+                        "ui_child_commands_unavailable".into(),
+                    ));
+                }
+                match session.child.send_command(&command) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        if matches!(&command, UiShellCommand::ShowMain { .. }) {
+                            session.child.focus()?;
+                            return Ok(());
+                        }
+                        if let Some(expired) = active.take() {
+                            stop_session(expired).await;
+                        }
+                        let _ = error;
+                    }
+                }
+            } else if let Some(expired) = active.take() {
+                stop_session(expired).await;
+            }
+        }
+
+        let presentation = match command {
+            UiShellCommand::OpenQuickSearch | UiShellCommand::FocusQuickSearch => {
+                UiPresentation::QuickSearch
+            }
+            UiShellCommand::ShowMain { .. } => UiPresentation::Main,
+            UiShellCommand::CloseQuickSearch => return Ok(()),
+        };
+        self.start_session(&mut active, presentation).await?;
+        Ok(())
+    }
+
+    async fn start_session(
+        &self,
+        active: &mut Option<ActiveUiSession>,
+        presentation: UiPresentation,
+    ) -> CoreResult<UiSessionOpen> {
         let secret = UiSessionSecret::generate().map_err(|error| {
             CoreError::Unavailable(format!("ui_session_credentials_unavailable: {error}"))
         })?;
@@ -85,9 +154,12 @@ impl OnDemandUiHost {
         )
         .await
         .map_err(|error| CoreError::Unavailable(format!("ui_session_bind_failed: {error}")))?;
-        let launch = server.session_launch().map_err(|error| {
-            CoreError::Unavailable(format!("ui_session_launch_unavailable: {error}"))
-        })?;
+        let launch = server
+            .session_launch()
+            .map_err(|error| {
+                CoreError::Unavailable(format!("ui_session_launch_unavailable: {error}"))
+            })?
+            .with_presentation(presentation);
         let (stop, mut stop_rx) = watch::channel(false);
         let join = tokio::spawn(async move {
             server
@@ -189,6 +261,7 @@ impl UiProcessChildLauncher {
 
 struct ProcessUiChild {
     child: Child,
+    stdin: Option<ChildStdin>,
 }
 
 impl UiChildHandle for ProcessUiChild {
@@ -198,6 +271,23 @@ impl UiChildHandle for ProcessUiChild {
 
     fn focus(&mut self) -> CoreResult<()> {
         focus_process_window(self.child.id())
+    }
+
+    fn supports_commands(&self) -> bool {
+        true
+    }
+
+    fn send_command(&mut self, command: &UiShellCommand) -> CoreResult<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| CoreError::Unavailable("ui_child_command_channel_unavailable".into()))?;
+        serde_json::to_writer(&mut *stdin, command)
+            .map_err(|_| CoreError::Unavailable("ui_child_command_encode_failed".into()))?;
+        stdin
+            .write_all(b"\n")
+            .and_then(|()| stdin.flush())
+            .map_err(|_| CoreError::Unavailable("ui_child_command_write_failed".into()))
     }
 
     fn terminate(&mut self) {
@@ -214,21 +304,22 @@ impl UiChildLauncher for UiProcessChildLauncher {
             .command()
             .spawn()
             .map_err(|error| CoreError::Unavailable(format!("ui_child_launch_failed: {error}")))?;
-        let write_result = child
+        let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| CoreError::Unavailable("ui_child_stdin_unavailable".into()))
-            .and_then(|mut stdin| {
-                session
-                    .write_stdin(&mut stdin)
-                    .map_err(|_| CoreError::Unavailable("ui_child_credential_write_failed".into()))
-            });
+            .ok_or_else(|| CoreError::Unavailable("ui_child_stdin_unavailable".into()))?;
+        let write_result = session
+            .write_stdin(&mut stdin)
+            .map_err(|_| CoreError::Unavailable("ui_child_credential_write_failed".into()));
         if let Err(error) = write_result {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
         }
-        Ok(Box::new(ProcessUiChild { child }))
+        Ok(Box::new(ProcessUiChild {
+            child,
+            stdin: Some(stdin),
+        }))
     }
 }
 
@@ -314,7 +405,9 @@ mod tests {
         launches: AtomicUsize,
         focuses: AtomicUsize,
         running: AtomicBool,
+        commands_enabled: AtomicBool,
         launch_json: StdMutex<Vec<Value>>,
+        commands: StdMutex<Vec<UiShellCommand>>,
     }
 
     struct FakeLauncher {
@@ -333,6 +426,24 @@ mod tests {
 
         fn focus(&mut self) -> CoreResult<()> {
             self.state.focuses.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn supports_commands(&self) -> bool {
+            self.state.commands_enabled.load(Ordering::SeqCst)
+        }
+
+        fn send_command(&mut self, command: &UiShellCommand) -> CoreResult<()> {
+            if !self.supports_commands() {
+                return Err(CoreError::Unavailable(
+                    "ui_child_commands_unavailable".into(),
+                ));
+            }
+            self.state
+                .commands
+                .lock()
+                .expect("commands lock")
+                .push(command.clone());
             Ok(())
         }
 
@@ -496,5 +607,54 @@ mod tests {
                 .program,
             directory.path().join("thendock-ui.exe")
         );
+    }
+
+    #[tokio::test]
+    async fn quick_search_commands_reuse_one_quick_session_and_send_target_to_main() {
+        use thendock_ui::QuickSearchTarget;
+
+        let state = Arc::new(FakeState::default());
+        state.commands_enabled.store(true, Ordering::SeqCst);
+        let host = Arc::new(OnDemandUiHost::new(
+            "127.0.0.1:0".parse().expect("loopback"),
+            Arc::new(DemoServiceFactory),
+            Arc::new(FakeLauncher {
+                state: Arc::clone(&state),
+                fail: false,
+            }),
+        ));
+
+        host.dispatch(UiShellCommand::OpenQuickSearch)
+            .await
+            .expect("open quick search");
+        host.dispatch(UiShellCommand::FocusQuickSearch)
+            .await
+            .expect("focus quick search");
+        let target = QuickSearchTarget::Observation {
+            observation_id: "obs-synthetic".to_owned(),
+        };
+        host.dispatch(UiShellCommand::ShowMain {
+            target: Some(target.clone()),
+        })
+        .await
+        .expect("show main target");
+        host.dispatch(UiShellCommand::CloseQuickSearch)
+            .await
+            .expect("close quick search");
+
+        assert_eq!(state.launches.load(Ordering::SeqCst), 1);
+        let launch = state.launch_json.lock().expect("launch lock")[0].clone();
+        assert_eq!(launch["presentation"], "quick_search");
+        assert_eq!(
+            *state.commands.lock().expect("commands lock"),
+            vec![
+                UiShellCommand::FocusQuickSearch,
+                UiShellCommand::ShowMain {
+                    target: Some(target)
+                },
+                UiShellCommand::CloseQuickSearch,
+            ]
+        );
+        host.shutdown().await;
     }
 }

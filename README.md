@@ -46,6 +46,7 @@ HTTP 管理端口，每次 Open 才创建独立会话并拉起或聚焦唯一 `t
 - 暂停与记录授权统一来自 `RecordingController`。未同意、拒绝、未知或暂停状态都不能恢复采集；UI 托盘的暂停/恢复会暂停活动监听并关闭抓取会话，恢复后不会补跑暂停期间的截图 tick；暂停期间过期清理继续执行。授权记录损坏或版本未知时按 `unknown` 拒绝。
 - 每次显式保存授权都会生成新的加密 transition 标识。已运行的无参数 UI/`run`/`ui` scheduler 在每个监督周期（默认 250 ms）对账该持久标识：另一进程写入 `denied`、`undecided` 或 `unknown` 后，当前进程会撤销内存授权并停止 activity/capture，不再继续写入；随后显式写入新的 `granted` transition 会启动一次。用户手动暂停后，重复读取或再次保存 `granted` 不会越过暂停自动恢复，必须由用户明确执行恢复。
 - 独立模块开关通过 `thendock modules [--enable A,B] [--disable A,B] [--reset-defaults] [--json]` 管理，并以加密配置持久化。`screen_capture` 依赖有效的 `activity` 隐私清单；停用活动会同时停用截图。`ocr` 默认关闭，生产组合根通过 `ModuleStateSource::availability(Ocr)` 向按需 OCR worker 暴露统一资源门禁。MCP、恢复适配器及 Agent 适配器在执行前复核开关；配置损坏时所有模块按 fail-closed 停用，需显式 `--reset-defaults`。
+- 独立 App 的“模块与资源”面板展示同一套 8 模块配置态、生效态、依赖阻塞、资源策略延后原因与运行计数，并为损坏配置提供显式恢复默认入口。常驻托盘注册全局 `Ctrl+Alt+K`，按需复用唯一 UI 会话打开独立置顶快捷搜索窗，支持中文短词、文件名、网址和带标点报错，以及方向键、Enter 定位与 Esc 关闭。
 - 生产 OCR 使用本机 Windows.Media.Ocr，默认关闭且不下载语言包；只处理经隐私遮罩后由生产采集保存、并带独立加密资格标记的视觉证据。启用后新捕获的合格证据会直接通知空闲 worker 入队，无需重启或全表重扫；停用时不会入队，重新启用再对账补齐。预填 `ocr_text` 不计作识别成功；停用、取消、删除或保留期到期会停止 worker、释放识别语言缓存并同步清理派生状态与搜索数据。
 - UI 主题由应用按数据目录加密保存，点击主题按钮或传入 `--theme` 会更新该设置；浏览器 `localStorage` 只作当前源的绘制缓存，因此主题可随同数据目录在新端口恢复，筛选与选择等临时页面状态不作跨端口承诺。
 - 普通 `run`/`ui` 中，UI 窗口关闭、诊断浏览器退出、Ctrl+C 或 `--duration` 到期都会停止活动监听、释放抓取会话、等待后台线程退出并注销录制状态订阅。`tray` 中的 UI 子进程或诊断浏览器退出只撤销本次会话监听，后台 controller 和 scheduler 保持；重复 Open 只聚焦已有实例。托盘“Exit ThenDock”、Ctrl+C 或 `--duration` 才停止任务并关闭任何仍存活的会话子进程。原生菜单提供状态、打开、暂停、15 分钟暂停、手动恢复和退出；菜单不能授予记录同意。每个数据目录用一个 Windows 命名互斥锁阻止第二个托盘宿主重复创建 scheduler。
