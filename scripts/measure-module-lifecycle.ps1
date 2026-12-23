@@ -21,21 +21,31 @@ param(
     [ValidateRange(1, 60)][int]$SampleIntervalSeconds = 1,
     [ValidateRange(0, 256)][double]$MemoryReturnToleranceMb = 4.0,
     [ValidateRange(0, 16)][int]$ThreadHandleTolerance = 0,
+    [switch]$SessionStdin,
     [switch]$AuthorizedDedicatedEnvironment
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-beta-common.ps1')
+. (Join-Path $PSScriptRoot 'thendock-runtime-session.ps1')
 $LifecycleModuleNames = @(
     'activity', 'screen_capture', 'ocr', 'indexing', 'compression',
     'agent_adapters', 'restore_adapters', 'mcp'
 )
 $healthClient = $null
+$runtimeSession = $null
+$readyEndpoint = $null
 
 if (-not $AuthorizedDedicatedEnvironment) {
     [Console]::Error.WriteLine(
         'error: module lifecycle measurement requires -AuthorizedDedicatedEnvironment on a dedicated isolated Windows desktop.'
+    )
+    exit 2
+}
+if (-not $SessionStdin) {
+    [Console]::Error.WriteLine(
+        'error: module lifecycle measurement requires one-time UI session credentials; pass -SessionStdin and supply the launcher JSON only through a controlled stdin pipe.'
     )
     exit 2
 }
@@ -49,6 +59,14 @@ function Stop-Measurement {
     $errorRecord = [InvalidOperationException]::new($Code)
     $errorRecord.Data['exit_code'] = $ExitCode
     throw $errorRecord
+}
+
+function Close-MeasurementSessionClient {
+    if ($null -ne $script:healthClient) {
+        $script:healthClient.Dispose()
+        $script:healthClient = $null
+    }
+    $script:runtimeSession = $null
 }
 
 function Invoke-ThendockJson {
@@ -156,20 +174,6 @@ function Get-ListenerCount {
     return $count
 }
 
-$readyUrl = [Uri]$null
-try {
-    $readyText = (Get-Content -LiteralPath $ReadyFile -Raw -ErrorAction Stop).Trim()
-    $readyUrl = [Uri]$readyText
-} catch {
-    Stop-Measurement "ReadyFile is missing or invalid" 2
-}
-if (-not $readyUrl.IsLoopback -or
-    $readyUrl.Host -ne '127.0.0.1' -or
-    $readyUrl.Scheme -ne 'http' -or
-    $readyUrl.Port -le 0) {
-    Stop-Measurement "ReadyFile must contain the isolated 127.0.0.1 UI origin" 2
-}
-
 function Get-RuntimeSupplement {
     $attribution = Get-RuntimeProcessAttribution -RootId $ProcessId
     $ids = @($attribution.IncludedIds)
@@ -180,42 +184,21 @@ function Get-RuntimeSupplement {
         $threads += $process.Threads.Count
         $handles += $process.HandleCount
     }
-    if ($null -eq $script:healthClient) {
-        $handler = [System.Net.Http.SocketsHttpHandler]::new()
-        $handler.PooledConnectionLifetime = [TimeSpan]::FromMinutes(10)
-        $script:healthClient = [System.Net.Http.HttpClient]::new($handler)
-        $script:healthClient.Timeout = [TimeSpan]::FromSeconds(10)
-    }
-    $healthText = $script:healthClient.GetStringAsync(
-        "$($readyUrl.GetLeftPart([UriPartial]::Authority))/healthz"
-    ).GetAwaiter().GetResult()
-    $health = $healthText | ConvertFrom-Json -Depth 32
-    $buffer = $null
-    $bufferStatus = 'unknown:capture_status_unavailable'
-    $captureProperty = $health.runtime.PSObject.Properties['capture_status']
-    if ($null -ne $captureProperty -and $null -ne $captureProperty.Value) {
-        $bufferProperty = $captureProperty.Value.PSObject.Properties['buffered_frame_bytes']
-        if ($null -ne $bufferProperty -and $null -ne $bufferProperty.Value) {
-            $buffer = [uint64]$bufferProperty.Value
-            $bufferStatus = 'measured'
-        }
-    }
-    $effective = @()
-    $moduleProperty = $health.runtime.PSObject.Properties['module_state']
-    if ($null -ne $moduleProperty -and $null -ne $moduleProperty.Value) {
-        $effective = @($moduleProperty.Value.effective_modules)
-    }
+    $health = Get-ThendockRuntimeHealth `
+        -Client $script:healthClient `
+        -Origin $script:readyEndpoint.Origin
+    $readback = ConvertTo-ThendockRuntimeReadback -Health $health
     return [pscustomobject]@{
         ProcessCount = $ids.Count
         Threads = $threads
         Handles = $handles
         Listeners = Get-ListenerCount -TreeIds $ids
-        BufferedFrameBytes = $buffer
-        BufferStatus = $bufferStatus
-        CaptureLive = [bool]$health.runtime.capture.live
-        ActivityLive = [bool]$health.runtime.activity.live
-        EffectiveModules = $effective
-        RuntimeStatus = [string]$health.runtime.status
+        BufferedFrameBytes = $readback.BufferedFrameBytes
+        BufferStatus = $readback.BufferStatus
+        CaptureLive = [bool]$readback.CaptureLive
+        ActivityLive = [bool]$readback.ActivityLive
+        EffectiveModules = @($readback.EffectiveModules)
+        RuntimeStatus = [string]$readback.RuntimeStatus
         ExcludedHostCount = [int]$attribution.ExcludedHostIds.Count
         ExcludedHosts = @($attribution.ExcludedHostNames)
     }
@@ -351,50 +334,89 @@ try {
     }
     $ThendockExe = $resolvedExe
     $DataDir = $resolvedData
-    $output = Resolve-SafeDirectoryPath -Path $OutputDirectory
-    $rawDirectory = Join-Path $output 'raw'
-    [void][IO.Directory]::CreateDirectory($rawDirectory)
 } catch {
     [Console]::Error.WriteLine('error: measurement inputs failed safety validation.')
     exit 2
 }
 
-$listenerRows = @(& netstat.exe -ano -p tcp 2>$null)
-$ownedListener = @(
-    $listenerRows | Where-Object {
-        $fields = ([string]$_).Trim() -split '\s+'
-        $fields.Count -ge 5 -and
-            $fields[1] -eq $readyUrl.Authority -and
-            $fields[3].ToUpperInvariant() -eq 'LISTENING' -and
-            $fields[-1] -eq [string]$ProcessId
+try {
+    $readyEndpoint = Get-ThendockReadyEndpoint `
+        -ReadyFile $ReadyFile `
+        -RootProcessId $ProcessId `
+        -ExpectedExecutable $ThendockExe
+} catch {
+    $explicitCode = $_.Exception.Data['exit_code']
+    $reason = if ($null -ne $explicitCode) {
+        $_.Exception.Message
+    } else {
+        'measurement endpoint failed safety validation'
     }
-).Count -gt 0
-if (-not $ownedListener) {
-    [Console]::Error.WriteLine('error: ReadyFile listener is not owned by ProcessId.')
-    exit 2
+    [Console]::Error.WriteLine("error: $reason")
+    $exitCode = if ($null -ne $explicitCode -and [int]$explicitCode -eq 2) { 2 } else { 3 }
+    exit $exitCode
 }
 
-$initialStatus = Invoke-ThendockJson -Arguments @('modules', '--json')
-if ($initialStatus.fail_closed -eq $true) {
-    [Console]::Error.WriteLine('error: module configuration is unavailable; reset defaults in the isolated environment first.')
-    exit 3
+try {
+    $runtimeSession = Read-ThendockSessionFromPipe
+    $healthClient = New-ThendockRuntimeHttpClient `
+        -Session $runtimeSession `
+        -Origin $readyEndpoint.Origin
+} catch {
+    $explicitCode = $_.Exception.Data['exit_code']
+    $reason = if ($null -ne $explicitCode) {
+        $_.Exception.Message
+    } else {
+        'runtime readback session initialization failed'
+    }
+    [Console]::Error.WriteLine("error: $reason")
+    Close-MeasurementSessionClient
+    $exitCode = if ($null -ne $explicitCode -and [int]$explicitCode -eq 2) { 2 } else { 3 }
+    exit $exitCode
 }
-$originalModules = @($initialStatus.configured_modules)
-$consent = Invoke-ThendockJson -Arguments @('consent', '--json')
-if ($consent.consent -ne 'granted') {
-    [Console]::Error.WriteLine('error: explicit recording consent is required before real module measurement.')
-    exit 3
+
+try {
+    $initialStatus = Invoke-ThendockJson -Arguments @('modules', '--json')
+    if ($initialStatus.fail_closed -eq $true) {
+        Stop-Measurement 'module configuration is unavailable; reset defaults in the isolated environment first' 3
+    }
+    $originalModules = @($initialStatus.configured_modules)
+    $consent = Invoke-ThendockJson -Arguments @('consent', '--json')
+    if ($consent.consent -ne 'granted') {
+        Stop-Measurement 'explicit recording consent is required before real module measurement' 3
+    }
+    if ((Get-RuntimeSupplement).RuntimeStatus -ne 'running') {
+        Stop-Measurement 'isolated ThenDock runtime must be running before module measurement' 3
+    }
+} catch {
+    $explicitCode = $_.Exception.Data['exit_code']
+    $reason = if ($null -ne $explicitCode) {
+        $_.Exception.Message
+    } else {
+        'authenticated runtime state readback failed'
+    }
+    [Console]::Error.WriteLine("error: $reason")
+    Close-MeasurementSessionClient
+    $exitCode = if ($null -ne $explicitCode -and [int]$explicitCode -eq 2) { 2 } else { 3 }
+    exit $exitCode
 }
-if ((Get-RuntimeSupplement).RuntimeStatus -ne 'running') {
-    [Console]::Error.WriteLine('error: isolated ThenDock runtime must be running before module measurement.')
-    exit 3
+
+try {
+    $output = Resolve-SafeDirectoryPath -Path $OutputDirectory
+    $rawDirectory = Join-Path $output 'raw'
+    [void][IO.Directory]::CreateDirectory($rawDirectory)
+} catch {
+    [Console]::Error.WriteLine('error: measurement output directory could not be created')
+    Close-MeasurementSessionClient
+    exit 2
 }
 
 $moduleReports = [Collections.Generic.List[object]]::new()
 $failed = $false
+$configurationMayHaveChanged = $false
 try {
     foreach ($name in $Module) {
         $observations = [Collections.Generic.List[object]]::new()
+        $configurationMayHaveChanged = $true
         Set-IsolatedModuleTopology -Target $name
         [void](Set-ModuleEnabled -Name $name -Enabled $false)
         Wait-RuntimeModuleState -Name $name -Effective $false
@@ -478,11 +500,14 @@ try {
     [Console]::Error.WriteLine("error: $reason")
     $failed = $true
 } finally {
-    try {
-        Restore-ModuleConfiguration -OriginalModules $originalModules
-    } catch {
-        $failed = $true
+    if ($configurationMayHaveChanged) {
+        try {
+            Restore-ModuleConfiguration -OriginalModules $originalModules
+        } catch {
+            $failed = $true
+        }
     }
+    Close-MeasurementSessionClient
 }
 
 $passed = -not $failed -and
@@ -510,10 +535,6 @@ $report = [ordered]@{
         'A zero resident delta only describes the resident process; on-demand work must be exercised separately.'
         'This script never grants consent and must only run on a separately authorized isolated Windows desktop.'
     )
-}
-if ($null -ne $script:healthClient) {
-    $script:healthClient.Dispose()
-    $script:healthClient = $null
 }
 $reportPath = Join-Path $output 'module-lifecycle-report.json'
 Write-SafeJson -ResolvedPath $reportPath -Value $report
