@@ -13,6 +13,65 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
 - 由 `thendock tray` 创建会话；凭据只从受信任父进程 stdin 传入。检查进程 argv、
   页面 URL、日志和报告均不含 Bearer 或 CSRF。
 
+## 自动化窗口生命周期工具
+
+先运行无桌面副作用的合成自测：
+
+```powershell
+pwsh -NoProfile -File scripts/test-desktop-session-lifecycle.ps1
+```
+
+只有获得专用 Windows 11 桌面授权后，才可用同一候选包运行：
+
+```powershell
+pwsh -NoProfile -File scripts/verify-desktop-session-lifecycle.ps1 `
+  -AuthorizedDedicatedEnvironment `
+  -ThendockExe C:\isolated\thendock.exe `
+  -CampaignId alpha-desktop-01 `
+  -CandidateSha256 <64-hex-package-sha256> `
+  -CandidateRevision <40-hex-git-commit> `
+  -DeviceAlias approved-lab-device-01 `
+  -ModuleConfigurationSha256 <64-hex-module-snapshot-sha256> `
+  -ExpectedThendockExeSha256 <64-hex-thendock.exe-sha256> `
+  -ExpectedThendockUiExeSha256 <64-hex-thendock-ui.exe-sha256> `
+  -OutputPath C:\isolated\desktop-session-report.json
+```
+
+启动任何进程前，工具会计算实际传入的 `thendock.exe` 与 `thendock-ui.exe` 的
+SHA-256，并要求两个显式期望值完全匹配；不一致时退出 2，不生成报告也不启动桌面。
+报告只记录安全基名、实际哈希和匹配状态，不写本地路径。`CandidateSha256` 继续作为
+既有 campaign 的候选包标识。
+
+工具自行启动本轮 `thendock tray`，使用新的临时 DPAPI 数据目录和未授权初始状态；
+不读取就绪 URL、会话凭据或个人数据，也不解析或保存子进程输出（仅排空管道避免阻塞）。
+它覆盖冷启动无管理监听、托盘与
+真实 `Ctrl+Alt+K` 复用、重复激活、主窗/浮窗关闭、UI 根进程崩溃、宿主崩溃、
+重启及托盘正常退出，并至少执行 20 轮托盘/Hotkey 交替开关。每轮保留窗口角色、
+完整本轮进程树、回环监听端口、临时 `thendock-ui-session-*` 目录、句柄、私有工作集
+以及 GPU Process Memory 专用/共享内存的脱敏快照。
+重复托盘/Hotkey 激活会直接比较相关可见顶层窗口的 HWND、所属 UI PID 和进程创建身份；
+即使 UI 进程与回环端口未变，窗口被销毁重建后句柄变化也必须判为复用失败。
+
+进程归属同时记录 PID 创建时间；已观测后代在父进程退出后仍可识别。任一必填指标
+缺失或未知、UI/WebView2 后代或窗口/监听/临时配置残留、非回环监听、WebView2
+未启动、错误退出码、私有工作集超过 200 MB 或专用显存未回到接近零均记为 `FAIL`。
+工具只允许终止本轮已观测身份的进程并清理本轮创建的临时配置目录，禁止按进程名或仅按 PID 清理。
+每次终止都在同一个 Win32 进程句柄上再次核对创建时间，PID 复用不得终止无关进程。
+为使“接近零”可重复判定，工具要求关闭阶段专用显存绝对值不超过 1 MiB，且不超过冷
+基线 1 MiB；两个限制必须同时满足，冷基线本身高于 1 MiB 时也不能以“已回到基线”
+放行；原始数值和不可用原因仍逐阶段保留，不得把缺样写成零。
+存在本轮进程时，空 GPU 计数器数据集必须标记未知并失败；只有计数器数据集存在但没有
+本轮 PID 行时才记为实测零，无本轮进程则单独标记 `not_applicable:no_owned_processes`。
+原始窗口标题和窗口句柄只在内存中用于固定角色识别与关闭目标；序列化报告只写各角色
+计数，不写入标题文本或句柄值。
+临时配置目录只有在精确随机目录名与同一观察中存活的 UI PID 及创建时间对应时才登记为
+本轮 claim。清理仅使用这些精确 claim，并在删除前重新快照进程：所属身份仍存活或该 PID
+已被其他进程复用时拒绝删除；临时根目录、目标目录及其后代包含重解析点也拒绝删除。
+
+当前运行时的 `UiProcessChildLauncher` 尚未把 UI 后代放入 Job Object；托盘宿主崩溃后
+可能留下 WebView2 后代。该产品缺口保持 `NOT_IMPLEMENTED`，不能在工具自测或清理中
+被掩盖。工具存在、合成自测通过或清理成功都不等于真实桌面通过。
+
 ## 必测步骤
 
 1. **首次启动与单实例：** 在 `thendock tray` 上执行 Open；确认只出现一个
@@ -39,6 +98,28 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
 9. **资源与清理：** 连续开关 20 次，记录进程树私有工作集、线程/句柄和端口；关闭后
    应回到纯 `thendock.exe` 托盘基线。移除本轮计划任务、窗口和进程，并确认无凭据写入
    报告或磁盘。
+
+## 自动化工具不能替代的桌面专项
+
+以下步骤仍需在明确授权的专用 Windows 11 桌面上人工或交互执行，并在结果中记录
+Windows 构建、WebView2 Runtime、应用版本、显示配置和合成输入；不得记录真实用户
+路径、个人窗口标题或截图。
+
+1. **微软拼音：** 在隔离测试账户启用微软拼音，输入带候选词的中文短语，确认组合态、
+   候选窗、提交和取消均正常；退出重开后无重复输入、残留候选窗或卡死。
+2. **跨应用热键：** 让一个专用合成前台窗口获得焦点后按 `Ctrl+Alt+K`，确认只创建
+   一个快捷搜索浮窗；再次按键只聚焦，不新增 UI/WebView2 进程或监听。Esc 后回到
+   原应用，后台托盘仍存活。
+3. **多屏 DPI：** 使用至少两台显示器和 100%/125%/150%/200% 混合缩放，将主窗与浮窗
+   移到各屏；确认文字、按钮、候选窗和 100%–200% 证据预览无裁切、重叠或不可点击。
+4. **原生主题：** 依次切换跟随系统、浅色、深色，核对标题栏、原生窗口和页面主题一致；
+   关闭并重开仍从加密偏好恢复。
+5. **软渲染：** 确认专用测试环境实际使用 Microsoft Basic Render Driver/WARP 或明确的
+   软件渲染路径，执行完整 20 次开关；不能用硬件适配器结果替代，也不能用应用内缩放
+   替代多屏 DPI。
+
+软件渲染、混合 DPI、微软拼音和原生主题均不能由合成 Playwright 旅程或
+`verify-desktop-session-lifecycle.ps1` 的计数快照替代。
 
 ## 当前记录
 
@@ -71,7 +152,13 @@ Playwright、包校验及 `native-shell` 合成旅程不能替代下面的真实
   `evidence_retained=true`。
 - `PASS`（Windows Beta CI）：重复上述检查，并完成 13 文件/5 可执行包构建、整包
   verifier 与 verifier 反例测试。
+- `PASS`（合成）：`scripts/test-desktop-session-lifecycle.ps1` 覆盖残留、缺样、
+  非回环端口、错误退出、父进程崩溃后的已知孤儿识别、同句柄身份复核、候选二进制哈希
+  不匹配、临时配置精确 claim/无关同前缀目录保护、最终判定路径及未授权 `BLOCKED`
+  路径；本项未启动真实托盘或 WebView2。
 - `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
   原生关闭、主题栏、数据目录清理、跨应用全局热键或 20 次资源回落通过。
+- `NOT_IMPLEMENTED`：生产 UI 启动器未将完整 UI 后代放入 Job Object，托盘宿主崩溃时
+  可能残留 WebView2 子进程；授权工具必须实测并保留该失败，修复前不得宣称清理闭环。
 
 任何未执行项保持 `BLOCKED`，不得以合成旅程或打包成功关闭真实桌面验收。

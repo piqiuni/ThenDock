@@ -27,9 +27,115 @@ cargo test --locked -p thendock-ui-webview -- --test-threads=1
 These are `SYNTHETIC_PASS` evidence only. They do not prove that WebView2 opened
 a real window or that its native close released memory and handles.
 
+## Session lifecycle evidence
+
+The independent lifecycle harness uses one fresh tray process, one new isolated
+DPAPI data directory and an empty consent state. It never reads a ready URL,
+session credential or personal-directory content, and it does not inspect,
+parse or persist the tray child's stdout/stderr (those pipes are drained and
+discarded). The terminal must be the foreground application when the first
+hotkey sample runs; the report records only whether the foreground process was
+outside the run-owned tree.
+
+```powershell
+pwsh -NoProfile -File scripts/test-desktop-session-lifecycle.ps1
+```
+
+The synthetic self-test has no tray, WebView2, window or real desktop side
+effect. It exercises residue and missing-metric verdicts, wrong process exits,
+known-orphan attribution after a parent exits, bounded cleanup and the
+unauthorized `BLOCKED` path. Passing it is `SYNTHETIC_PASS`, not Windows
+acceptance.
+
+The authorized command requires a separately approved dedicated Windows 11
+desktop and a candidate-bound campaign:
+
+```powershell
+pwsh -NoProfile -File scripts/verify-desktop-session-lifecycle.ps1 `
+  -AuthorizedDedicatedEnvironment `
+  -ThendockExe C:\isolated\thendock.exe `
+  -CampaignId alpha-desktop-01 `
+  -CandidateSha256 <64-hex-package-sha256> `
+  -CandidateRevision <40-hex-git-commit> `
+  -DeviceAlias approved-lab-device-01 `
+  -ModuleConfigurationSha256 <64-hex-module-snapshot-sha256> `
+  -ExpectedThendockExeSha256 <64-hex-thendock.exe-sha256> `
+  -ExpectedThendockUiExeSha256 <64-hex-thendock-ui.exe-sha256> `
+  -OutputPath C:\isolated\desktop-session-report.json
+```
+
+The package hash remains the campaign identifier supplied to the existing
+campaign context. Before any process starts, the harness hashes both actual
+executables passed to it, requires the two explicit expected hashes to match,
+and writes only their safe basenames and observed SHA-256 values into the
+candidate binding. A mismatch exits 2 without a report or desktop operation.
+
+The harness records cold start with no managed listener; tray Open and real
+`Ctrl+Alt+K` activation reuse; repeated activation; quick-search and main-window
+close; a forced UI-root crash; recovery and restart; a forced tray-host crash;
+graceful tray exit; and at least 20 open/close rounds alternating tray Open and
+the global hotkey. Every round retains sanitized snapshots of visible window
+roles, the full run-owned process tree, loopback listener ports, newly created
+`thendock-ui-session-*` directories, handles, private working set and GPU
+Process Memory dedicated/shared usage.
+
+Repeated tray and hotkey activation compare the actual visible top-level HWND,
+owning UI PID and that process's creation identity for each relevant role.
+An unchanged UI process and loopback port do not pass reuse when the window was
+destroyed and recreated with a different handle.
+
+The process identity includes the PID creation time. Previously observed
+run-owned identities remain attributable after their parent exits, so an
+orphaned `thendock-ui.exe` or WebView2 child is reported as residue rather than
+being hidden by a root-only lookup. Missing/unknown required metrics, a
+non-loopback listener, a missing WebView2 child, a wrong process exit, more than
+200 MB private working set, failure to return near-zero dedicated VRAM, or any
+residual window/process/listener/temporary profile fails the report. Cleanup can
+remove only identities and temporary profile directories observed as belonging
+to this run; it never kills by process name or PID alone. Each termination opens
+one Win32 process handle, verifies its creation time against the expected
+identity on that handle, and only then calls `TerminateProcess` on that same
+handle. A reused PID is rejected without affecting the unrelated process.
+
+A temporary profile directory is claimed only when its exact random name maps
+to a `thendock-ui.exe` PID whose creation time is live in the same observation.
+Cleanup uses only those exact claims. It re-snapshots processes immediately
+before removal, refuses to touch a directory if the owner identity is live or
+the owning PID is now in use by another process, and rejects reparse points in
+the temporary root, claimed directory or descendants.
+
+For a reproducible binary verdict, the dedicated-VRAM gate treats at most 1 MiB
+absolute and at most 1 MiB above the cold tray baseline as near zero. The report
+also keeps exact per-phase values and does not turn an unavailable GPU counter
+into zero. When any owned process exists, an empty `GPUProcessMemory` counter
+result is `unknown` and fails. A present counter dataset with no row for an
+owned PID is a measured zero; the no-owned-process case is separately labeled
+`not_applicable:no_owned_processes`.
+
+Both dedicated-VRAM conditions are evaluated independently. The absolute 1 MiB
+ceiling always applies, so returning to an elevated cold baseline cannot relax
+that ceiling; the baseline-relative condition is reported with its own failure
+code when it is also exceeded.
+
+Raw window titles and window handles are used only in memory for fixed-role
+classification and close targeting. Serialized observations contain role counts
+only; no title text or handle value is written to the report.
+
+Static review of the current production `UiProcessChildLauncher` found that it
+does not assign the UI child tree to a Job Object. A tray-host crash can
+therefore leave descendants behind. This gap is `NOT_IMPLEMENTED` in production;
+the acceptance harness must expose it as a real failure and must not suppress
+the finding through cleanup.
+
 ## Real desktop acceptance
 
 Only an explicitly authorized dedicated Windows 11 desktop may run the real
 window checklist in [DESKTOP_WINDOWS_ACCEPTANCE.md](../../../../docs/DESKTOP_WINDOWS_ACCEPTANCE.md).
 When that environment is unavailable, record `BLOCKED`; never infer `PASS` from
 the browser journey, binary presence or package verification.
+
+| Path | Status | Scope |
+|---|---|---|
+| Desktop lifecycle analyzer and crash-orphan self-test | `PASS` | Synthetic fixture only; no tray, WebView2 or desktop operation |
+| Authorized 20-cycle lifecycle and crash cleanup run | `BLOCKED` | Dedicated Windows 11 authorization and candidate binaries required |
+| Job Object containment for UI descendants | `NOT_IMPLEMENTED` | Production launcher review; acceptance harness records the gap |
