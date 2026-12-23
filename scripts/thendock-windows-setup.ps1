@@ -524,23 +524,26 @@ function Assert-UpgradeDataReady {
             'Upgrade requires a non-empty regular encrypted history file.' 3
     }
     $configurationFound = $false
-    foreach ($directoryName in @('policy', 'preferences')) {
-        $directory = Join-Path $DataRoot $directoryName
-        if (-not (Test-Path -LiteralPath $directory -PathType Container)) { continue }
-        Assert-InstallerPathHasNoReparsePoint -Path $directory -Code 'upgrade_config_reparse_point'
-        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Force)) {
-            if ($file.Extension -ine '.tdj' -or $file.Length -le 0 -or
-                (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-                continue
-            }
+    foreach ($relativeConfig in @(
+        'policy/72756e74696d652d6d6f64756c65732d7631.tdj',
+        'policy/7265636f7264696e672d636f6e73656e742d7631.tdj',
+        'policy/6578636c7573696f6e2d706f6c6963792d7631.tdj',
+        'preferences/75692d707265666572656e6365732d7631.tdj'
+    )) {
+        $configurationPath = Join-Path $DataRoot $relativeConfig.Replace('/', '\')
+        if (-not (Test-Path -LiteralPath $configurationPath -PathType Leaf)) { continue }
+        $configurationItem = Get-Item -LiteralPath $configurationPath -Force -ErrorAction Stop
+        Assert-InstallerPathHasNoReparsePoint -Path $configurationPath `
+            -Code 'upgrade_config_reparse_point'
+        if ($configurationItem.Length -gt 0 -and
+            (($configurationItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
             $configurationFound = $true
             break
         }
-        if ($configurationFound) { break }
     }
     if (-not $configurationFound) {
         Stop-Installer 'upgrade_configuration_missing' `
-            'Upgrade requires an existing non-empty encrypted .tdj configuration record.' 3
+            'Upgrade requires an existing known encrypted configuration record.' 3
     }
 }
 

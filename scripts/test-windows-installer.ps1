@@ -540,7 +540,7 @@ try {
         'upgrade fails without mutation when encrypted configuration is missing'
     $testsRun++
 
-    $configRelative = 'policy/73656e7369746976652d6d6f64756c652d636f6e666967.tdj'
+    $configRelative = 'policy/72756e74696d652d6d6f64756c65732d7631.tdj'
     Write-FixtureText -Root $dataRoot -Relative $configRelative `
         -Text 'encrypted synthetic configuration'
     $historyHash = Get-FileDigest -Path (Join-Path $dataRoot 'context.sqlite3')
