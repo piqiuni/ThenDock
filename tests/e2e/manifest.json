@@ -12,7 +12,8 @@
       "settings",
       "settings-empty",
       "native-shell",
-      "modules-quick-search"
+      "modules-quick-search",
+      "restore-panel"
     ]
   },
   "required_features": [
@@ -23,7 +24,8 @@
     "settings",
     "settings-empty",
     "native-shell",
-    "modules-quick-search"
+    "modules-quick-search",
+    "restore-panel"
   ],
   "features": {
     "search": {
@@ -56,6 +58,10 @@
     },
     "modules-quick-search": {
       "runner": "features/modules-quick-search.cjs",
+      "synthetic": true
+    },
+    "restore-panel": {
+      "runner": "features/restore-panel.cjs",
       "synthetic": true
     }
   }

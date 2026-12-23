@@ -19,7 +19,7 @@ pub mod timeline;
 
 pub use assets::{
     APP_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML, QUICK_SEARCH_JS,
-    SHELL_BRIDGE_JS, STYLES_CSS,
+    RESTORE_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
 };
 pub use demo::{MemoryBlobStore, MemoryContextStore};
 pub use hotkey::{

@@ -144,11 +144,14 @@ selection, intentional missing-image isolation and independent CLI readback),
 stale-image isolation, explicit permission denial and confirmed deletion with
 derived OCR cleanup), `settings` (application theme, graceful close, new-port
 and abnormal recovery), `settings-empty` (fresh-directory close/restart),
-`native-shell` (read-only session bridge, authenticated image fetch, theme IPC
-and native close without harness HTTP headers), and `modules-quick-search`
-(eight-module dependency and fail-closed controls, resource snapshot,
-authenticated quick-search window keyboard flow and main-window target
-navigation). Every required CI feature is checked for manifest coverage.
+`native-shell` (read-only native session bridge, authenticated image fetch,
+theme IPC and native close without harness HTTP-header injection),
+`modules-quick-search` (eight-module dependency and fail-closed controls,
+resource snapshot, authenticated quick-search window keyboard flow and
+main-window target navigation), and `restore-panel` (current visible restore
+targets, partial selection, cancel, per-item outcomes and revoked-permission
+handling with `/api/restore/**` stubbed). `Quick` remains the short `search`
+profile. Every required CI feature is checked for manifest coverage.
 
 These results are synthetic automation evidence. They do not establish real
 recording, lock-screen behavior, native tray operation, third-party restore,
