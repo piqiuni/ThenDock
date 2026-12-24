@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -421,10 +422,21 @@ unsafe extern "system" fn monitor_enum_proc(
     displays.push(DisplayInfo {
         id,
         bounds: rect_to_bounds(info.monitorInfo.rcMonitor),
-        scale_factor: None,
+        scale_factor: monitor_scale_factor(monitor),
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
     });
     BOOL(1)
+}
+
+fn scale_factor_from_dpi(dpi_x: u32) -> Option<f64> {
+    (dpi_x > 0).then(|| f64::from(dpi_x) / 96.0)
+}
+
+unsafe fn monitor_scale_factor(monitor: HMONITOR) -> Option<f64> {
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).ok()?;
+    scale_factor_from_dpi(dpi_x)
 }
 
 unsafe fn last_input_at(now: Timestamp) -> Option<Timestamp> {
@@ -474,4 +486,19 @@ fn utf16_nul(buffer: &[u16]) -> String {
         .position(|unit| *unit == 0)
         .unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..length])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_factor_from_dpi;
+
+    #[test]
+    fn scale_factor_maps_standard_windows_dpi_values() {
+        assert_eq!(scale_factor_from_dpi(0), None);
+        assert_eq!(scale_factor_from_dpi(96), Some(1.0));
+        assert_eq!(scale_factor_from_dpi(120), Some(1.25));
+        assert_eq!(scale_factor_from_dpi(144), Some(1.5));
+        assert_eq!(scale_factor_from_dpi(168), Some(1.75));
+        assert_eq!(scale_factor_from_dpi(192), Some(2.0));
+    }
 }
