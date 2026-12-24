@@ -211,4 +211,35 @@ Windows 构建、WebView2 Runtime、应用版本、显示配置和合成输入�
   - **微软拼音交互式输入**（无人工值守输入与候选窗目视确认）。
   - **原生主题标题栏目视确认**（未在授权会话执行人工深浅/系统主题外观复核）。
 
+### 候选 `35bba97`（Per-Monitor V2 DPI 修复后）授权实测记录
+
+候选 `35bba979106013b191c1ddaed368214ef47f46e2`（`ThenDock-Beta-0.1.0-windows-x64.zip`
+SHA-256 `45c1bc0c429f1e2bfc65cc1b6193feeb2e44b8bd9ec3c8e487fcbffc8e82b71c`，
+`thendock.exe` SHA-256
+`fd75be74db4f4e5524912677d3f55d056ebb05e674f5cf8294f5d366a7429e0a`，
+`thendock-ui.exe` SHA-256
+`18d424a40384d24457c294a22c0846c2c6602da1ca1d32d948a0c8ff3a97f06e`）：
+
+- `PASS`（授权远端 Windows 11 自动化生命周期 v2）：`VD 4 → 5 → 4`，
+  `scripts/verify-desktop-session-lifecycle.ps1` 得到 `status=PASS`、
+  `automated_desktop_lifecycle_claimed=true`、`failures=[]`、`20/20` 交替开关通过
+  （退出码 `0`）；峰值打开私有工作集 `145.812 MB`（≤ `200 MB`），关闭后最大私有工作集
+  `2.477 MB`，关闭后最大专用显存 `0.0 MB`（≤ `1 MiB`），`tray_exit_code=0`，
+  `profiles_removed=0`（全部由产品回收），`final_cleanup_processes_stopped=0`，
+  `cleanup_identity_mismatches_rejected=0`。（注：同机首轮 `v1` 15/15 阶段与 20/20 轮
+  通过，但收尾清理遭遇 `cleanup:run_owned_process_stop_failed`；复跑 `v2` 干净 `PASS`。）
+- `PASS`（授权本机三屏混合 DPI 主窗与 `Ctrl+Alt+K` 浮窗 `PrintWindow` 视觉核验）：
+  `DISPLAY2`（175%，`dpi=168`：`2240×1500` 主窗、`960×520` 浮窗）、
+  `DISPLAY3`（100% 竖屏，`dpi=96`：`594×800` 响应式主窗、`514×297` 浮窗）、
+  `DISPLAY1`（200%，`dpi=192`：触发真实 `WM_DPICHANGED` 按 2x 缩放）；三屏文字、
+  按钮与快捷搜索提示均清晰无裁切、无重叠，核验后临时窗口截图已即刻删除。
+- `PASS`（原生主题标题栏与加密持久化）：`light` 态 `DWMWA_USE_IMMERSIVE_DARK_MODE=0`
+  （浅色标题栏与浅色页面一致），`dark` 态 `DWMWA_USE_IMMERSIVE_DARK_MODE=1`
+  （深色标题栏与深色页面一致），无 `--theme` 重启后仍保持 `1`（从加密偏好恢复）。
+- `BLOCKED`（#57 保持开放）：
+  - **软渲染 / WARP**：三组 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`（`--use-gl=angle --use-angle=warp`、
+    `--disable-gpu --disable-gpu-compositing`、`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`）
+    均未在 `msedgewebview2.exe --type=gpu-process` 命令行出现软件渲染标志，严格不以硬件结果替代。
+  - **微软拼音交互式输入**：已确认测试机安装微软拼音，仍待现场人工按键目视确认候选窗位置、提交与 `Esc` 取消。
+
 任何未执行项保持 `BLOCKED`，不得以合成旅程或打包成功关闭真实桌面验收。
