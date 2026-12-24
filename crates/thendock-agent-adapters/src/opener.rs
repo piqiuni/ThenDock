@@ -10,6 +10,7 @@ use crate::{AgentSession, AgentSessionOpener, AgentSource, SessionOpenRequest, S
 
 pub const CODEX_EXECUTABLE_ENV: &str = "THENDOCK_CODEX_EXECUTABLE";
 pub const CLAUDE_EXECUTABLE_ENV: &str = "THENDOCK_CLAUDE_EXECUTABLE";
+pub const OPENCODE_EXECUTABLE_ENV: &str = "THENDOCK_OPENCODE_EXECUTABLE";
 
 const STARTUP_OBSERVATION: Duration = Duration::from_secs(1);
 
@@ -159,6 +160,7 @@ fn release_running_child(child: Child) {
 pub struct SupportedAgentSessionOpener {
     codex: Option<PathBuf>,
     claude_code: Option<PathBuf>,
+    opencode: Option<PathBuf>,
     launcher: Arc<dyn AgentSessionCommandLauncher>,
 }
 
@@ -167,6 +169,7 @@ impl SupportedAgentSessionOpener {
         Self {
             codex: None,
             claude_code: None,
+            opencode: None,
             launcher,
         }
     }
@@ -181,6 +184,10 @@ impl SupportedAgentSessionOpener {
                 AgentSource::ClaudeCode,
                 executable_from_env(CLAUDE_EXECUTABLE_ENV),
             )
+            .with_program(
+                AgentSource::OpenCode,
+                executable_from_env(OPENCODE_EXECUTABLE_ENV),
+            )
     }
 
     pub fn with_program(
@@ -192,7 +199,8 @@ impl SupportedAgentSessionOpener {
         match source {
             AgentSource::Codex => self.codex = program,
             AgentSource::ClaudeCode => self.claude_code = program,
-            AgentSource::Cursor | AgentSource::ChatGptWeb => {}
+            AgentSource::OpenCode => self.opencode = program,
+            AgentSource::Cursor | AgentSource::ChatGptWeb | AgentSource::Antigravity => {}
         }
         self
     }
@@ -201,7 +209,8 @@ impl SupportedAgentSessionOpener {
         match source {
             AgentSource::Codex => self.codex.as_deref(),
             AgentSource::ClaudeCode => self.claude_code.as_deref(),
-            AgentSource::Cursor | AgentSource::ChatGptWeb => None,
+            AgentSource::OpenCode => self.opencode.as_deref(),
+            AgentSource::Cursor | AgentSource::ChatGptWeb | AgentSource::Antigravity => None,
         }
     }
 
@@ -213,7 +222,10 @@ impl SupportedAgentSessionOpener {
         let args = match source {
             AgentSource::Codex => vec!["resume".to_owned(), session_id.to_owned()],
             AgentSource::ClaudeCode => vec!["--resume".to_owned(), session_id.to_owned()],
-            AgentSource::Cursor | AgentSource::ChatGptWeb => return None,
+            AgentSource::OpenCode => vec!["--session".to_owned(), session_id.to_owned()],
+            AgentSource::Cursor | AgentSource::ChatGptWeb | AgentSource::Antigravity => {
+                return None
+            }
         };
         Some(AgentSessionLaunchCommand::new(program.to_path_buf(), args))
     }
@@ -225,6 +237,7 @@ impl fmt::Debug for SupportedAgentSessionOpener {
             .debug_struct("SupportedAgentSessionOpener")
             .field("codex_configured", &self.codex.is_some())
             .field("claude_code_configured", &self.claude_code.is_some())
+            .field("opencode_configured", &self.opencode.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -402,13 +415,35 @@ mod tests {
                 Some("2.0")
             )
         ));
-        for source in [AgentSource::Cursor, AgentSource::ChatGptWeb] {
+        for source in [
+            AgentSource::Cursor,
+            AgentSource::ChatGptWeb,
+            AgentSource::Antigravity,
+        ] {
             assert!(!opener.supports(source, &session(source, "view-only-id", Some("synthetic"))));
             assert_eq!(
                 opener.open(&request(source, "view-only-id")),
                 SessionOpenResult::Unsupported
             );
         }
+        let opencode = temp.path().join("opencode.exe");
+        std::fs::write(&opencode, b"synthetic").unwrap();
+        let opencode_opener = SupportedAgentSessionOpener::new(launcher.clone())
+            .with_program(AgentSource::OpenCode, Some(&opencode));
+        let oc_session = session(AgentSource::OpenCode, "oc-synthetic-1", Some("1.0"));
+        assert!(opencode_opener.supports(AgentSource::OpenCode, &oc_session));
+        assert_eq!(
+            opencode_opener.open(&request(AgentSource::OpenCode, &oc_session.id)),
+            SessionOpenResult::Opened
+        );
+        assert_eq!(
+            launcher.commands.lock().unwrap().last().unwrap(),
+            &AgentSessionLaunchCommand::new(
+                opencode,
+                vec!["--session".into(), "oc-synthetic-1".into()]
+            )
+        );
+        launcher.commands.lock().unwrap().clear();
         for invalid in ["", "--last", "line\nbreak", " surrounding "] {
             assert_eq!(
                 opener.open(&request(AgentSource::Codex, invalid)),

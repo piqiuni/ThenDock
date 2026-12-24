@@ -13,14 +13,19 @@ pub enum AgentSource {
     Cursor,
     #[serde(rename = "chatgpt_web")]
     ChatGptWeb,
+    Antigravity,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl AgentSource {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Codex,
         Self::ClaudeCode,
         Self::Cursor,
         Self::ChatGptWeb,
+        Self::Antigravity,
+        Self::OpenCode,
     ];
 
     pub const fn adapter_id(self) -> &'static str {
@@ -29,6 +34,8 @@ impl AgentSource {
             Self::ClaudeCode => "claude_code",
             Self::Cursor => "cursor",
             Self::ChatGptWeb => "chatgpt_web",
+            Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -38,6 +45,8 @@ impl AgentSource {
             Self::ClaudeCode => "Claude Code",
             Self::Cursor => "Cursor",
             Self::ChatGptWeb => "ChatGPT Web",
+            Self::Antigravity => "Antigravity (agy)",
+            Self::OpenCode => "OpenCode",
         }
     }
 
@@ -47,6 +56,8 @@ impl AgentSource {
             Self::ClaudeCode => crate::CLAUDE_PROJECTS_ENV,
             Self::Cursor => crate::CURSOR_STORAGE_ENV,
             Self::ChatGptWeb => crate::AGENT_EXPORT_ENV,
+            Self::Antigravity => crate::ANTIGRAVITY_DIR_ENV,
+            Self::OpenCode => crate::OPENCODE_DIR_ENV,
         }
     }
 

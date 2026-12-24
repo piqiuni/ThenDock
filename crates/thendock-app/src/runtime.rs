@@ -1598,7 +1598,10 @@ impl AppRuntime {
             if configured_agents > 0 {
                 format!("{configured_agents} agent source(s) configured read-only with preview-first session reopen wired; real third-party session reopen remains unverified")
             } else {
-                "no agent history directories are configured (0/4 sources authorized); preview-first reopen is wired but unverified on live sessions".to_owned()
+                format!(
+                    "no agent history directories are configured (0/{} sources authorized); preview-first reopen is wired but unverified on live sessions",
+                    AgentSource::ALL.len()
+                )
             },
             if ocr_enabled {
                 "Windows.Media.Ocr worker is enabled via module settings; real production OCR worker acceptance remains unverified".to_owned()
@@ -3620,6 +3623,75 @@ mod tests {
             adapters.iter().any(|id| id == "doubao-browser"),
             "missing doubao-browser adapter: {adapters:?}"
         );
+    }
+
+    #[test]
+    fn antigravity_and_opencode_sources_persist_via_settings() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-b2-passphrase", true);
+        let runtime = AppRuntime::open(config.clone()).expect("open runtime");
+        let snap = runtime.settings_snapshot().expect("snapshot");
+        assert!(snap.agent_sources.iter().any(|s| s.source == "antigravity"));
+        assert!(snap.agent_sources.iter().any(|s| s.source == "opencode"));
+
+        let agy_dir = temp.path().join("agy-synthetic");
+        let oc_dir = temp.path().join("opencode-synthetic");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        for (source, path) in [("antigravity", agy_dir), ("opencode", oc_dir)] {
+            runtime
+                .update_agent_source(UiAgentSourceUpdate {
+                    source: source.to_owned(),
+                    enabled: true,
+                    path: Some(path.display().to_string()),
+                })
+                .expect("enable source");
+        }
+        let doc = runtime.doctor().expect("doctor");
+        for name in ["antigravity", "opencode"] {
+            assert_eq!(
+                doc.agent_sources
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap()
+                    .status,
+                "configured_read_only"
+            );
+        }
+        drop(runtime);
+        let reopened = AppRuntime::open(config).expect("reopen runtime");
+        let doc2 = reopened.doctor().expect("doctor reopened");
+        for name in ["antigravity", "opencode"] {
+            assert_eq!(
+                doc2.agent_sources
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap()
+                    .status,
+                "configured_read_only"
+            );
+        }
+        for name in ["antigravity", "opencode"] {
+            reopened
+                .update_agent_source(UiAgentSourceUpdate {
+                    source: name.to_owned(),
+                    enabled: false,
+                    path: None,
+                })
+                .expect("disable source");
+        }
+        let doc3 = reopened.doctor().expect("doctor disabled");
+        for name in ["antigravity", "opencode"] {
+            assert_eq!(
+                doc3.agent_sources
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap()
+                    .status,
+                "not_configured"
+            );
+        }
     }
 
     struct NoopShellHost;

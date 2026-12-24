@@ -1,7 +1,9 @@
+mod antigravity;
 mod chatgpt_web;
 mod claude_code;
 mod codex;
 mod cursor;
+mod opencode;
 
 use std::env;
 use std::fs;
@@ -9,15 +11,19 @@ use std::path::{Path, PathBuf};
 
 use crate::AdapterWarningCode;
 
+pub use antigravity::AntigravityAdapter;
 pub use chatgpt_web::ChatGptWebAdapter;
 pub use claude_code::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 pub use cursor::CursorAdapter;
+pub use opencode::OpenCodeAdapter;
 
 pub const CODEX_SESSIONS_ENV: &str = "THENDOCK_CODEX_SESSIONS_DIR";
 pub const CLAUDE_PROJECTS_ENV: &str = "THENDOCK_CLAUDE_PROJECTS_DIR";
 pub const CURSOR_STORAGE_ENV: &str = "THENDOCK_CURSOR_STORAGE_PATH";
 pub const AGENT_EXPORT_ENV: &str = "THENDOCK_CHATGPT_EXPORT_PATH";
+pub const ANTIGRAVITY_DIR_ENV: &str = "THENDOCK_ANTIGRAVITY_DIR";
+pub const OPENCODE_DIR_ENV: &str = "THENDOCK_OPENCODE_DIR";
 
 const MAX_HISTORY_FILE_BYTES: u64 = 32 * 1024 * 1024;
 

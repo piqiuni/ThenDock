@@ -224,9 +224,14 @@ fn production_agent_sync_persists_metadata_only_and_keeps_reopen_preview_side_ef
     status_command.args(["agents", "status", "--json"]);
     let status = run_json(&mut status_command, "agent status");
     let source_rows = status["sources"].as_array().unwrap();
-    assert_eq!(source_rows.len(), 4);
+    assert_eq!(source_rows.len(), 6);
     for source in source_rows {
-        assert_eq!(source["access"], "ready");
+        let name = source["source"].as_str().unwrap();
+        if matches!(name, "antigravity" | "opencode") {
+            assert_eq!(source["access"], "not_configured");
+        } else {
+            assert_eq!(source["access"], "ready");
+        }
     }
     assert!(source_rows
         .iter()
@@ -251,7 +256,7 @@ fn production_agent_sync_persists_metadata_only_and_keeps_reopen_preview_side_ef
     ]);
     let synced = run_json(&mut sync_command, "agent metadata sync");
     assert_eq!(synced["import"]["observations_inserted"], 4);
-    assert_eq!(synced["refresh"]["entries"].as_array().unwrap().len(), 4);
+    assert_eq!(synced["refresh"]["entries"].as_array().unwrap().len(), 6);
 
     let mut repeat_command = command(binary, &data_dir, &source_refs);
     repeat_command.args(["agents", "sync", "--json"]);

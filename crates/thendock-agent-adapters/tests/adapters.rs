@@ -9,10 +9,11 @@ use serde_json::{json, Value};
 use tempfile::tempdir;
 use thendock_agent_adapters::{
     session_observation, AdapterWarningCode, AgentSearchQuery, AgentSource, AgentSourceAdapter,
-    AgentSourceRegistry, AuthorizationState, AvailabilityState, ChatGptWebAdapter,
-    ClaudeCodeAdapter, CodexAdapter, ConfirmedSessionOpen, CursorAdapter, DeleteConfirmation,
-    EvidenceOrigin, FileOperation, FileReference, SessionEntryState, SessionOpenGate,
-    SessionOpenRequest, SessionOpenResult, SourceAccessState, TaskStatus, ToolStatus,
+    AgentSourceRegistry, AntigravityAdapter, AuthorizationState, AvailabilityState,
+    ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, ConfirmedSessionOpen, CursorAdapter,
+    DeleteConfirmation, EvidenceOrigin, FileOperation, FileReference, OpenCodeAdapter,
+    SessionEntryState, SessionOpenGate, SessionOpenRequest, SessionOpenResult, SourceAccessState,
+    TaskStatus, ToolStatus,
 };
 use thendock_core::{AgentGrant, CapabilitySupport, PermissionScope};
 
@@ -464,8 +465,8 @@ fn cross_source_query_enforces_content_grant_disable_revoke_and_delete() {
             vec![session],
         ));
     }
-    assert_eq!(registry.refresh().entries.len(), 4);
-    assert_eq!(registry.all_sessions().len(), 4);
+    assert_eq!(registry.refresh().entries.len(), AgentSource::ALL.len());
+    assert_eq!(registry.all_sessions().len(), AgentSource::ALL.len());
 
     let query = AgentSearchQuery {
         text: Some("SHARED_NEEDLE".into()),
@@ -482,11 +483,11 @@ fn cross_source_query_enforces_content_grant_disable_revoke_and_delete() {
         .permissions
         .insert(PermissionScope::ReadConversationContent);
     let allowed = registry.query(&query, &content_grant, now);
-    assert_eq!(allowed.hits.len(), 4);
+    assert_eq!(allowed.hits.len(), AgentSource::ALL.len());
 
     registry.disable_source(AgentSource::Codex).unwrap();
     let after_disable = registry.query(&query, &content_grant, now);
-    assert_eq!(after_disable.hits.len(), 3);
+    assert_eq!(after_disable.hits.len(), AgentSource::ALL.len() - 1);
     let codex = after_disable
         .per_source
         .iter()
@@ -497,7 +498,7 @@ fn cross_source_query_enforces_content_grant_disable_revoke_and_delete() {
 
     registry.revoke_source(AgentSource::ClaudeCode).unwrap();
     let after_revoke = registry.query(&query, &content_grant, now);
-    assert_eq!(after_revoke.hits.len(), 2);
+    assert_eq!(after_revoke.hits.len(), AgentSource::ALL.len() - 2);
     assert!(after_revoke
         .per_source
         .iter()
@@ -509,7 +510,7 @@ fn cross_source_query_enforces_content_grant_disable_revoke_and_delete() {
     let confirmed = single_confirmation.second_confirm();
     assert_eq!(registry.delete_confirmed(&confirmed).unwrap(), 1);
     let after_delete = registry.query(&query, &content_grant, now);
-    assert_eq!(after_delete.hits.len(), 1);
+    assert_eq!(after_delete.hits.len(), AgentSource::ALL.len() - 3);
     assert!(after_delete
         .per_source
         .iter()
@@ -701,4 +702,150 @@ fn core_observation_never_copies_prompts_replies_or_tool_outputs() {
     assert!(serialized.contains("src/explicit.rs"));
     assert!(serialized.contains("Visible title"));
     assert_eq!(observation.payload["metadata_only"], Value::Bool(true));
+}
+
+#[test]
+fn antigravity_adapter_requires_auth_dedups_full_transcript_and_stays_view_only() {
+    let unconfigured = AntigravityAdapter::unconfigured();
+    assert_eq!(
+        unconfigured.describe().authorization,
+        AuthorizationState::NotConfigured
+    );
+    assert!(unconfigured.load().sessions.is_empty());
+
+    let dir = tempdir().unwrap();
+    let unauthorized = AntigravityAdapter::new(dir.path()).with_authorization(false);
+    assert_eq!(
+        unauthorized.describe().authorization,
+        AuthorizationState::NotAuthorized
+    );
+    assert!(unauthorized.load().sessions.is_empty());
+
+    let session_dir = dir.path().join("conv-1");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::write(
+        session_dir.join("transcript.jsonl"),
+        [
+            r#"{"type":"session_meta","session_id":"agy-syn-1","title":"AGY Synthetic","cwd":"C:/repo/demo","git":{"repository":"C:/repo/demo","branch":"main","worktree":"C:/repo/wt","commit":"0123456789abcdef"},"timestamp":"2026-12-24T10:00:00Z"}"#,
+            r#"{"type":"message","role":"user","content":"Check build","timestamp":"2026-12-24T10:00:01Z"}"#,
+            r#"{"type":"tool_call","call_id":"tc-1","name":"read_file","arguments":{"path":"src/lib.rs"},"timestamp":"2026-12-24T10:00:02Z"}"#,
+            r#"{"type":"tool_result","call_id":"tc-1","output":"ok","is_error":false,"timestamp":"2026-12-24T10:00:03Z"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    // Sibling transcript_full.jsonl should be skipped so session is not duplicated.
+    fs::write(
+        session_dir.join("transcript_full.jsonl"),
+        r#"{"type":"session_meta","session_id":"agy-syn-1","title":"Duplicate"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("session-json.json"),
+        serde_json::json!({
+            "schema": "thendock.antigravity.session.v1",
+            "id": "agy-syn-2",
+            "title": "AGY JSON",
+            "created_at": "2026-12-24T10:05:00Z",
+            "messages": [{"role": "assistant", "text": "Done"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("broken.jsonl"), "{not-json").unwrap();
+
+    let adapter = AntigravityAdapter::new(dir.path());
+    let loaded = adapter.load();
+    assert_eq!(loaded.status.session_entry, SessionEntryState::ViewOnly);
+    assert_eq!(loaded.status.availability, AvailabilityState::Degraded);
+    assert_eq!(loaded.sessions.len(), 2);
+    let s1 = loaded
+        .sessions
+        .iter()
+        .find(|s| s.id == "agy-syn-1")
+        .unwrap();
+    assert_eq!(s1.source, AgentSource::Antigravity);
+    assert_eq!(s1.title.as_deref(), Some("AGY Synthetic"));
+    assert!(s1
+        .git_evidence
+        .iter()
+        .any(|g| g.evidence.commit.as_deref() == Some("0123456789abcdef")));
+    assert!(s1.files.iter().any(|f| f.path == "src/lib.rs"));
+
+    // ViewOnly source cannot open directly via SessionOpenGate.
+    let opener = Arc::new(FakeOpener::supported());
+    let gate = SessionOpenGate::new(opener.clone());
+    let preview = gate.preview(s1, &loaded.status);
+    assert!(!preview.can_open);
+    assert_eq!(opener.call_count(), 0);
+}
+
+#[test]
+fn opencode_adapter_parses_json_and_jsonl_and_respects_disable_revoke() {
+    let unconfigured = OpenCodeAdapter::unconfigured();
+    assert_eq!(
+        unconfigured.describe().authorization,
+        AuthorizationState::NotConfigured
+    );
+    assert!(unconfigured.load().sessions.is_empty());
+
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("session-1.json"),
+        serde_json::json!({
+            "id": "oc-syn-1",
+            "projectID": "proj-demo",
+            "directory": "C:/repo/demo",
+            "title": "OpenCode Synthetic",
+            "version": "1.2.3",
+            "time": { "created": 1766570400000_i64, "updated": 1766570460000_i64 },
+            "git": { "branch": "feat/demo", "commit": "abcdef1234567890" },
+            "messages": [
+                {
+                    "info": { "id": "m1", "role": "user", "time": { "created": 1766570401000_i64 } },
+                    "parts": [{ "type": "text", "text": "Inspect Cargo.toml" }]
+                },
+                {
+                    "info": { "id": "m2", "role": "assistant", "time": { "created": 1766570402000_i64 } },
+                    "parts": [
+                        { "type": "tool", "tool": "read_file", "callID": "c1", "state": { "status": "completed", "input": { "path": "Cargo.toml" }, "output": "ok" } },
+                        { "type": "text", "text": "Looks clean." }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("session-2.jsonl"),
+        [
+            r#"{"type":"session_meta","sessionID":"oc-syn-2","title":"OC JSONL","directory":"C:/repo/two","timestamp":"2026-12-24T10:00:00Z"}"#,
+            r#"{"type":"message","role":"user","content":"Ping","timestamp":"2026-12-24T10:00:05Z"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let adapter = OpenCodeAdapter::new(dir.path());
+    let loaded = adapter.load();
+    assert_eq!(loaded.status.session_entry, SessionEntryState::Supported);
+    assert_eq!(loaded.status.availability, AvailabilityState::Available);
+    assert_eq!(loaded.sessions.len(), 2);
+    let s1 = loaded.sessions.iter().find(|s| s.id == "oc-syn-1").unwrap();
+    assert_eq!(s1.source, AgentSource::OpenCode);
+    assert_eq!(s1.project.as_deref(), Some("proj-demo"));
+    assert_eq!(s1.cwd.as_deref(), Some("C:/repo/demo"));
+    assert!(s1.files.iter().any(|f| f.path == "Cargo.toml"));
+    assert!(s1.started_at.is_some() && s1.updated_at.is_some());
+
+    let mut registry = AgentSourceRegistry::new().with_adapter(adapter);
+    assert_eq!(registry.refresh().entries.len(), 1);
+    registry.disable_source(AgentSource::OpenCode).unwrap();
+    assert!(registry.all_sessions().is_empty());
+    registry.enable_source(AgentSource::OpenCode).unwrap();
+    registry.refresh();
+    assert_eq!(registry.all_sessions().len(), 2);
+    registry.revoke_source(AgentSource::OpenCode).unwrap();
+    assert!(registry.all_sessions().is_empty());
 }

@@ -138,7 +138,14 @@ impl UiDisplayPolicyUpdate {
     }
 }
 
-pub const KNOWN_AGENT_SOURCES: [&str; 4] = ["chatgpt_web", "claude_code", "codex", "cursor"];
+pub const KNOWN_AGENT_SOURCES: [&str; 6] = [
+    "antigravity",
+    "chatgpt_web",
+    "claude_code",
+    "codex",
+    "cursor",
+    "opencode",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UiPrivacyTemplate {
