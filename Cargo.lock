@@ -6605,6 +6605,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "image",
  "png",
  "reqwest",
  "rusqlite",
@@ -6634,6 +6635,7 @@ name = "thendock-capture"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "image",
  "png",
  "serde",
  "serde_json",

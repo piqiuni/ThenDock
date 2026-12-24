@@ -8,8 +8,10 @@ use thendock_core::{
 };
 use uuid::Uuid;
 
-use crate::frame::{encode_png_rgba, make_thumbnail, thumbnail_blob_id};
-use crate::policy::{CapturePolicy, DisplayCadence, EffectiveCadence};
+use crate::frame::{
+    encode_frame_for_policy, make_thumbnail, perceptual_hash_distance, thumbnail_blob_id,
+};
+use crate::policy::{CapturePolicy, CompressionPolicy, DisplayCadence, EffectiveCadence};
 use crate::traits::{
     DisplayPrivacy, DisplaySession, EvidenceRemovalReason, EvidenceSink, MaskRegion, OcrInput,
     PrivacyGate, ScreenSource,
@@ -124,9 +126,13 @@ pub struct ExpiryReport {
 #[derive(Debug, Clone)]
 struct FrameFingerprint {
     content_hash: String,
+    perceptual_hash: u64,
+    mean_luma: u8,
     width: u32,
     height: u32,
     blob_id: String,
+    mime_type: String,
+    mask_regions: Option<Vec<MaskRegion>>,
     owner_evidence_id: String,
 }
 
@@ -160,6 +166,7 @@ impl DisplayRuntime {
 pub struct CaptureEngine {
     device_id: String,
     policy: CapturePolicy,
+    preferred_compression: CompressionPolicy,
     clock: Arc<dyn Clock>,
     source: Arc<dyn ScreenSource>,
     privacy_gate: Arc<dyn PrivacyGate>,
@@ -184,9 +191,15 @@ impl CaptureEngine {
         sink: Arc<dyn EvidenceSink>,
     ) -> CoreResult<Self> {
         policy.validate()?;
+        let preferred_compression = if policy.compression.enabled {
+            policy.compression
+        } else {
+            CompressionPolicy::adaptive()
+        };
         Ok(Self {
             device_id: device_id.into(),
             policy,
+            preferred_compression,
             clock,
             source,
             privacy_gate,
@@ -208,6 +221,22 @@ impl CaptureEngine {
 
     pub fn policy(&self) -> &CapturePolicy {
         &self.policy
+    }
+
+    pub fn compression_enabled(&self) -> bool {
+        self.policy.compression.enabled
+    }
+
+    /// Toggles adaptive compression and perceptual deduplication at runtime.
+    /// When disabled, capture falls back to lossless PNG and exact-hash dedup.
+    pub fn set_compression_enabled(&mut self, enabled: bool) {
+        if enabled {
+            let mut compression = self.preferred_compression;
+            compression.enabled = true;
+            self.policy.compression = compression;
+        } else {
+            self.policy.compression = CompressionPolicy::lossless();
+        }
     }
 
     pub fn status(&self) -> CaptureStatus {
@@ -317,14 +346,24 @@ impl CaptureEngine {
         let height = frame.height;
         let content_hash = frame.content_hash();
         let perceptual_hash = frame.perceptual_hash();
+        let mean_luma = frame.mean_luma();
+        let current_mask_regions = mask_plan.map(|mask| mask.regions.clone());
         let existing = self
             .runtimes
             .get(display_id)
             .and_then(|runtime| runtime.last_frame.clone());
         if let Some(existing) = existing {
-            if existing.content_hash == content_hash
-                && existing.width == width
+            let is_exact_duplicate = existing.content_hash == content_hash;
+            let is_perceptual_duplicate = self.policy.compression.perceptual_dedup_max_distance > 0
+                && existing.mask_regions == current_mask_regions
+                && perceptual_hash != 0
+                && existing.perceptual_hash != 0
+                && perceptual_hash_distance(existing.perceptual_hash, perceptual_hash)
+                    <= self.policy.compression.perceptual_dedup_max_distance
+                && existing.mean_luma.abs_diff(mean_luma) <= 4;
+            if existing.width == width
                 && existing.height == height
+                && (is_exact_duplicate || is_perceptual_duplicate)
             {
                 drop(frame);
                 let evidence = VisualEvidence {
@@ -337,7 +376,7 @@ impl CaptureEngine {
                     content_hash,
                     width,
                     height,
-                    mime_type: "image/png".into(),
+                    mime_type: existing.mime_type,
                     duplicate_of: Some(existing.owner_evidence_id),
                     ocr_text: None,
                     related_observation_ids: related.to_vec(),
@@ -358,25 +397,25 @@ impl CaptureEngine {
             ocr_input.submit(display_id, &frame)?;
         }
         let thumbnail = make_thumbnail(&frame, self.policy.thumbnail_max_edge)?;
-        let png = encode_png_rgba(width, height, &frame.rgba)?;
-        let thumbnail_png = encode_png_rgba(thumbnail.width, thumbnail.height, &thumbnail.rgba)?;
+        let encoded_main = encode_frame_for_policy(&frame, &self.policy.compression, false)?;
+        let encoded_thumb = encode_frame_for_policy(&thumbnail, &self.policy.compression, true)?;
         drop(frame);
         drop(thumbnail);
 
         let evidence_id = new_id("ve");
         let blob_id = new_id("img");
         let thumb_blob_id = thumbnail_blob_id(&blob_id);
-        if let Err(error) = self.blobs.put(&blob_id, &png) {
+        if let Err(error) = self.blobs.put(&blob_id, &encoded_main.bytes) {
             let _ = self.delete_blob_if_present(&blob_id);
             return Err(error);
         }
-        if let Err(error) = self.blobs.put(&thumb_blob_id, &thumbnail_png) {
+        if let Err(error) = self.blobs.put(&thumb_blob_id, &encoded_thumb.bytes) {
             let _ = self.delete_blob_if_present(&blob_id);
             let _ = self.delete_blob_if_present(&thumb_blob_id);
             return Err(error);
         }
-        drop(png);
-        drop(thumbnail_png);
+        drop(encoded_main.bytes);
+        drop(encoded_thumb.bytes);
 
         let evidence = VisualEvidence {
             id: evidence_id.clone(),
@@ -388,7 +427,7 @@ impl CaptureEngine {
             content_hash,
             width,
             height,
-            mime_type: "image/png".into(),
+            mime_type: encoded_main.mime_type.to_owned(),
             duplicate_of: None,
             ocr_text: None,
             related_observation_ids: related.to_vec(),
@@ -401,9 +440,13 @@ impl CaptureEngine {
         if let Some(runtime) = self.runtimes.get_mut(display_id) {
             runtime.last_frame = Some(FrameFingerprint {
                 content_hash: evidence.content_hash.clone(),
+                perceptual_hash,
+                mean_luma,
                 width,
                 height,
                 blob_id: evidence.blob_id.clone(),
+                mime_type: evidence.mime_type.clone(),
+                mask_regions: current_mask_regions,
                 owner_evidence_id: evidence_id,
             });
             runtime.mark_captured(now);
@@ -1047,4 +1090,438 @@ fn relevant_windows(windows: &[WindowSnapshot]) -> Vec<WindowSnapshot> {
         .filter(|window| window.visible && !window.minimized)
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use chrono::{TimeZone, Utc};
+    use thendock_core::WindowBounds;
+
+    use crate::frame::RawFrame;
+
+    struct ManualClock(Mutex<Timestamp>);
+
+    impl ManualClock {
+        fn new(at: Timestamp) -> Arc<Self> {
+            Arc::new(Self(Mutex::new(at)))
+        }
+
+        fn advance_secs(&self, secs: i64) {
+            *self.0.lock().unwrap() += Duration::seconds(secs);
+        }
+    }
+
+    impl Clock for ManualClock {
+        fn now(&self) -> Timestamp {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    struct DynamicScreen {
+        display: DisplayInfo,
+        frame: Arc<Mutex<RawFrame>>,
+    }
+
+    struct DynamicSession(Arc<Mutex<RawFrame>>);
+
+    impl DisplaySession for DynamicSession {
+        fn capture(&mut self) -> CoreResult<RawFrame> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    impl ScreenSource for DynamicScreen {
+        fn enumerate_displays(&self) -> CoreResult<Vec<DisplayInfo>> {
+            Ok(vec![self.display.clone()])
+        }
+
+        fn open_display(&self, _display_id: &str) -> CoreResult<Box<dyn DisplaySession>> {
+            Ok(Box::new(DynamicSession(self.frame.clone())))
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryBlobs(Mutex<BTreeMap<String, Vec<u8>>>);
+
+    impl MemoryBlobs {
+        fn len(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+    }
+
+    impl BlobStore for MemoryBlobs {
+        fn put(&self, id: &str, bytes: &[u8]) -> CoreResult<()> {
+            self.0.lock().unwrap().insert(id.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn get(&self, id: &str) -> CoreResult<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(id.to_owned()))
+        }
+
+        fn delete(&self, id: &str) -> CoreResult<()> {
+            self.0.lock().unwrap().remove(id);
+            Ok(())
+        }
+
+        fn exists(&self, id: &str) -> CoreResult<bool> {
+            Ok(self.0.lock().unwrap().contains_key(id))
+        }
+    }
+
+    #[derive(Default)]
+    struct MemorySink {
+        evidence: Mutex<Vec<VisualEvidence>>,
+        gaps: Mutex<Vec<Gap>>,
+    }
+
+    impl EvidenceSink for MemorySink {
+        fn save_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
+            self.evidence.lock().unwrap().push(evidence.clone());
+            Ok(())
+        }
+
+        fn update_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
+            let mut list = self.evidence.lock().unwrap();
+            if let Some(slot) = list.iter_mut().find(|item| item.id == evidence.id) {
+                *slot = evidence.clone();
+            }
+            Ok(())
+        }
+
+        fn delete_evidence_record(
+            &self,
+            evidence: &VisualEvidence,
+            _reason: EvidenceRemovalReason,
+        ) -> CoreResult<()> {
+            self.evidence
+                .lock()
+                .unwrap()
+                .retain(|item| item.id != evidence.id);
+            Ok(())
+        }
+
+        fn save_gap(&self, gap: &Gap) -> CoreResult<()> {
+            self.gaps.lock().unwrap().push(gap.clone());
+            Ok(())
+        }
+
+        fn update_gap(&self, gap: &Gap) -> CoreResult<()> {
+            let mut list = self.gaps.lock().unwrap();
+            if let Some(slot) = list.iter_mut().find(|item| item.id == gap.id) {
+                *slot = gap.clone();
+            }
+            Ok(())
+        }
+
+        fn evidence(&self, evidence_id: &str) -> CoreResult<Option<VisualEvidence>> {
+            Ok(self
+                .evidence
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|item| item.id == evidence_id)
+                .cloned())
+        }
+
+        fn evidence_for_blob(&self, blob_id: &str) -> CoreResult<Vec<VisualEvidence>> {
+            Ok(self
+                .evidence
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|item| item.blob_id == blob_id)
+                .cloned()
+                .collect())
+        }
+
+        fn expired_evidence(&self, cutoff: Timestamp) -> CoreResult<Vec<VisualEvidence>> {
+            Ok(self
+                .evidence
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|item| item.captured_at <= cutoff)
+                .cloned()
+                .collect())
+        }
+
+        fn on_evidence_removed(
+            &self,
+            _evidence: &VisualEvidence,
+            _reason: EvidenceRemovalReason,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct DynamicPrivacy(Mutex<DisplayPrivacy>);
+
+    impl PrivacyGate for DynamicPrivacy {
+        fn evaluate(&self, _display: &DisplayInfo, _windows: &[WindowSnapshot]) -> DisplayPrivacy {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn textured_frame(cursor_on: bool, alt_scene: bool) -> RawFrame {
+        let width = 180_u32;
+        let height = 160_u32;
+        let mut rgba = vec![0_u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let offset = ((y * width + x) * 4) as usize;
+                let base = if alt_scene {
+                    // Alternating high/low horizontal bands keep dHash strongly non-zero.
+                    if (x / 20 + y / 20) % 2 == 0 {
+                        220
+                    } else {
+                        50
+                    }
+                } else {
+                    ((x * 255) / width) as u8
+                };
+                let stripe = if (y / 20) % 2 == 0 { base } else { base / 2 };
+                rgba[offset..offset + 4].copy_from_slice(&[stripe, base / 3 + 40, 120, 255]);
+            }
+        }
+        if cursor_on {
+            // Tiny 2x12 cursor blink inside one cell.
+            for y in 12..24 {
+                for x in 12..14 {
+                    let offset = ((y * width + x) * 4) as usize;
+                    rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        RawFrame::new(width, height, rgba).unwrap()
+    }
+
+    #[test]
+    fn perceptual_dedup_suppresses_cursor_blink_but_preserves_major_solid_and_mask_changes() {
+        let clock = ManualClock::new(Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap());
+        let frame = Arc::new(Mutex::new(textured_frame(false, false)));
+        let source = Arc::new(DynamicScreen {
+            display: DisplayInfo {
+                id: "d1".into(),
+                bounds: Some(WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 180,
+                    height: 160,
+                }),
+                scale_factor: Some(1.0),
+                primary: true,
+            },
+            frame: frame.clone(),
+        });
+        let privacy = Arc::new(DynamicPrivacy(Mutex::new(DisplayPrivacy::Allowed)));
+        let blobs = Arc::new(MemoryBlobs::default());
+        let sink = Arc::new(MemorySink::default());
+        let mut engine = CaptureEngine::new(
+            "dev",
+            CapturePolicy::production(),
+            clock.clone(),
+            source,
+            privacy.clone(),
+            blobs.clone(),
+            sink.clone(),
+        )
+        .unwrap();
+
+        let ctx = CaptureContext::active("d1");
+        let first = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &first.events[0],
+            CaptureEvent::Captured { evidence, .. } if evidence.mime_type == "image/jpeg"
+        ));
+        assert_eq!(blobs.len(), 2);
+
+        // Minor cursor blink -> perceptual duplicate, no new blobs.
+        clock.advance_secs(60);
+        *frame.lock().unwrap() = textured_frame(true, false);
+        let blink = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &blink.events[0],
+            CaptureEvent::Duplicate { evidence, .. }
+                if evidence.mime_type == "image/jpeg" && evidence.duplicate_of.is_some()
+        ));
+        assert_eq!(blobs.len(), 2);
+
+        // Privacy mask appears on otherwise identical frame -> must NOT dedup!
+        clock.advance_secs(60);
+        *privacy.0.lock().unwrap() = DisplayPrivacy::Mask(vec![MaskRegion::new(20, 20, 40, 40)]);
+        let masked = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &masked.events[0],
+            CaptureEvent::Captured { evidence, .. } if evidence.duplicate_of.is_none()
+        ));
+        assert_eq!(blobs.len(), 4);
+
+        // Major content change -> must NOT dedup.
+        clock.advance_secs(60);
+        *privacy.0.lock().unwrap() = DisplayPrivacy::Allowed;
+        *frame.lock().unwrap() = textured_frame(false, true);
+        let major = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &major.events[0],
+            CaptureEvent::Captured { evidence, .. } if evidence.duplicate_of.is_none()
+        ));
+        assert_eq!(blobs.len(), 6);
+
+        // Solid-color frames both have dHash == 0 -> must NOT collapse!
+        clock.advance_secs(60);
+        *frame.lock().unwrap() = RawFrame::solid(180, 160, [10, 10, 10, 255]).unwrap();
+        let solid_dark = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &solid_dark.events[0],
+            CaptureEvent::Captured { .. }
+        ));
+        assert_eq!(blobs.len(), 8);
+
+        clock.advance_secs(60);
+        *frame.lock().unwrap() = RawFrame::solid(180, 160, [240, 240, 240, 255]).unwrap();
+        let solid_light = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &solid_light.events[0],
+            CaptureEvent::Captured { .. }
+        ));
+        assert_eq!(blobs.len(), 10);
+    }
+
+    #[test]
+    fn compression_toggle_switches_between_lossless_png_and_adaptive_jpeg() {
+        let clock = ManualClock::new(Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap());
+        let frame = Arc::new(Mutex::new(textured_frame(false, false)));
+        let source = Arc::new(DynamicScreen {
+            display: DisplayInfo {
+                id: "d1".into(),
+                bounds: Some(WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 180,
+                    height: 160,
+                }),
+                scale_factor: Some(1.0),
+                primary: true,
+            },
+            frame: frame.clone(),
+        });
+        let privacy = Arc::new(DynamicPrivacy(Mutex::new(DisplayPrivacy::Allowed)));
+        let blobs = Arc::new(MemoryBlobs::default());
+        let sink = Arc::new(MemorySink::default());
+        let mut engine = CaptureEngine::new(
+            "dev",
+            CapturePolicy::production(),
+            clock.clone(),
+            source,
+            privacy,
+            blobs.clone(),
+            sink,
+        )
+        .unwrap();
+        assert!(engine.compression_enabled());
+        let ctx = CaptureContext::active("d1");
+
+        // Disable compression -> lossless PNG and exact-only dedup.
+        engine.set_compression_enabled(false);
+        assert!(!engine.compression_enabled());
+        let first_png = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &first_png.events[0],
+            CaptureEvent::Captured { evidence, .. } if evidence.mime_type == "image/png"
+        ));
+        assert_eq!(blobs.len(), 2);
+
+        clock.advance_secs(60);
+        *frame.lock().unwrap() = textured_frame(true, false);
+        let blink_png = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &blink_png.events[0],
+            CaptureEvent::Captured { evidence, .. } if evidence.mime_type == "image/png"
+        ));
+        assert_eq!(blobs.len(), 4);
+
+        // Re-enable compression -> adaptive JPEG and perceptual dedup.
+        engine.set_compression_enabled(true);
+        assert!(engine.compression_enabled());
+        clock.advance_secs(60);
+        *frame.lock().unwrap() = textured_frame(false, true);
+        let jpeg = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &jpeg.events[0],
+            CaptureEvent::Captured { evidence, .. } if evidence.mime_type == "image/jpeg"
+        ));
+        assert_eq!(blobs.len(), 6);
+
+        clock.advance_secs(60);
+        *frame.lock().unwrap() = textured_frame(true, true);
+        let blink_jpeg = engine.tick(&ctx).unwrap();
+        assert!(matches!(
+            &blink_jpeg.events[0],
+            CaptureEvent::Duplicate { evidence, .. } if evidence.mime_type == "image/jpeg"
+        ));
+        assert_eq!(blobs.len(), 6);
+    }
+
+    #[test]
+    fn budget_exhausted_blocks_writes_with_budget_gap_and_recovers() {
+        let clock = ManualClock::new(Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap());
+        let frame = Arc::new(Mutex::new(textured_frame(false, false)));
+        let source = Arc::new(DynamicScreen {
+            display: DisplayInfo {
+                id: "d1".into(),
+                bounds: Some(WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 180,
+                    height: 160,
+                }),
+                scale_factor: Some(1.0),
+                primary: true,
+            },
+            frame,
+        });
+        let privacy = Arc::new(DynamicPrivacy(Mutex::new(DisplayPrivacy::Allowed)));
+        let blobs = Arc::new(MemoryBlobs::default());
+        let sink = Arc::new(MemorySink::default());
+        let mut engine = CaptureEngine::new(
+            "dev",
+            CapturePolicy::production(),
+            clock.clone(),
+            source,
+            privacy,
+            blobs.clone(),
+            sink.clone(),
+        )
+        .unwrap();
+
+        let mut exhausted = CaptureContext::active("d1");
+        exhausted.budget_exhausted = true;
+        let blocked = engine.tick(&exhausted).unwrap();
+        assert!(matches!(
+            &blocked.events[0],
+            CaptureEvent::Skipped {
+                reason: GapReason::Budget,
+                ..
+            }
+        ));
+        assert_eq!(blobs.len(), 0);
+        assert_eq!(sink.gaps.lock().unwrap()[0].reason, GapReason::Budget);
+
+        clock.advance_secs(60);
+        let recovered = engine.tick(&CaptureContext::active("d1")).unwrap();
+        assert!(matches!(
+            &recovered.events[0],
+            CaptureEvent::Captured { .. }
+        ));
+        assert_eq!(blobs.len(), 2);
+    }
 }

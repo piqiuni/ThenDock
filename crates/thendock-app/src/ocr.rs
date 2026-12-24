@@ -1160,7 +1160,7 @@ mod windows_ocr {
                 return Err(CoreError::Unavailable("ocr_cancelled".into()));
             }
             self.ensure_winrt()?;
-            let bgra = decode_png_to_bgra(&image_bytes)?;
+            let bgra = decode_image_to_bgra(&image_bytes)?;
             let width = i32::try_from(bgra.width)
                 .map_err(|_| CoreError::InvalidInput("ocr_image_dimensions_overflow".into()))?;
             let height = i32::try_from(bgra.height)
@@ -1275,10 +1275,53 @@ mod windows_ocr {
         CoreError::Unavailable(code.to_owned())
     }
 
-    struct DecodedImage {
-        width: u32,
-        height: u32,
-        bytes: Vec<u8>,
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+    pub(super) fn decode_image_to_bgra(bytes: &[u8]) -> CoreResult<DecodedImage> {
+        if bytes.starts_with(PNG_SIGNATURE) {
+            return decode_png_to_bgra(bytes);
+        }
+        let image = image::load_from_memory(bytes)
+            .map_err(|_| CoreError::InvalidInput("ocr_image_invalid".into()))?
+            .to_rgba8();
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 {
+            return Err(CoreError::InvalidInput("ocr_image_empty".into()));
+        }
+        let raw = image.into_raw();
+        let mut bgra = Vec::with_capacity(raw.len());
+        for pixel in raw.chunks_exact(4) {
+            let alpha = u16::from(pixel[3]);
+            bgra.push(((u16::from(pixel[2]) * alpha + 127) / 255) as u8);
+            bgra.push(((u16::from(pixel[1]) * alpha + 127) / 255) as u8);
+            bgra.push(((u16::from(pixel[0]) * alpha + 127) / 255) as u8);
+            bgra.push(pixel[3]);
+        }
+        let expected = usize::try_from(width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| CoreError::InvalidInput("ocr_image_dimensions_overflow".into()))?;
+        if bgra.len() != expected {
+            return Err(CoreError::InvalidInput(
+                "ocr_image_pixel_buffer_invalid".into(),
+            ));
+        }
+        Ok(DecodedImage {
+            width,
+            height,
+            bytes: bgra,
+        })
+    }
+
+    pub(super) struct DecodedImage {
+        pub(super) width: u32,
+        pub(super) height: u32,
+        pub(super) bytes: Vec<u8>,
     }
 
     fn decode_png_to_bgra(bytes: &[u8]) -> CoreResult<DecodedImage> {
@@ -2414,5 +2457,23 @@ mod tests {
             .set_enabled(ResourceModule::Ocr, true)
             .expect("enable synthetic OCR");
         (temp, OcrCancellation::new(modules))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ocr_decoder_accepts_both_png_and_jpeg_frames() {
+        let frame =
+            thendock_capture::RawFrame::solid(32, 24, [40, 120, 200, 255]).expect("solid frame");
+        let png = thendock_capture::encode_png_rgba(frame.width, frame.height, &frame.rgba)
+            .expect("encode png");
+        let jpeg = thendock_capture::encode_jpeg_rgba(frame.width, frame.height, &frame.rgba, 80)
+            .expect("encode jpeg");
+        let decoded_png = windows_ocr::decode_image_to_bgra(&png).expect("decode png");
+        let decoded_jpeg = windows_ocr::decode_image_to_bgra(&jpeg).expect("decode jpeg");
+        assert_eq!((decoded_png.width, decoded_png.height), (32, 24));
+        assert_eq!((decoded_jpeg.width, decoded_jpeg.height), (32, 24));
+        assert_eq!(decoded_png.bytes.len(), 32 * 24 * 4);
+        assert_eq!(decoded_jpeg.bytes.len(), 32 * 24 * 4);
+        assert!(windows_ocr::decode_image_to_bgra(b"not-an-image").is_err());
     }
 }

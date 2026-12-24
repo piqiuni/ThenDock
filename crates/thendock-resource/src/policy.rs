@@ -456,9 +456,19 @@ pub struct ModuleStateSnapshot {
     pub triggers: Vec<DegradationTrigger>,
     #[serde(default)]
     pub fail_closed: bool,
+    #[serde(default)]
+    pub capture_interval_scale_millis: u32,
 }
 
 impl ModuleStateSnapshot {
+    pub fn capture_interval_multiplier(&self) -> f64 {
+        if self.capture_interval_scale_millis == 0 {
+            1.0
+        } else {
+            f64::from(self.capture_interval_scale_millis) / 1000.0
+        }
+    }
+
     pub fn availability(&self, module: ResourceModule) -> ModuleAvailability {
         let mut reasons = Vec::new();
         if self.fail_closed {

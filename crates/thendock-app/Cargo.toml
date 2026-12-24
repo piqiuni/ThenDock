@@ -38,6 +38,7 @@ name = "thendock-mcp"
 path = "src/bin/thendock-mcp.rs"
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 png = "0.18"
 windows = { version = "0.62", features = [
     "Foundation",
@@ -53,6 +54,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",

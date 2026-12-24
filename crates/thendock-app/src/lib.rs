@@ -22,6 +22,7 @@ pub mod quick_search;
 pub mod runtime;
 mod runtime_support;
 pub mod scheduler;
+mod storage_budget;
 mod tray;
 mod ui_host;
 mod ui_preferences;

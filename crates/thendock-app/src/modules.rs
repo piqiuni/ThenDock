@@ -110,6 +110,8 @@ impl ModuleController {
         state.snapshot.effective_modules = decision.effective_modules;
         state.snapshot.dependency_blocked_modules = decision.dependency_blocked_modules;
         state.snapshot.triggers = decision.triggers;
+        state.snapshot.capture_interval_scale_millis =
+            scale_millis(decision.capture_interval_multiplier);
         state.last_generation = generation;
         state.snapshot.clone()
     }
@@ -201,6 +203,7 @@ impl ModuleController {
             dependency_blocked_modules: decision.dependency_blocked_modules,
             triggers: decision.triggers,
             fail_closed,
+            capture_interval_scale_millis: scale_millis(decision.capture_interval_multiplier),
         };
         state.last_generation = generation;
         state.initialized = true;
@@ -230,6 +233,13 @@ impl ModuleController {
     pub fn availability(&self, module: ResourceModule) -> ModuleAvailability {
         self.snapshot().availability(module)
     }
+}
+
+fn scale_millis(multiplier: f64) -> u32 {
+    if !multiplier.is_finite() {
+        return 1000;
+    }
+    (multiplier * 1000.0).round().clamp(100.0, u32::MAX as f64) as u32
 }
 
 fn validate_record(record: &ModuleConfigRecord) -> CoreResult<()> {

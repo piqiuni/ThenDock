@@ -1,6 +1,9 @@
+use image::codecs::jpeg::JpegEncoder;
+use image::ExtendedColorType;
 use sha2::{Digest, Sha256};
 use thendock_core::{CoreError, CoreResult};
 
+use crate::policy::{CaptureImageFormat, CompressionPolicy};
 use crate::traits::MaskRegion;
 
 const PRIVACY_MASK_PIXEL: [u8; 4] = [0, 0, 0, 255];
@@ -52,6 +55,10 @@ impl RawFrame {
 
     pub fn perceptual_hash(&self) -> u64 {
         perceptual_dhash_rgba(self.width, self.height, &self.rgba)
+    }
+
+    pub fn mean_luma(&self) -> u8 {
+        mean_luma_rgba(self.width, self.height, &self.rgba)
     }
 
     /// Clears all mask regions in place. Every region is validated before any
@@ -144,6 +151,131 @@ pub fn perceptual_dhash_rgba(width: u32, height: u32, rgba: &[u8]) -> u64 {
         }
     }
     hash
+}
+
+/// Hamming distance between two 64-bit perceptual dHashes.
+pub fn perceptual_hash_distance(left: u64, right: u64) -> u32 {
+    (left ^ right).count_ones()
+}
+
+/// Sampled average luminance over a 9x8 grid to guard against solid-color collisions.
+pub fn mean_luma_rgba(width: u32, height: u32, rgba: &[u8]) -> u8 {
+    if width == 0 || height == 0 || rgba.len() < rgba_len(width, height).unwrap_or(usize::MAX) {
+        return 0;
+    }
+    let mut grid_sum = 0_u64;
+    for gy in 0..8_u64 {
+        let y0 = gy * height as u64 / 8;
+        let y1 = ((gy + 1) * height as u64 / 8)
+            .max(y0 + 1)
+            .min(height as u64);
+        for gx in 0..9_u64 {
+            let x0 = gx * width as u64 / 9;
+            let x1 = ((gx + 1) * width as u64 / 9).max(x0 + 1).min(width as u64);
+            let mut sum = 0_u64;
+            let mut count = 0_u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let offset = ((y as usize * width as usize) + x as usize) * 4;
+                    let r = rgba[offset] as u64;
+                    let g = rgba[offset + 1] as u64;
+                    let b = rgba[offset + 2] as u64;
+                    sum += (299 * r + 587 * g + 114 * b) / 1000;
+                    count += 1;
+                }
+            }
+            grid_sum += sum / count;
+        }
+    }
+    (grid_sum / 72) as u8
+}
+
+/// Encoded image payload produced according to a `CompressionPolicy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedImage {
+    pub bytes: Vec<u8>,
+    pub mime_type: &'static str,
+    pub quality_used: Option<u8>,
+}
+
+/// Encodes RGBA pixels as an RGB baseline JPEG (alpha pre-blended onto black).
+pub fn encode_jpeg_rgba(width: u32, height: u32, rgba: &[u8], quality: u8) -> CoreResult<Vec<u8>> {
+    let expected = rgba_len(width, height)?;
+    if rgba.len() != expected {
+        return Err(CoreError::InvalidInput(format!(
+            "RGBA buffer length {} does not match {width}x{height}",
+            rgba.len()
+        )));
+    }
+    if !(1..=100).contains(&quality) {
+        return Err(CoreError::InvalidInput(
+            "JPEG quality must be between 1 and 100".into(),
+        ));
+    }
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for pixel in rgba.chunks_exact(4) {
+        let alpha = u16::from(pixel[3]);
+        if alpha == 255 {
+            rgb.push(pixel[0]);
+            rgb.push(pixel[1]);
+            rgb.push(pixel[2]);
+        } else {
+            rgb.push(((u16::from(pixel[0]) * alpha + 127) / 255) as u8);
+            rgb.push(((u16::from(pixel[1]) * alpha + 127) / 255) as u8);
+            rgb.push(((u16::from(pixel[2]) * alpha + 127) / 255) as u8);
+        }
+    }
+    let mut output = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut output, quality);
+    encoder
+        .encode(&rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|error| CoreError::Serialization(format!("JPEG encode: {error}")))?;
+    Ok(output)
+}
+
+/// Encodes a main frame or thumbnail using the configured compression policy.
+pub fn encode_frame_for_policy(
+    frame: &RawFrame,
+    config: &CompressionPolicy,
+    is_thumbnail: bool,
+) -> CoreResult<EncodedImage> {
+    frame.validate()?;
+    config.validate()?;
+    if !config.enabled || config.format == CaptureImageFormat::Png {
+        let bytes = encode_png_rgba(frame.width, frame.height, &frame.rgba)?;
+        return Ok(EncodedImage {
+            bytes,
+            mime_type: "image/png",
+            quality_used: None,
+        });
+    }
+
+    let initial_quality = if is_thumbnail {
+        config.thumbnail_jpeg_quality
+    } else {
+        config.jpeg_quality
+    };
+    let max_bytes = if is_thumbnail {
+        config.max_thumbnail_bytes
+    } else {
+        config.max_frame_bytes
+    };
+    let mut quality = initial_quality;
+    let mut encoded = encode_jpeg_rgba(frame.width, frame.height, &frame.rgba, quality)?;
+    if let Some(limit) = max_bytes {
+        for _ in 0..3 {
+            if encoded.len() <= limit || quality <= config.min_jpeg_quality {
+                break;
+            }
+            quality = quality.saturating_sub(10).max(config.min_jpeg_quality);
+            encoded = encode_jpeg_rgba(frame.width, frame.height, &frame.rgba, quality)?;
+        }
+    }
+    Ok(EncodedImage {
+        bytes: encoded,
+        mime_type: "image/jpeg",
+        quality_used: Some(quality),
+    })
 }
 
 /// Encodes RGBA pixels as an opaque 8-bit PNG.
@@ -295,5 +427,93 @@ mod tests {
                 assert_eq!(pixel, expected, "pixel ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn adaptive_jpeg_saves_bytes_and_stays_under_monthly_budget() {
+        // Synthetic 1920x1080 desktop-like frame with smooth wallpaper gradients,
+        // varied multi-tone media region, and dark header/sidebar chrome.
+        let width = 1920_u32;
+        let height = 1080_u32;
+        let mut rgba = vec![0_u8; (width * height * 4) as usize];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for y in 0..height {
+            for x in 0..width {
+                let offset = ((y * width + x) * 4) as usize;
+                let pixel = if y < 48 {
+                    [28, 36, 52, 255]
+                } else if x < 260 {
+                    [36, 42, 56, 255]
+                } else {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let grain = ((seed >> 58) as i16) - 32;
+                    let r = (40 + (x * 190 / width) as i16 + grain).clamp(0, 255) as u8;
+                    let g = (60 + (y * 160 / height) as i16 + grain).clamp(0, 255) as u8;
+                    let b = (110 + (((x ^ y) % 120) as i16) + grain).clamp(0, 255) as u8;
+                    [r, g, b, 255]
+                };
+                rgba[offset..offset + 4].copy_from_slice(&pixel);
+            }
+        }
+        let frame = RawFrame::new(width, height, rgba).unwrap();
+        let png = encode_frame_for_policy(&frame, &CompressionPolicy::lossless(), false).unwrap();
+        let policy = CompressionPolicy::adaptive();
+        let jpeg = encode_frame_for_policy(&frame, &policy, false).unwrap();
+        let thumb = make_thumbnail(&frame, 320).unwrap();
+        let thumb_jpeg = encode_frame_for_policy(&thumb, &policy, true).unwrap();
+
+        assert_eq!(png.mime_type, "image/png");
+        assert_eq!(jpeg.mime_type, "image/jpeg");
+        assert_eq!(&jpeg.bytes[..2], b"\xff\xd8");
+        assert!(jpeg.quality_used.is_some());
+        assert!(
+            jpeg.bytes.len() < png.bytes.len(),
+            "expected JPEG ({}) < PNG ({})",
+            jpeg.bytes.len(),
+            png.bytes.len()
+        );
+        // 8h/day x 22 workdays/month at 1 capture per 60s = 10,560 frames.
+        let projected_monthly = (jpeg.bytes.len() + thumb_jpeg.bytes.len()) as u64 * 8 * 60 * 22;
+        assert!(
+            projected_monthly <= 5_000_000_000,
+            "projected monthly storage {projected_monthly} exceeds 5 GB"
+        );
+    }
+
+    #[test]
+    fn adaptive_jpeg_steps_down_quality_when_byte_cap_is_tight() {
+        let width = 256_u32;
+        let height = 256_u32;
+        let mut rgba = vec![0_u8; (width * height * 4) as usize];
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        for pixel in rgba.chunks_exact_mut(4) {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let r = (seed >> 32) as u8;
+            let g = (seed >> 40) as u8;
+            let b = (seed >> 48) as u8;
+            pixel.copy_from_slice(&[r, g, b, 255]);
+        }
+        let frame = RawFrame::new(width, height, rgba).unwrap();
+        let mut policy = CompressionPolicy::adaptive();
+        policy.jpeg_quality = 90;
+        policy.min_jpeg_quality = 55;
+        policy.max_frame_bytes = Some(4_000);
+        let encoded = encode_frame_for_policy(&frame, &policy, false).unwrap();
+        assert_eq!(encoded.mime_type, "image/jpeg");
+        assert!(encoded.quality_used.unwrap() < 90);
+    }
+
+    #[test]
+    fn perceptual_distance_and_mean_luma_behave_as_expected() {
+        assert_eq!(perceptual_hash_distance(0b1010, 0b1010), 0);
+        assert_eq!(perceptual_hash_distance(0b1010, 0b1111), 2);
+        let dark = RawFrame::solid(16, 16, [10, 10, 10, 255]).unwrap();
+        let bright = RawFrame::solid(16, 16, [240, 240, 240, 255]).unwrap();
+        assert_eq!(dark.perceptual_hash(), 0);
+        assert_eq!(bright.perceptual_hash(), 0);
+        assert!(dark.mean_luma() < 20);
+        assert!(bright.mean_luma() > 230);
     }
 }

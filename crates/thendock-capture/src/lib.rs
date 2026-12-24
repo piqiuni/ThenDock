@@ -18,12 +18,16 @@ pub use engine::{
     ExpiryReport,
 };
 pub use frame::{
-    content_hash_rgba, encode_png_rgba, make_thumbnail, perceptual_dhash_rgba, thumbnail_blob_id,
-    RawFrame,
+    content_hash_rgba, encode_frame_for_policy, encode_jpeg_rgba, encode_png_rgba, make_thumbnail,
+    mean_luma_rgba, perceptual_dhash_rgba, perceptual_hash_distance, thumbnail_blob_id,
+    EncodedImage, RawFrame,
 };
 pub use policy::{
-    CapturePolicy, DisplayCadence, DisplayPolicy, EffectiveCadence, DEFAULT_ACTIVE_INTERVAL_SECS,
-    DEFAULT_CHANGE_POLL_INTERVAL_SECS, DEFAULT_THUMBNAIL_MAX_EDGE,
+    CaptureImageFormat, CapturePolicy, CompressionPolicy, DisplayCadence, DisplayPolicy,
+    EffectiveCadence, DEFAULT_ACTIVE_INTERVAL_SECS, DEFAULT_CHANGE_POLL_INTERVAL_SECS,
+    DEFAULT_JPEG_QUALITY, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_THUMBNAIL_BYTES,
+    DEFAULT_MIN_JPEG_QUALITY, DEFAULT_PERCEPTUAL_DEDUP_MAX_DISTANCE,
+    DEFAULT_THUMBNAIL_JPEG_QUALITY, DEFAULT_THUMBNAIL_MAX_EDGE,
 };
 pub use privacy_adapter::{
     PrivacyPolicyGate, SnapshotPrivacySource, WindowPrivacyFacts, WindowPrivacySource,
