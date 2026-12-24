@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
 };
 
+use crate::context::ForegroundContextEnricher;
 use crate::{
     ActivityError, ActivityProvider, ActivityResult, ProviderEvent, ProviderEventSender,
     ProviderSample, WindowInfo, WindowMatchingHints, WorkspaceState,
@@ -43,6 +44,7 @@ pub struct WindowsActivityProvider {
     hook_sender: Option<ProviderEventSender>,
     hook: Option<usize>,
     com_initialized: bool,
+    enricher: ForegroundContextEnricher,
 }
 
 impl Default for WindowsActivityProvider {
@@ -57,6 +59,7 @@ impl WindowsActivityProvider {
             hook_sender: None,
             hook: None,
             com_initialized: false,
+            enricher: ForegroundContextEnricher::new(),
         }
     }
 
@@ -120,7 +123,8 @@ impl ActivityProvider for WindowsActivityProvider {
             pump_messages();
         }
         let desktop_manager = unsafe { create_desktop_manager() };
-        let foreground = unsafe { current_foreground(desktop_manager.as_ref()) };
+        let foreground =
+            unsafe { current_foreground(desktop_manager.as_ref(), Some(&mut self.enricher)) };
         let last_input_at = unsafe { last_input_at(now) };
         let locked = unsafe { session_is_locked() };
         Ok(ProviderSample {
@@ -131,7 +135,7 @@ impl ActivityProvider for WindowsActivityProvider {
     }
 
     fn capture_workspace(&mut self, _now: Timestamp) -> ActivityResult<Option<WorkspaceState>> {
-        let workspace = unsafe { capture_workspace_state() };
+        let workspace = unsafe { capture_workspace_state(&mut self.enricher) };
         Ok(Some(workspace))
     }
 
@@ -181,17 +185,18 @@ unsafe fn create_desktop_manager() -> Option<IVirtualDesktopManager> {
 
 unsafe fn current_foreground(
     desktop_manager: Option<&IVirtualDesktopManager>,
+    enricher: Option<&mut ForegroundContextEnricher>,
 ) -> Option<WindowInfo> {
     let hwnd = GetForegroundWindow();
     if hwnd.is_invalid() {
         return None;
     }
-    describe_window(hwnd, hwnd, true, desktop_manager)
+    describe_window(hwnd, hwnd, true, desktop_manager, enricher)
 }
 
-unsafe fn capture_workspace_state() -> WorkspaceState {
+unsafe fn capture_workspace_state(enricher: &mut ForegroundContextEnricher) -> WorkspaceState {
     let desktop_manager = create_desktop_manager();
-    let foreground = current_foreground(desktop_manager.as_ref());
+    let foreground = current_foreground(desktop_manager.as_ref(), Some(enricher));
     let foreground_hwnd = GetForegroundWindow();
     let mut context = EnumContext {
         foreground: if foreground_hwnd.is_invalid() {
@@ -250,6 +255,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         context.foreground.unwrap_or_default(),
         is_foreground,
         context.desktop_manager,
+        None,
     ) {
         context.windows.push(window);
     }
@@ -261,6 +267,7 @@ unsafe fn describe_window(
     foreground: HWND,
     focused: bool,
     desktop_manager: Option<&IVirtualDesktopManager>,
+    enricher: Option<&mut ForegroundContextEnricher>,
 ) -> Option<WindowInfo> {
     let mut pid = 0u32;
     let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
@@ -274,20 +281,27 @@ unsafe fn describe_window(
     let virtual_desktop = desktop_manager
         .and_then(|manager| manager.GetWindowDesktopId(hwnd).ok())
         .map(format_guid);
+    let title = get_window_title(hwnd);
+    let is_focused = focused || (!foreground.is_invalid() && foreground.0 == hwnd.0);
+    let restore = if is_focused {
+        enricher.and_then(|state| state.enrich(hwnd, pid, &app, title.as_deref()))
+    } else {
+        None
+    };
     Some(WindowInfo {
         app,
-        title: get_window_title(hwnd),
+        title,
         stable_id,
         matching_hints: WindowMatchingHints {
             hwnd: Some(hwnd.0 as usize as u64),
             pid: Some(pid),
         },
-        focused: focused || (!foreground.is_invalid() && foreground.0 == hwnd.0),
+        focused: is_focused,
         minimized,
         visible,
         bounds,
         virtual_desktop,
-        restore: None,
+        restore,
     })
 }
 

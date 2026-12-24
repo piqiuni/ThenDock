@@ -327,7 +327,10 @@ impl OfficeAdapter {
     }
 
     fn can_handle(&self, observation: &Observation) -> bool {
-        if observation.source.kind != SourceKind::Office {
+        if !matches!(
+            observation.source.kind,
+            SourceKind::Office | SourceKind::Activity
+        ) {
             return false;
         }
         let Some(restore) = &observation.restore else {
@@ -1243,5 +1246,44 @@ mod tests {
         ] {
             assert_eq!(actual, expected.support(app));
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_restore_tests {
+    use super::*;
+    use chrono::Utc;
+    use thendock_core::{Capabilities, RestoreTarget, SourceRef};
+
+    #[test]
+    fn office_adapter_accepts_activity_observations_with_office_target() {
+        let now = Utc::now();
+        let obs = Observation {
+            id: "act-office-1".into(),
+            device_id: "device-synthetic".into(),
+            source: SourceRef::new(SourceKind::Activity, "windows-activity"),
+            object_id: "window:exe:c:/wps/et.exe".into(),
+            observed_at: now,
+            recorded_at: now,
+            capabilities: Capabilities::view_only(),
+            title: Some("sheet.xlsx".into()),
+            app: Some("et".into()),
+            project: None,
+            uri: None,
+            searchable_text: None,
+            version: None,
+            git: None,
+            restore: Some(RestoreTarget {
+                kind: "office_document".into(),
+                value: r"C:\docs\sheet.xlsx".into(),
+                app: Some("excel".into()),
+                ..RestoreTarget::default()
+            }),
+            payload: serde_json::json!({}),
+        };
+        assert!(ExcelAdapter::system().can_handle(&obs));
+        let mut no_restore = obs.clone();
+        no_restore.restore = None;
+        assert!(!ExcelAdapter::system().can_handle(&no_restore));
     }
 }

@@ -235,7 +235,10 @@ impl TerminalAdapter {
     }
 
     fn can_handle(&self, observation: &Observation) -> bool {
-        if observation.source.kind != SourceKind::Terminal {
+        if !matches!(
+            observation.source.kind,
+            SourceKind::Terminal | SourceKind::Activity
+        ) {
             return false;
         }
         let Some(restore) = &observation.restore else {
@@ -623,5 +626,44 @@ impl TerminalAdapter {
             )),
             version_diff: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod activity_restore_tests {
+    use super::*;
+    use chrono::Utc;
+    use thendock_core::{Capabilities, RestoreTarget, SourceRef};
+
+    #[test]
+    fn terminal_adapter_accepts_activity_observations_with_directory_target() {
+        let now = Utc::now();
+        let obs = Observation {
+            id: "act-term-1".into(),
+            device_id: "device-synthetic".into(),
+            source: SourceRef::new(SourceKind::Activity, "windows-activity"),
+            object_id: "window:exe:c:/wt/wt.exe".into(),
+            observed_at: now,
+            recorded_at: now,
+            capabilities: Capabilities::view_only(),
+            title: Some("Terminal".into()),
+            app: Some("WindowsTerminal".into()),
+            project: None,
+            uri: None,
+            searchable_text: None,
+            version: None,
+            git: None,
+            restore: Some(RestoreTarget {
+                kind: "directory".into(),
+                value: r"C:\work\proj".into(),
+                app: Some("windows-terminal".into()),
+                ..RestoreTarget::default()
+            }),
+            payload: serde_json::json!({}),
+        };
+        assert!(WindowsTerminalAdapter::system().can_handle(&obs));
+        let mut no_restore = obs.clone();
+        no_restore.restore = None;
+        assert!(!WindowsTerminalAdapter::system().can_handle(&no_restore));
     }
 }

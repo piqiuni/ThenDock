@@ -45,9 +45,19 @@ impl WindowPrivacySource for SnapshotPrivacySource {
     fn facts(
         &self,
         _display: &DisplayInfo,
-        _window: &WindowSnapshot,
+        window: &WindowSnapshot,
     ) -> CoreResult<WindowPrivacyFacts> {
-        Ok(WindowPrivacyFacts::default())
+        let website = window
+            .restore
+            .as_ref()
+            .filter(|restore| {
+                restore.kind.eq_ignore_ascii_case("url") && !restore.value.trim().is_empty()
+            })
+            .map(|restore| restore.value.clone());
+        Ok(WindowPrivacyFacts {
+            website,
+            ..WindowPrivacyFacts::default()
+        })
     }
 }
 
@@ -315,5 +325,52 @@ mod tests {
         let output = format!("{facts:?}");
         assert!(!output.contains("secret.example.test"));
         assert!(output.contains("REDACTED"));
+    }
+
+    #[test]
+    fn snapshot_source_masks_browser_window_from_restore_url_even_with_benign_title() {
+        use super::{PrivacyPolicyGate, WindowBounds};
+        use crate::traits::{DisplayPrivacy, MaskRegion, PrivacyGate};
+        use thendock_core::{DisplayInfo, RestoreTarget, WindowSnapshot};
+        use thendock_privacy::ExclusionPolicy;
+
+        let display = DisplayInfo {
+            id: "display-primary".into(),
+            bounds: Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            scale_factor: Some(1.0),
+            primary: true,
+        };
+        let window = WindowSnapshot {
+            app: "msedge".into(),
+            title: Some("Dashboard - Microsoft Edge".into()),
+            stable_id: Some("exe:c:/edge/msedge.exe".into()),
+            pid: Some(99),
+            focused: true,
+            minimized: false,
+            visible: true,
+            bounds: Some(WindowBounds {
+                x: 100,
+                y: 80,
+                width: 800,
+                height: 600,
+            }),
+            virtual_desktop: None,
+            restore: Some(RestoreTarget {
+                kind: "url".into(),
+                value: "https://login.example.test/sso".into(),
+                app: Some("edge".into()),
+                ..RestoreTarget::default()
+            }),
+        };
+        let gate = PrivacyPolicyGate::new(ExclusionPolicy::with_defaults());
+        assert_eq!(
+            gate.evaluate(&display, &[window]),
+            DisplayPrivacy::Mask(vec![MaskRegion::new(100, 80, 800, 600)])
+        );
     }
 }

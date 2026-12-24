@@ -2,6 +2,7 @@
 
 mod collector;
 mod config;
+mod context;
 mod engine;
 mod error;
 mod identity;
@@ -15,6 +16,7 @@ pub mod windows;
 
 pub use collector::ActivityCollector;
 pub use config::{ActivityConfig, CollectorConfig};
+pub use context::extract_live_restore_target;
 pub use engine::ActivityEngine;
 pub use error::{ActivityError, ActivityResult};
 pub use marker::{

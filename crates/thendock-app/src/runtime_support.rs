@@ -1,23 +1,23 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::Duration as ChronoDuration;
 use thendock_activity::{
     ActivityCollector, ActivityConfig, ActivityError, ActivityProvider, ActivityResult,
-    CollectorConfig, ContextStoreSink, ProviderEventSender, ProviderSample, RunMarkerStore,
-    WindowInfo, WorkspaceState,
+    ActivitySink, CollectorConfig, ContextStoreSink, ProviderEventSender, ProviderSample,
+    RunMarkerStore, WindowInfo, WorkspaceState,
 };
 use thendock_capture::{
     thumbnail_blob_id, CaptureContext, CaptureEngine, CaptureOutcome, CaptureStatus,
 };
 use thendock_core::{
-    BlobStore, Clock, ContextStore, CoreResult, DeleteReport, DisplayInfo, RecordingState,
-    RetentionPolicy, Timestamp, WindowSnapshot,
+    BlobStore, Clock, ContextStore, CoreResult, DeleteReport, DisplayInfo, Gap, GapReason,
+    Observation, RecordingState, RetentionPolicy, Timestamp, WindowSnapshot, WorkspaceSnapshot,
 };
 use thendock_privacy::{
     EncryptedBlobStore, EncryptedRecordingConsentStore, ExclusionPolicy, LifecycleService,
-    RecordingController,
+    RecordingController, WindowContext,
 };
 use thendock_resource::ModuleStateSource;
 
@@ -32,6 +32,9 @@ use crate::scheduler::{
     SchedulerCapture, SchedulerRetention,
 };
 
+const MAX_RELATED_OBSERVATIONS: usize = 8;
+const RELATED_OBSERVATION_TTL_SECS: i64 = 60;
+
 #[derive(Default)]
 struct Inventory {
     ready: bool,
@@ -42,6 +45,7 @@ struct Inventory {
     locked: Option<bool>,
     last_input_at: Option<Timestamp>,
     virtual_desktop: Option<String>,
+    recent_observations: VecDeque<(Timestamp, String)>,
 }
 
 pub(crate) struct SharedActivityState {
@@ -168,13 +172,153 @@ impl SharedActivityState {
             })
             .collect();
         let active_display_id = active_display_for(foreground.as_ref(), &inner.displays);
+        let related_observation_ids = if effective_state == RecordingState::Active {
+            let cutoff = now - ChronoDuration::seconds(RELATED_OBSERVATION_TTL_SECS);
+            let mut seen = BTreeSet::new();
+            inner
+                .recent_observations
+                .iter()
+                .rev()
+                .filter(|(at, _)| *at >= cutoff && *at <= now)
+                .filter(|(_, id)| seen.insert(id.clone()))
+                .map(|(_, id)| id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(CaptureContext {
             recording_state: effective_state,
             active_display_id,
             windows: snapshots,
-            related_observation_ids: Vec::new(),
+            related_observation_ids,
             budget_exhausted: false,
         })
+    }
+
+    fn record_allowed_observation(&self, at: Timestamp, observation_id: String) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.recent_observations.push_back((at, observation_id));
+        while inner.recent_observations.len() > MAX_RELATED_OBSERVATIONS {
+            inner.recent_observations.pop_front();
+        }
+    }
+}
+
+pub(crate) struct PrivacyTrackingActivitySink<S> {
+    inner: S,
+    policy: Arc<RwLock<ExclusionPolicy>>,
+    inventory: Arc<SharedActivityState>,
+}
+
+impl<S> PrivacyTrackingActivitySink<S> {
+    pub(crate) fn new(
+        inner: S,
+        policy: Arc<RwLock<ExclusionPolicy>>,
+        inventory: Arc<SharedActivityState>,
+    ) -> Self {
+        Self {
+            inner,
+            policy,
+            inventory,
+        }
+    }
+
+    fn current_policy(&self) -> ExclusionPolicy {
+        self.policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+fn website_from_observation(observation: &Observation) -> Option<String> {
+    observation
+        .uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            observation
+                .restore
+                .as_ref()
+                .filter(|restore| {
+                    restore.kind.eq_ignore_ascii_case("url") && !restore.value.trim().is_empty()
+                })
+                .map(|restore| restore.value.clone())
+        })
+}
+
+fn website_from_snapshot_window(window: &WindowSnapshot) -> Option<String> {
+    window
+        .restore
+        .as_ref()
+        .filter(|restore| {
+            restore.kind.eq_ignore_ascii_case("url") && !restore.value.trim().is_empty()
+        })
+        .map(|restore| restore.value.clone())
+}
+
+impl<S: ActivitySink> ActivitySink for PrivacyTrackingActivitySink<S> {
+    fn record_observation(&self, observation: &Observation) -> CoreResult<bool> {
+        let policy = self.current_policy();
+        let website = website_from_observation(observation);
+        let context = WindowContext {
+            process: observation.app.clone(),
+            title: observation.title.clone(),
+            website,
+        };
+        if !policy.evaluate_window(&context).allowed {
+            let duration_ms = observation
+                .payload
+                .get("duration_ms")
+                .and_then(|value| value.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            let end = observation
+                .observed_at
+                .checked_add_signed(ChronoDuration::milliseconds(duration_ms))
+                .unwrap_or(observation.observed_at);
+            let gap = Gap {
+                id: format!("gap-privacy-{}", observation.id),
+                device_id: Some(observation.device_id.clone()),
+                start: observation.observed_at,
+                end,
+                reason: GapReason::PrivacyExcluded,
+                detail: Some("Activity excluded by privacy policy".to_owned()),
+            };
+            return self.inner.record_gap(&gap);
+        }
+        let inserted = self.inner.record_observation(observation)?;
+        if inserted {
+            self.inventory
+                .record_allowed_observation(observation.observed_at, observation.id.clone());
+        }
+        Ok(inserted)
+    }
+
+    fn record_snapshot(&self, snapshot: &WorkspaceSnapshot) -> CoreResult<bool> {
+        let policy = self.current_policy();
+        let mut sanitized = snapshot.clone();
+        for window in &mut sanitized.windows {
+            let context = WindowContext {
+                process: Some(window.app.clone()),
+                title: window.title.clone(),
+                website: website_from_snapshot_window(window),
+            };
+            if !policy.evaluate_window(&context).allowed {
+                window.title = None;
+                window.restore = None;
+            }
+        }
+        self.inner.record_snapshot(&sanitized)
+    }
+
+    fn record_gap(&self, gap: &Gap) -> CoreResult<bool> {
+        self.inner.record_gap(gap)
     }
 }
 
@@ -545,11 +689,16 @@ pub(crate) fn build_production_scheduler(
     let markers_for_activity: Arc<dyn RunMarkerStore> = markers;
     let activity_clock = clock.clone();
     let activity_inventory = inventory.clone();
+    let activity_policy = policy.clone();
     let activity_device_id = config.device_id.clone();
     let activity_factory: ActivityFactory = Arc::new(move || {
         #[cfg(windows)]
         {
-            let sink = ContextStoreSink::new(store_for_activity.clone()).into_arc();
+            let sink = Arc::new(PrivacyTrackingActivitySink::new(
+                ContextStoreSink::new(store_for_activity.clone()),
+                activity_policy.clone(),
+                activity_inventory.clone(),
+            ));
             let provider = InventoryActivityProvider::new(
                 thendock_activity::windows::WindowsActivityProvider::new(),
                 activity_clock.clone(),
@@ -576,6 +725,7 @@ pub(crate) fn build_production_scheduler(
                 markers_for_activity,
                 activity_clock,
                 activity_inventory,
+                activity_policy,
                 activity_device_id,
                 collector_config,
             );
@@ -960,5 +1110,135 @@ mod tests {
             *blobs.attempted.lock().expect("attempt lock"),
             vec!["orphan", "orphan", "orphan-thumb"]
         );
+    }
+
+    #[test]
+    fn privacy_tracking_sink_blocks_sensitive_urls_and_links_allowed_observations() {
+        use thendock_activity::MemoryActivitySink;
+        use thendock_core::{Capabilities, RestoreTarget, SourceKind, SourceRef};
+
+        let now = t0();
+        let inventory = Arc::new(SharedActivityState::new());
+        inventory.update_sample(ProviderSample {
+            foreground: Some(WindowInfo::new("msedge", None).with_focused(true)),
+            last_input_at: Some(now),
+            locked: Some(false),
+        });
+        inventory.update_workspace(WorkspaceState {
+            foreground: Some(WindowInfo::new("msedge", None).with_focused(true)),
+            windows: vec![WindowInfo::new("msedge", None).with_focused(true)],
+            displays: vec![display()],
+            virtual_desktop: None,
+        });
+        struct ArcMemorySink(Arc<thendock_activity::MemoryActivitySink>);
+        impl ActivitySink for ArcMemorySink {
+            fn record_observation(&self, observation: &Observation) -> CoreResult<bool> {
+                self.0.record_observation(observation)
+            }
+            fn record_snapshot(&self, snapshot: &WorkspaceSnapshot) -> CoreResult<bool> {
+                self.0.record_snapshot(snapshot)
+            }
+            fn record_gap(&self, gap: &Gap) -> CoreResult<bool> {
+                self.0.record_gap(gap)
+            }
+        }
+        let inner = Arc::new(MemoryActivitySink::new());
+        let sink = PrivacyTrackingActivitySink::new(
+            ArcMemorySink(inner.clone()),
+            Arc::new(RwLock::new(ExclusionPolicy::with_defaults())),
+            inventory.clone(),
+        );
+
+        let allowed = Observation {
+            id: "obs-allowed-1".into(),
+            device_id: "device-synthetic".into(),
+            source: SourceRef::new(SourceKind::Activity, "windows-activity"),
+            object_id: "window:msedge".into(),
+            observed_at: now - ChronoDuration::seconds(5),
+            recorded_at: now,
+            capabilities: Capabilities::view_only(),
+            title: Some("Docs - Microsoft Edge".into()),
+            app: Some("msedge".into()),
+            project: None,
+            uri: Some("https://docs.example.test/guide".into()),
+            searchable_text: None,
+            version: None,
+            git: None,
+            restore: Some(RestoreTarget {
+                kind: "url".into(),
+                value: "https://docs.example.test/guide".into(),
+                app: Some("edge".into()),
+                ..RestoreTarget::default()
+            }),
+            payload: serde_json::json!({ "duration_ms": 2000 }),
+        };
+        let blocked = Observation {
+            id: "obs-blocked-1".into(),
+            title: Some("Dashboard - Microsoft Edge".into()),
+            uri: Some("https://login.example.test/sso".into()),
+            restore: Some(RestoreTarget {
+                kind: "url".into(),
+                value: "https://login.example.test/sso".into(),
+                app: Some("edge".into()),
+                ..RestoreTarget::default()
+            }),
+            ..allowed.clone()
+        };
+
+        assert!(sink.record_observation(&allowed).expect("allowed insert"));
+        assert!(sink.record_observation(&blocked).expect("blocked gap"));
+        let observations = inner.observations();
+        let gaps = inner.gaps();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].id, "obs-allowed-1");
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].reason, GapReason::PrivacyExcluded);
+        assert!(!gaps[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("login.example.test"));
+
+        let context = inventory
+            .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
+            .expect("capture context");
+        assert_eq!(context.related_observation_ids, vec!["obs-allowed-1"]);
+
+        // Sensitive snapshot windows are stripped before persistence.
+        let snapshot = WorkspaceSnapshot {
+            id: "snap-1".into(),
+            device_id: "device-synthetic".into(),
+            observed_at: now,
+            recorded_at: now,
+            windows: vec![WindowSnapshot {
+                app: "msedge".into(),
+                title: Some("Dashboard - Microsoft Edge".into()),
+                stable_id: Some("exe:c:/edge/msedge.exe".into()),
+                pid: Some(11),
+                focused: true,
+                minimized: false,
+                visible: true,
+                bounds: Some(WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                }),
+                virtual_desktop: None,
+                restore: Some(RestoreTarget {
+                    kind: "url".into(),
+                    value: "https://login.example.test/sso".into(),
+                    app: Some("edge".into()),
+                    ..RestoreTarget::default()
+                }),
+            }],
+            virtual_desktop: None,
+            displays: vec![display()],
+        };
+        assert!(sink.record_snapshot(&snapshot).expect("snapshot insert"));
+        let saved = inner.snapshots();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].windows[0].title, None);
+        assert_eq!(saved[0].windows[0].restore, None);
     }
 }

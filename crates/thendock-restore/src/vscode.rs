@@ -1644,7 +1644,14 @@ fn is_vscode_observation(observation: &Observation) -> bool {
     if is_vscode_token(&observation.source.adapter) {
         return true;
     }
-    if !matches!(adapter.as_str(), "" | "editor" | "code-editor") {
+    let activity_restore = observation.source.kind == SourceKind::Activity
+        && observation.restore.as_ref().is_some_and(|restore| {
+            matches!(
+                restore.kind.to_ascii_lowercase().as_str(),
+                "workspace" | "file" | "directory"
+            )
+        });
+    if !matches!(adapter.as_str(), "" | "editor" | "code-editor") && !activity_restore {
         return false;
     }
     observation.app.as_deref().is_some_and(is_vscode_token)
@@ -2036,5 +2043,44 @@ impl VSCodeAdapter {
             current_state: Some(serde_json::to_string(&state)?),
             version_diff: scan.primary_diff,
         })
+    }
+}
+
+#[cfg(test)]
+mod activity_restore_tests {
+    use super::*;
+    use chrono::Utc;
+    use thendock_core::{Capabilities, RestoreTarget, SourceRef};
+
+    #[test]
+    fn activity_observations_with_restore_targets_match_vscode_adapter() {
+        let now = Utc::now();
+        let obs = Observation {
+            id: "act-vscode-1".into(),
+            device_id: "device-synthetic".into(),
+            source: SourceRef::new(SourceKind::Activity, "windows-activity"),
+            object_id: "window:exe:c:/vscode/code.exe".into(),
+            observed_at: now,
+            recorded_at: now,
+            capabilities: Capabilities::view_only(),
+            title: Some("lib.rs - Visual Studio Code".into()),
+            app: Some("Code".into()),
+            project: None,
+            uri: None,
+            searchable_text: None,
+            version: None,
+            git: None,
+            restore: Some(RestoreTarget {
+                kind: "file".into(),
+                value: r"C:\repo\src\lib.rs".into(),
+                app: Some("vscode".into()),
+                ..RestoreTarget::default()
+            }),
+            payload: serde_json::json!({}),
+        };
+        assert!(is_vscode_observation(&obs));
+        let mut no_restore = obs.clone();
+        no_restore.restore = None;
+        assert!(!is_vscode_observation(&no_restore));
     }
 }

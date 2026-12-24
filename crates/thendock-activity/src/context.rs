@@ -1,0 +1,893 @@
+//! Bounded foreground context extraction for live restore targets and website privacy facts.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+use thendock_core::RestoreTarget;
+
+/// Extracts a conservative, privacy-aware `RestoreTarget` for the currently
+/// focused window without issuing any external calls or inventing missing data.
+pub fn extract_live_restore_target(
+    app: &str,
+    title: Option<&str>,
+    cmdline_args: &[String],
+    browser_url: Option<&str>,
+    path_exists: impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    let app_key = normalize_app_key(app);
+    match app_key.as_str() {
+        "chrome" | "google chrome" | "msedge" | "edge" | "microsoft edge" => {
+            let canonical = if matches!(app_key.as_str(), "chrome" | "google chrome") {
+                "chrome"
+            } else {
+                "edge"
+            };
+            extract_browser_target(canonical, title, cmdline_args, browser_url, &path_exists)
+        }
+        "code" | "code - insiders" | "vscode" | "visual studio code" => {
+            extract_vscode_target(cmdline_args, &path_exists)
+        }
+        "winword" | "word" | "excel" | "powerpnt" | "powerpoint" | "wps" | "et" | "wpp" => {
+            extract_office_target(&app_key, cmdline_args, &path_exists)
+        }
+        "windowsterminal" | "wt" | "pwsh" | "powershell" => {
+            let canonical = if matches!(app_key.as_str(), "windowsterminal" | "wt") {
+                "windows-terminal"
+            } else {
+                "powershell"
+            };
+            extract_terminal_target(canonical, title, cmdline_args, &path_exists)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_app_key(app: &str) -> String {
+    let trimmed = app.trim().to_ascii_lowercase();
+    trimmed
+        .strip_suffix(".exe")
+        .unwrap_or(&trimmed)
+        .trim()
+        .to_owned()
+}
+
+fn contains_private_browser_marker(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("incognito") || lower.contains("inprivate")
+}
+
+fn valid_http_url(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.chars().any(char::is_control)
+        || value.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty() || host.starts_with(':') || host.contains('@') {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+fn valid_profile_name(raw: &str) -> bool {
+    let value = raw.trim();
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.contains("..")
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.chars().any(char::is_control)
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.'))
+}
+
+fn split_option<'a>(arg: &'a str, flag: &str) -> Option<Option<&'a str>> {
+    if arg.eq_ignore_ascii_case(flag) {
+        Some(None)
+    } else if arg.len() > flag.len()
+        && arg[..flag.len()].eq_ignore_ascii_case(flag)
+        && arg.as_bytes()[flag.len()] == b'='
+    {
+        Some(Some(&arg[flag.len() + 1..]))
+    } else {
+        None
+    }
+}
+
+fn extract_browser_target(
+    canonical_app: &str,
+    title: Option<&str>,
+    cmdline_args: &[String],
+    browser_url: Option<&str>,
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    if title.is_some_and(contains_private_browser_marker) {
+        return None;
+    }
+    let url = browser_url.and_then(valid_http_url)?;
+    let mut profile: Option<String> = None;
+    let mut profile_conflict = false;
+    let mut user_data_dir: Option<String> = None;
+    let mut index = 1_usize;
+    while index < cmdline_args.len() {
+        let arg = cmdline_args[index].as_str();
+        if let Some(inline) =
+            split_option(arg, "--incognito").or_else(|| split_option(arg, "--inprivate"))
+        {
+            inline?;
+        }
+        if let Some(inline) = split_option(arg, "--profile-directory") {
+            let value = inline.or_else(|| {
+                index += 1;
+                cmdline_args.get(index).map(String::as_str)
+            });
+            match value.filter(|v| valid_profile_name(v)) {
+                Some(v) => {
+                    let trimmed = v.trim().to_owned();
+                    if profile
+                        .as_deref()
+                        .is_some_and(|existing| existing != trimmed)
+                    {
+                        profile_conflict = true;
+                    } else {
+                        profile = Some(trimmed);
+                    }
+                }
+                None => profile_conflict = true,
+            }
+        } else if let Some(inline) = split_option(arg, "--user-data-dir") {
+            let value = inline.or_else(|| {
+                index += 1;
+                cmdline_args.get(index).map(String::as_str)
+            });
+            if let Some(v) = value
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+            {
+                if path_exists(Path::new(v)) {
+                    user_data_dir = Some(v.to_owned());
+                }
+            }
+        }
+        index += 1;
+    }
+    if profile_conflict {
+        profile = None;
+    }
+    let mut metadata = Map::new();
+    if let Some(dir) = user_data_dir {
+        metadata.insert("user_data_dir".to_owned(), Value::String(dir));
+    }
+    Some(RestoreTarget {
+        kind: "url".to_owned(),
+        value: url,
+        app: Some(canonical_app.to_owned()),
+        profile,
+        metadata: Value::Object(metadata),
+        ..RestoreTarget::default()
+    })
+}
+
+fn extract_vscode_target(
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    let mut profile: Option<String> = None;
+    let mut user_data_dir: Option<String> = None;
+    let mut workspace_files = Vec::<PathBuf>::new();
+    let mut paths = Vec::<PathBuf>::new();
+    let mut index = 1_usize;
+    while index < cmdline_args.len() {
+        let arg = cmdline_args[index].as_str();
+        if let Some(inline) = split_option(arg, "--profile") {
+            let value = inline.or_else(|| {
+                index += 1;
+                cmdline_args.get(index).map(String::as_str)
+            });
+            if let Some(v) = value.filter(|v| valid_profile_name(v)) {
+                profile = Some(v.trim().to_owned());
+            }
+        } else if let Some(inline) = split_option(arg, "--user-data-dir") {
+            let value = inline.or_else(|| {
+                index += 1;
+                cmdline_args.get(index).map(String::as_str)
+            });
+            if let Some(v) = value
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+            {
+                if path_exists(Path::new(v)) {
+                    user_data_dir = Some(v.to_owned());
+                }
+            }
+        } else if arg == "--goto" || arg == "-g" {
+            index += 1;
+            if let Some(raw) = cmdline_args.get(index) {
+                let candidate = strip_vscode_goto_suffix(raw);
+                let path = Path::new(candidate);
+                if looks_absolute_path(candidate) && path_exists(path) {
+                    paths.push(path.to_path_buf());
+                }
+            }
+        } else if arg.starts_with('-') {
+            if matches!(
+                arg,
+                "--folder-uri" | "--file-uri" | "--locale" | "--extensions-dir" | "--log"
+            ) {
+                index += 1;
+            }
+        } else if looks_absolute_path(arg) {
+            let path = Path::new(arg);
+            if path_exists(path) {
+                if arg.to_ascii_lowercase().ends_with(".code-workspace") {
+                    workspace_files.push(path.to_path_buf());
+                } else {
+                    paths.push(path.to_path_buf());
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let mut metadata = Map::new();
+    if let Some(dir) = user_data_dir {
+        metadata.insert("user_data_dir".to_owned(), Value::String(dir));
+    }
+
+    if workspace_files.len() == 1 {
+        let value = workspace_files[0].to_string_lossy().into_owned();
+        return Some(RestoreTarget {
+            kind: "workspace".to_owned(),
+            value: value.clone(),
+            app: Some("vscode".to_owned()),
+            profile,
+            workspace_root: workspace_files[0]
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned()),
+            metadata: Value::Object(metadata),
+            ..RestoreTarget::default()
+        });
+    }
+    if paths.len() == 1 {
+        let path = &paths[0];
+        let is_file = path.extension().is_some();
+        let value = path.to_string_lossy().into_owned();
+        return Some(RestoreTarget {
+            kind: if is_file { "file" } else { "workspace" }.to_owned(),
+            value: value.clone(),
+            app: Some("vscode".to_owned()),
+            profile,
+            workspace_root: if is_file {
+                path.parent().map(|p| p.to_string_lossy().into_owned())
+            } else {
+                Some(value)
+            },
+            metadata: Value::Object(metadata),
+            ..RestoreTarget::default()
+        });
+    }
+    None
+}
+
+fn strip_vscode_goto_suffix(raw: &str) -> &str {
+    // Strip trailing `:line` or `:line:column` without breaking `C:\...`.
+    let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
+    if parts.len() == 3
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+    {
+        let cut = raw.len() - parts[0].len() - parts[1].len() - 2;
+        if cut >= 2 {
+            return &raw[..cut];
+        }
+    }
+    if parts.len() >= 2 && parts[0].chars().all(|c| c.is_ascii_digit()) {
+        let cut = raw.len() - parts[0].len() - 1;
+        if cut >= 2 {
+            return &raw[..cut];
+        }
+    }
+    raw
+}
+
+fn extract_office_target(
+    app_key: &str,
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    let (canonical, suite, extensions): (&str, &str, &[&str]) = match app_key {
+        "winword" | "word" => (
+            "word",
+            "microsoft",
+            &["doc", "docx", "docm", "dot", "dotx", "dotm", "rtf", "odt"],
+        ),
+        "wps" => (
+            "word",
+            "wps",
+            &[
+                "doc", "docx", "docm", "dot", "dotx", "dotm", "rtf", "odt", "wps",
+            ],
+        ),
+        "excel" => (
+            "excel",
+            "microsoft",
+            &["xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "xltm"],
+        ),
+        "et" => (
+            "excel",
+            "wps",
+            &["xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "xltm", "et"],
+        ),
+        "powerpnt" | "powerpoint" => (
+            "powerpoint",
+            "microsoft",
+            &[
+                "ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm",
+            ],
+        ),
+        "wpp" => (
+            "powerpoint",
+            "wps",
+            &[
+                "ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm", "dps",
+            ],
+        ),
+        _ => return None,
+    };
+
+    let mut matches = Vec::<String>::new();
+    for arg in cmdline_args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('-') {
+            continue;
+        }
+        if !looks_absolute_path(trimmed) {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let ext_ok = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                extensions
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            });
+        if ext_ok
+            && path_exists(path)
+            && !matches
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            matches.push(trimmed.to_owned());
+        }
+    }
+    if matches.len() != 1 {
+        return None;
+    }
+    let mut metadata = Map::new();
+    metadata.insert("suite".to_owned(), Value::String(suite.to_owned()));
+    Some(RestoreTarget {
+        kind: "office_document".to_owned(),
+        value: matches.remove(0),
+        app: Some(canonical.to_owned()),
+        metadata: Value::Object(metadata),
+        ..RestoreTarget::default()
+    })
+}
+
+fn extract_terminal_target(
+    canonical_app: &str,
+    title: Option<&str>,
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    // Only accept explicit starting-directory flags or a bare directory path in
+    // the window title. Never copy arbitrary commands or credentials.
+    let mut index = 1_usize;
+    while index < cmdline_args.len() {
+        let arg = cmdline_args[index].as_str();
+        if matches!(arg, "-d" | "--startingDirectory") {
+            index += 1;
+            if let Some(value) = cmdline_args.get(index) {
+                let trimmed = value.trim();
+                if looks_absolute_path(trimmed) && path_exists(Path::new(trimmed)) {
+                    return Some(RestoreTarget {
+                        kind: "directory".to_owned(),
+                        value: trimmed.to_owned(),
+                        app: Some(canonical_app.to_owned()),
+                        metadata: Value::Object(Map::new()),
+                        ..RestoreTarget::default()
+                    });
+                }
+            }
+        } else if let Some(Some(value)) = split_option(arg, "--startingDirectory") {
+            let trimmed = value.trim();
+            if looks_absolute_path(trimmed) && path_exists(Path::new(trimmed)) {
+                return Some(RestoreTarget {
+                    kind: "directory".to_owned(),
+                    value: trimmed.to_owned(),
+                    app: Some(canonical_app.to_owned()),
+                    metadata: Value::Object(Map::new()),
+                    ..RestoreTarget::default()
+                });
+            }
+        } else if matches!(
+            arg.to_ascii_lowercase().as_str(),
+            "-command" | "-c" | "-encodedcommand" | "-enc" | "-e"
+        ) {
+            // Stop scanning past shell command payloads so secrets never leak.
+            break;
+        }
+        index += 1;
+    }
+
+    if let Some(title_text) = title {
+        let candidate = title_text.trim();
+        if looks_absolute_path(candidate)
+            && !candidate.chars().any(char::is_control)
+            && path_exists(Path::new(candidate))
+        {
+            return Some(RestoreTarget {
+                kind: "directory".to_owned(),
+                value: candidate.to_owned(),
+                app: Some(canonical_app.to_owned()),
+                metadata: Value::Object(Map::new()),
+                ..RestoreTarget::default()
+            });
+        }
+    }
+    None
+}
+
+fn looks_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || value.starts_with("\\\\")
+}
+
+#[cfg(windows)]
+type TargetCacheKey = (u64, u32, Option<String>);
+#[cfg(windows)]
+type TargetCacheEntry = (std::time::Instant, Option<RestoreTarget>);
+
+#[cfg(windows)]
+pub(crate) struct ForegroundContextEnricher {
+    target_cache: std::collections::HashMap<TargetCacheKey, TargetCacheEntry>,
+    cmdline_cache: std::collections::HashMap<(u32, i64), Vec<String>>,
+}
+
+#[cfg(windows)]
+impl ForegroundContextEnricher {
+    const MAX_TARGET_CACHE: usize = 32;
+    const MAX_CMDLINE_CACHE: usize = 64;
+    const TARGET_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+    pub(crate) fn new() -> Self {
+        Self {
+            target_cache: std::collections::HashMap::new(),
+            cmdline_cache: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn enrich(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        pid: u32,
+        app: &str,
+        title: Option<&str>,
+    ) -> Option<RestoreTarget> {
+        let key = (hwnd.0 as usize as u64, pid, title.map(str::to_owned));
+        let now = std::time::Instant::now();
+        if let Some((stored_at, cached)) = self.target_cache.get(&key) {
+            if now.duration_since(*stored_at) < Self::TARGET_TTL {
+                return cached.clone();
+            }
+        }
+        let app_key = normalize_app_key(app);
+        let is_supported = matches!(
+            app_key.as_str(),
+            "chrome"
+                | "google chrome"
+                | "msedge"
+                | "edge"
+                | "microsoft edge"
+                | "code"
+                | "code - insiders"
+                | "vscode"
+                | "visual studio code"
+                | "winword"
+                | "word"
+                | "excel"
+                | "powerpnt"
+                | "powerpoint"
+                | "wps"
+                | "et"
+                | "wpp"
+                | "windowsterminal"
+                | "wt"
+                | "pwsh"
+                | "powershell"
+        );
+        let computed = if !is_supported {
+            None
+        } else {
+            let cmdline_args = self.cached_cmdline_args(pid);
+            let browser_url = if matches!(
+                app_key.as_str(),
+                "chrome" | "google chrome" | "msedge" | "edge" | "microsoft edge"
+            ) && !title.is_some_and(contains_private_browser_marker)
+            {
+                unsafe { windows_uia::active_browser_url(hwnd) }
+            } else {
+                None
+            };
+            extract_live_restore_target(app, title, &cmdline_args, browser_url.as_deref(), |path| {
+                path.exists()
+            })
+        };
+        if self.target_cache.len() >= Self::MAX_TARGET_CACHE {
+            self.target_cache.clear();
+        }
+        self.target_cache.insert(key, (now, computed.clone()));
+        computed
+    }
+
+    fn cached_cmdline_args(&mut self, pid: u32) -> Vec<String> {
+        let created = unsafe { windows_uia::process_creation_filetime(pid) }.unwrap_or(0);
+        let key = (pid, created);
+        if created > 0 {
+            if let Some(cached) = self.cmdline_cache.get(&key) {
+                return cached.clone();
+            }
+        }
+        let args = unsafe { windows_uia::query_process_cmdline_args(pid) }.unwrap_or_default();
+        if created > 0 {
+            if self.cmdline_cache.len() >= Self::MAX_CMDLINE_CACHE {
+                self.cmdline_cache.clear();
+            }
+            self.cmdline_cache.insert(key, args.clone());
+        }
+        args
+    }
+}
+
+#[cfg(windows)]
+mod windows_uia {
+    use std::ffi::c_void;
+
+    use windows::core::{IUnknown, BSTR, PCWSTR, VARIANT};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, FILETIME, HLOCAL, HWND};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE,
+        RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::System::Wmi::{
+        IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+        IUIAutomationValuePattern, TreeScope_Descendants, UIA_ControlTypePropertyId,
+        UIA_EditControlTypeId, UIA_NamePropertyId, UIA_ValuePatternId, UIA_PROPERTY_ID,
+    };
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+    use super::{contains_private_browser_marker, valid_http_url};
+
+    const MAX_UIA_ELEMENTS: i32 = 128;
+
+    pub(super) unsafe fn process_creation_filetime(pid: u32) -> Option<i64> {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        ok.then(|| ((i64::from(creation.dwHighDateTime)) << 32) | i64::from(creation.dwLowDateTime))
+    }
+
+    pub(super) unsafe fn query_process_cmdline_args(pid: u32) -> Option<Vec<String>> {
+        let locator: IWbemLocator =
+            CoCreateInstance(&WbemLocator, None::<&IUnknown>, CLSCTX_INPROC_SERVER).ok()?;
+        let namespace = BSTR::from("ROOT\\CIMV2");
+        let empty = BSTR::new();
+        let services = locator
+            .ConnectServer(&namespace, &empty, &empty, &empty, 0, &empty, None)
+            .ok()?;
+        CoSetProxyBlanket(
+            &services,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+        )
+        .ok()?;
+        let query = format!("SELECT CommandLine FROM Win32_Process WHERE ProcessId = {pid}");
+        let enumerator = services
+            .ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(query.as_str()),
+                WBEM_FLAG_FORWARD_ONLY,
+                None,
+            )
+            .ok()?;
+        let mut objects = [None];
+        let mut returned = 0_u32;
+        let _ = enumerator.Next(1, &mut objects, &mut returned);
+        if returned == 0 {
+            return None;
+        }
+        let object = objects[0].as_ref()?;
+        let cmdline = wmi_string(object, "CommandLine")?;
+        split_command_line(&cmdline)
+    }
+
+    unsafe fn wmi_string(object: &IWbemClassObject, field: &str) -> Option<String> {
+        let wide: Vec<u16> = field.encode_utf16().chain(Some(0)).collect();
+        let mut value = VARIANT::default();
+        object
+            .Get(PCWSTR(wide.as_ptr()), 0, &mut value, None, None)
+            .ok()?;
+        BSTR::try_from(&value).ok().map(|text| text.to_string())
+    }
+
+    fn split_command_line(command_line: &str) -> Option<Vec<String>> {
+        let wide: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+        let mut count = 0_i32;
+        let argv = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count) };
+        if argv.is_null() || count <= 0 {
+            return None;
+        }
+        let args = (0..count as usize)
+            .map(|index| unsafe { (*argv.add(index)).to_string() }.ok())
+            .collect::<Option<Vec<_>>>();
+        unsafe {
+            LocalFree(HLOCAL(argv.cast::<c_void>()));
+        }
+        args
+    }
+
+    fn property_condition(
+        automation: &IUIAutomation,
+        property: UIA_PROPERTY_ID,
+        value: VARIANT,
+    ) -> Option<IUIAutomationCondition> {
+        unsafe { automation.CreatePropertyCondition(property, &value) }.ok()
+    }
+
+    fn element_value(element: &IUIAutomationElement) -> Option<String> {
+        let pattern =
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                .ok()?;
+        let value = unsafe { pattern.CurrentValue() }.ok()?.to_string();
+        let value = value.trim();
+        (!value.is_empty() && !value.chars().any(char::is_control)).then(|| value.to_owned())
+    }
+
+    fn known_address_bar_name(value: &str) -> bool {
+        let trimmed = value.trim();
+        let normalized = trimmed.to_ascii_lowercase();
+        normalized == "address and search bar"
+            || normalized == "address bar"
+            || normalized == "search or enter web address"
+            || trimmed == "\u{5730}\u{5740}\u{548c}\u{641c}\u{7d22}\u{680f}"
+            || trimmed == "\u{5730}\u{5740}\u{680f}"
+    }
+
+    fn normalize_ui_address(value: &str) -> Option<String> {
+        let value = value.trim();
+        if let Some(url) = valid_http_url(value) {
+            return Some(url);
+        }
+        if value.is_empty()
+            || value.chars().any(char::is_control)
+            || value.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        let lower = value.to_ascii_lowercase();
+        let host_end = lower.find(['/', '?', '#']).unwrap_or(lower.len());
+        let authority = &lower[..host_end];
+        let loopback = authority == "localhost"
+            || authority.starts_with("localhost:")
+            || authority == "127.0.0.1"
+            || authority.starts_with("127.0.0.1:")
+            || authority == "[::1]"
+            || authority.starts_with("[::1]:");
+        let scheme = if loopback { "http://" } else { "https://" };
+        valid_http_url(&format!("{scheme}{value}"))
+    }
+
+    pub(super) unsafe fn active_browser_url(hwnd: HWND) -> Option<String> {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None::<&IUnknown>, CLSCTX_INPROC_SERVER).ok()?;
+        let root = automation.ElementFromHandle(hwnd).ok()?;
+        if root
+            .CurrentName()
+            .ok()
+            .is_some_and(|name| contains_private_browser_marker(&name.to_string()))
+        {
+            return None;
+        }
+        for marker in ["Incognito", "InPrivate"] {
+            if let Some(condition) =
+                property_condition(&automation, UIA_NamePropertyId, VARIANT::from(marker))
+            {
+                if root.FindFirst(TreeScope_Descendants, &condition).is_ok() {
+                    return None;
+                }
+            }
+        }
+        let edit = property_condition(
+            &automation,
+            UIA_ControlTypePropertyId,
+            VARIANT::from(UIA_EditControlTypeId.0),
+        )?;
+        let elements = root.FindAll(TreeScope_Descendants, &edit).ok()?;
+        let count = elements.Length().ok()?;
+        if count <= 0 || count > MAX_UIA_ELEMENTS {
+            return None;
+        }
+        let identifiers = ["omnibox", "addressbar-input", "address-bar", "addressbar"];
+        let mut candidates = Vec::new();
+        for index in 0..count {
+            let Ok(element) = elements.GetElement(index) else {
+                continue;
+            };
+            let automation_id = element
+                .CurrentAutomationId()
+                .ok()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let name = element
+                .CurrentName()
+                .ok()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            if !identifiers
+                .iter()
+                .any(|known| automation_id.eq_ignore_ascii_case(known))
+                && !known_address_bar_name(&name)
+            {
+                continue;
+            }
+            if let Some(url) =
+                element_value(&element).and_then(|value| normalize_ui_address(&value))
+            {
+                if !candidates.contains(&url) {
+                    candidates.push(url);
+                }
+            }
+        }
+        (candidates.len() == 1).then(|| candidates.remove(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_live_restore_target;
+    use std::path::Path;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn browser_extracts_url_and_profile_and_rejects_private_windows() {
+        let target = extract_live_restore_target(
+            "msedge",
+            Some("Docs - Microsoft Edge"),
+            &args(&["msedge.exe", "--profile-directory=Profile 1"]),
+            Some("https://docs.example.test/page"),
+            |_| true,
+        )
+        .expect("edge url target");
+        assert_eq!(target.kind, "url");
+        assert_eq!(target.value, "https://docs.example.test/page");
+        assert_eq!(target.app.as_deref(), Some("edge"));
+        assert_eq!(target.profile.as_deref(), Some("Profile 1"));
+
+        assert!(extract_live_restore_target(
+            "chrome",
+            Some("Secret - Google Chrome (Incognito)"),
+            &args(&["chrome.exe"]),
+            Some("https://docs.example.test/private"),
+            |_| true,
+        )
+        .is_none());
+
+        assert!(extract_live_restore_target(
+            "msedge",
+            Some("Normal - Microsoft Edge"),
+            &args(&["msedge.exe", "--inprivate"]),
+            Some("https://docs.example.test/private"),
+            |_| true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn vscode_and_office_and_wps_extract_existing_paths_only() {
+        let code_target = extract_live_restore_target(
+            "Code",
+            Some("lib.rs - demo - Visual Studio Code"),
+            &args(&["Code.exe", "--profile", "Work", r"C:\repo\demo\src\lib.rs"]),
+            None,
+            |p| p == Path::new(r"C:\repo\demo\src\lib.rs"),
+        )
+        .expect("vscode file target");
+        assert_eq!(code_target.kind, "file");
+        assert_eq!(code_target.app.as_deref(), Some("vscode"));
+        assert_eq!(code_target.profile.as_deref(), Some("Work"));
+        assert_eq!(code_target.value, r"C:\repo\demo\src\lib.rs");
+
+        let wps_target = extract_live_restore_target(
+            "et",
+            Some("budget.xlsx - WPS"),
+            &args(&["et.exe", "/n", r"C:\docs\budget.xlsx"]),
+            None,
+            |p| p == Path::new(r"C:\docs\budget.xlsx"),
+        )
+        .expect("wps excel target");
+        assert_eq!(wps_target.kind, "office_document");
+        assert_eq!(wps_target.app.as_deref(), Some("excel"));
+        assert_eq!(wps_target.metadata["suite"], "wps");
+        assert_eq!(wps_target.value, r"C:\docs\budget.xlsx");
+
+        assert!(extract_live_restore_target(
+            "WINWORD",
+            Some("missing.docx"),
+            &args(&["WINWORD.EXE", r"C:\docs\missing.docx"]),
+            None,
+            |_| false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn terminal_extracts_directory_without_leaking_commands_or_secrets() {
+        let wt = extract_live_restore_target(
+            "WindowsTerminal",
+            Some("Terminal"),
+            &args(&["wt.exe", "-d", r"C:\work\proj"]),
+            None,
+            |p| p == Path::new(r"C:\work\proj"),
+        )
+        .expect("wt directory");
+        assert_eq!(wt.kind, "directory");
+        assert_eq!(wt.app.as_deref(), Some("windows-terminal"));
+        assert_eq!(wt.value, r"C:\work\proj");
+
+        assert!(extract_live_restore_target(
+            "pwsh",
+            Some("PowerShell"),
+            &args(&[
+                "pwsh.exe",
+                "-Command",
+                "curl https://secret.invalid -d C:\\work\\secret"
+            ]),
+            None,
+            |_| true,
+        )
+        .is_none());
+    }
+}

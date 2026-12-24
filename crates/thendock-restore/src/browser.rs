@@ -582,7 +582,12 @@ fn browser_from_observation(observation: &Observation) -> Option<BrowserKind> {
                 normalize_browser_token(adapter_raw).as_str(),
                 "" | "browser" | "web" | "web-browser"
             );
-            if generic || observation.source.kind == SourceKind::Browser {
+            let activity_url = observation.source.kind == SourceKind::Activity
+                && observation
+                    .restore
+                    .as_ref()
+                    .is_some_and(|restore| restore.kind.eq_ignore_ascii_case("url"));
+            if generic || observation.source.kind == SourceKind::Browser || activity_url {
                 Some(kind)
             } else {
                 None
@@ -1407,5 +1412,44 @@ impl BrowserAdapter {
         let historical_displays = observation_displays(observation);
         let current_displays = topology.current_displays().ok()?;
         fit_bounds_to_displays(historical_bounds, &historical_displays, &current_displays)
+    }
+}
+
+#[cfg(test)]
+mod activity_restore_tests {
+    use super::*;
+    use chrono::Utc;
+    use thendock_core::{Capabilities, RestoreTarget, SourceRef};
+
+    #[test]
+    fn activity_observations_with_restore_targets_match_browser_adapter() {
+        let now = Utc::now();
+        let obs = Observation {
+            id: "act-browser-1".into(),
+            device_id: "device-synthetic".into(),
+            source: SourceRef::new(SourceKind::Activity, "windows-activity"),
+            object_id: "window:exe:c:/edge/msedge.exe".into(),
+            observed_at: now,
+            recorded_at: now,
+            capabilities: Capabilities::view_only(),
+            title: Some("Docs - Microsoft Edge".into()),
+            app: Some("msedge".into()),
+            project: None,
+            uri: Some("https://docs.example.test/guide".into()),
+            searchable_text: None,
+            version: None,
+            git: None,
+            restore: Some(RestoreTarget {
+                kind: "url".into(),
+                value: "https://docs.example.test/guide".into(),
+                app: Some("edge".into()),
+                ..RestoreTarget::default()
+            }),
+            payload: serde_json::json!({}),
+        };
+        assert_eq!(browser_from_observation(&obs), Some(BrowserKind::Edge));
+        let mut no_restore = obs.clone();
+        no_restore.restore = None;
+        assert_eq!(browser_from_observation(&no_restore), None);
     }
 }
