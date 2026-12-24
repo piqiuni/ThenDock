@@ -10,8 +10,10 @@ use thendock_core::CoreResult;
 pub enum AppKind {
     Chrome,
     Edge,
+    DoubaoBrowser,
     VSCode,
     VSCodeInsiders,
+    Zed,
 }
 
 impl AppKind {
@@ -19,8 +21,10 @@ impl AppKind {
         match self {
             Self::Chrome => "chrome",
             Self::Edge => "edge",
+            Self::DoubaoBrowser => "doubao-browser",
             Self::VSCode => "vscode",
             Self::VSCodeInsiders => "vscode-insiders",
+            Self::Zed => "zed",
         }
     }
 
@@ -28,8 +32,10 @@ impl AppKind {
         match self {
             Self::Chrome => "Google Chrome",
             Self::Edge => "Microsoft Edge",
+            Self::DoubaoBrowser => "Doubao Browser",
             Self::VSCode => "Visual Studio Code",
             Self::VSCodeInsiders => "Visual Studio Code - Insiders",
+            Self::Zed => "Zed",
         }
     }
 
@@ -37,8 +43,10 @@ impl AppKind {
         match self {
             Self::Chrome => "THENDOCK_CHROME_PATH",
             Self::Edge => "THENDOCK_EDGE_PATH",
+            Self::DoubaoBrowser => "THENDOCK_DOUBAO_BROWSER_PATH",
             Self::VSCode => "THENDOCK_VSCODE_PATH",
             Self::VSCodeInsiders => "THENDOCK_VSCODE_INSIDERS_PATH",
+            Self::Zed => "THENDOCK_ZED_PATH",
         }
     }
 
@@ -46,6 +54,7 @@ impl AppKind {
         match self {
             Self::Chrome => &["chrome.exe", "chrome"],
             Self::Edge => &["msedge.exe", "msedge"],
+            Self::DoubaoBrowser => &["DoubaoBrowser.exe", "doubaobrowser.exe"],
             // Prefer the native executable over the .cmd shim on Windows.
             Self::VSCode => &["Code.exe", "code.exe", "code"],
             Self::VSCodeInsiders => &[
@@ -53,6 +62,7 @@ impl AppKind {
                 "code - insiders.exe",
                 "code-insiders",
             ],
+            Self::Zed => &["zed.exe", "Zed.exe", "zed"],
         }
     }
 }
@@ -154,6 +164,20 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
                     "common_path",
                 ));
             }
+            AppKind::DoubaoBrowser => {
+                paths.push((
+                    root.join("DoubaoBrowser/Application/DoubaoBrowser.exe"),
+                    "common_path",
+                ));
+                paths.push((
+                    root.join("ByteDance/DoubaoBrowser/Application/DoubaoBrowser.exe"),
+                    "common_path",
+                ));
+                paths.push((
+                    root.join("Programs/DoubaoBrowser/Application/DoubaoBrowser.exe"),
+                    "common_path",
+                ));
+            }
             AppKind::VSCode => {
                 paths.push((
                     root.join("Programs/Microsoft VS Code/Code.exe"),
@@ -171,6 +195,11 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
                     "common_path",
                 ));
             }
+            AppKind::Zed => {
+                paths.push((root.join("Programs/Zed/Zed.exe"), "common_path"));
+                paths.push((root.join("Programs/Zed/bin/zed.exe"), "common_path"));
+                paths.push((root.join("Zed/Zed.exe"), "common_path"));
+            }
         }
     }
     paths
@@ -179,7 +208,8 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
 fn detect_version(app: AppKind, executable: &Path) -> Option<String> {
     match app {
         AppKind::VSCode | AppKind::VSCodeInsiders => vscode_package_version(executable),
-        AppKind::Chrome | AppKind::Edge => version_directory(executable),
+        AppKind::Chrome | AppKind::Edge | AppKind::DoubaoBrowser => version_directory(executable),
+        AppKind::Zed => None,
     }
 }
 

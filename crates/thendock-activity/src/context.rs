@@ -16,14 +16,33 @@ pub fn extract_live_restore_target(
 ) -> Option<RestoreTarget> {
     let app_key = normalize_app_key(app);
     match app_key.as_str() {
-        "chrome" | "google chrome" | "msedge" | "edge" | "microsoft edge" => {
+        "chrome"
+        | "google chrome"
+        | "msedge"
+        | "edge"
+        | "microsoft edge"
+        | "doubaobrowser"
+        | "doubao_browser"
+        | "doubao-browser"
+        | "doubao browser"
+        | "\u{8c46}\u{5305}\u{6d4f}\u{89c8}\u{5668}" => {
             let canonical = if matches!(app_key.as_str(), "chrome" | "google chrome") {
                 "chrome"
+            } else if matches!(
+                app_key.as_str(),
+                "doubaobrowser"
+                    | "doubao_browser"
+                    | "doubao-browser"
+                    | "doubao browser"
+                    | "\u{8c46}\u{5305}\u{6d4f}\u{89c8}\u{5668}"
+            ) {
+                "doubao-browser"
             } else {
                 "edge"
             };
             extract_browser_target(canonical, title, cmdline_args, browser_url, &path_exists)
         }
+        "zed" | "zed-editor" | "zed editor" => extract_zed_target(cmdline_args, &path_exists),
         "code"
         | "code - insiders"
         | "code-insiders"
@@ -59,7 +78,13 @@ fn normalize_app_key(app: &str) -> String {
 
 fn contains_private_browser_marker(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    lower.contains("incognito") || lower.contains("inprivate")
+    lower.contains("incognito")
+        || lower.contains("inprivate")
+        || value.contains("\u{65e0}\u{75d5}")
+        || value.contains("\u{9690}\u{79c1}\u{6a21}\u{5f0f}")
+        || value.contains("\u{9690}\u{79c1}\u{6d4f}\u{89c8}")
+        || value.contains("\u{9690}\u{79c1}\u{7a97}\u{53e3}")
+        || value.contains("\u{79c1}\u{5bc6}\u{6d4f}\u{89c8}")
 }
 
 fn valid_http_url(raw: &str) -> Option<String> {
@@ -288,24 +313,103 @@ fn extract_vscode_target(
 }
 
 fn strip_vscode_goto_suffix(raw: &str) -> &str {
+    parse_path_and_optional_position(raw).0
+}
+
+fn parse_path_and_optional_position(raw: &str) -> (&str, Option<(u32, u32)>) {
     // Strip trailing `:line` or `:line:column` without breaking `C:\...`.
     let parts: Vec<&str> = raw.rsplitn(3, ':').collect();
     if parts.len() == 3
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
         && parts[0].chars().all(|c| c.is_ascii_digit())
         && parts[1].chars().all(|c| c.is_ascii_digit())
     {
         let cut = raw.len() - parts[0].len() - parts[1].len() - 2;
         if cut >= 2 {
-            return &raw[..cut];
+            let line = parts[1].parse::<u32>().ok().filter(|&v| v > 0);
+            let col = parts[0].parse::<u32>().ok().filter(|&v| v > 0);
+            return (&raw[..cut], line.zip(col));
         }
     }
-    if parts.len() >= 2 && parts[0].chars().all(|c| c.is_ascii_digit()) {
+    if parts.len() >= 2 && !parts[0].is_empty() && parts[0].chars().all(|c| c.is_ascii_digit()) {
         let cut = raw.len() - parts[0].len() - 1;
         if cut >= 2 {
-            return &raw[..cut];
+            let line = parts[0].parse::<u32>().ok().filter(|&v| v > 0);
+            return (&raw[..cut], line.map(|l| (l, 1)));
         }
     }
-    raw
+    (raw, None)
+}
+
+fn extract_zed_target(
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    let mut matches = Vec::<(PathBuf, Option<(u32, u32)>)>::new();
+    let mut index = 1_usize;
+    while index < cmdline_args.len() {
+        let arg = cmdline_args[index].as_str();
+        if matches!(
+            arg,
+            "-n" | "--new"
+                | "-a"
+                | "--add"
+                | "-r"
+                | "--reuse"
+                | "-w"
+                | "--wait"
+                | "-f"
+                | "--foreground"
+                | "-h"
+                | "--help"
+                | "-v"
+                | "--version"
+        ) {
+            index += 1;
+            continue;
+        }
+        if matches!(arg, "--user-data-dir" | "--diff" | "--log") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        let (candidate, pos) = parse_path_and_optional_position(arg.trim());
+        let path = Path::new(candidate);
+        if looks_absolute_path(candidate) && path_exists(path) {
+            matches.push((path.to_path_buf(), pos));
+        }
+        index += 1;
+    }
+    if matches.len() != 1 {
+        return None;
+    }
+    let (path, pos) = matches.remove(0);
+    let is_file = path.extension().is_some();
+    let value = path.to_string_lossy().into_owned();
+    let workspace_root = if is_file {
+        path.parent().map(|p| p.to_string_lossy().into_owned())
+    } else {
+        Some(value.clone())
+    };
+    let position = pos.map(|(line, column)| {
+        serde_json::json!({
+            "line": line,
+            "column": column,
+        })
+    });
+    Some(RestoreTarget {
+        kind: if is_file { "file" } else { "workspace" }.to_owned(),
+        value,
+        app: Some("zed".to_owned()),
+        workspace_root,
+        position,
+        metadata: Value::Object(Map::new()),
+        ..RestoreTarget::default()
+    })
 }
 
 fn extract_office_target(
@@ -524,6 +628,14 @@ impl ForegroundContextEnricher {
                 | "msedge"
                 | "edge"
                 | "microsoft edge"
+                | "doubaobrowser"
+                | "doubao_browser"
+                | "doubao-browser"
+                | "doubao browser"
+                | "\u{8c46}\u{5305}\u{6d4f}\u{89c8}\u{5668}"
+                | "zed"
+                | "zed-editor"
+                | "zed editor"
                 | "code"
                 | "code - insiders"
                 | "code-insiders"
@@ -550,7 +662,16 @@ impl ForegroundContextEnricher {
             let cmdline_args = self.cached_cmdline_args(pid);
             let browser_url = if matches!(
                 app_key.as_str(),
-                "chrome" | "google chrome" | "msedge" | "edge" | "microsoft edge"
+                "chrome"
+                    | "google chrome"
+                    | "msedge"
+                    | "edge"
+                    | "microsoft edge"
+                    | "doubaobrowser"
+                    | "doubao_browser"
+                    | "doubao-browser"
+                    | "doubao browser"
+                    | "\u{8c46}\u{5305}\u{6d4f}\u{89c8}\u{5668}"
             ) && !title.is_some_and(contains_private_browser_marker)
             {
                 unsafe { windows_uia::active_browser_url(hwnd) }
@@ -766,7 +887,15 @@ mod windows_uia {
         {
             return None;
         }
-        for marker in ["Incognito", "InPrivate"] {
+        for marker in [
+            "Incognito",
+            "InPrivate",
+            "\u{65e0}\u{75d5}",
+            "\u{9690}\u{79c1}\u{6a21}\u{5f0f}",
+            "\u{9690}\u{79c1}\u{6d4f}\u{89c8}",
+            "\u{9690}\u{79c1}\u{7a97}\u{53e3}",
+            "\u{79c1}\u{5bc6}\u{6d4f}\u{89c8}",
+        ] {
             if let Some(condition) =
                 property_condition(&automation, UIA_NamePropertyId, VARIANT::from(marker))
             {
@@ -935,6 +1064,111 @@ mod tests {
                 "curl https://secret.invalid -d C:\\work\\secret"
             ]),
             None,
+            |_| true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn zed_extracts_file_position_and_workspace_and_doubao_browser_enforces_privacy() {
+        let zed_file = extract_live_restore_target(
+            "zed",
+            Some("main.rs - Zed"),
+            &args(&[
+                "zed.exe",
+                "--new",
+                "--user-data-dir",
+                r"C:\tmp\zed-profile",
+                r"C:\repo\demo\src\main.rs:42:7",
+            ]),
+            None,
+            |p| p == Path::new(r"C:\repo\demo\src\main.rs"),
+        )
+        .expect("zed file target");
+        assert_eq!(zed_file.kind, "file");
+        assert_eq!(zed_file.app.as_deref(), Some("zed"));
+        assert_eq!(zed_file.value, r"C:\repo\demo\src\main.rs");
+        assert_eq!(
+            zed_file.position,
+            Some(serde_json::json!({ "line": 42, "column": 7 }))
+        );
+
+        let zed_ws = extract_live_restore_target(
+            "Zed Editor",
+            Some("demo - Zed"),
+            &args(&["Zed.exe", r"C:\repo\demo"]),
+            None,
+            |p| p == Path::new(r"C:\repo\demo"),
+        )
+        .expect("zed workspace");
+        assert_eq!(zed_ws.kind, "workspace");
+        assert_eq!(zed_ws.app.as_deref(), Some("zed"));
+
+        // GitVersionEnricher populates git/version/project for Zed file targets.
+        let root = std::env::temp_dir().join(format!("thendock-zed-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git_dir = root.join(".git/refs/heads");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git_dir.join("main"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let zed_repo_target = extract_live_restore_target(
+            "zed",
+            Some("lib.rs - Zed"),
+            &["zed.exe".to_owned(), format!("{}:1:1", file.display())],
+            None,
+            |p| p.exists(),
+        )
+        .expect("zed repo file");
+        let mut enricher = crate::git_version::GitVersionEnricher::new();
+        let (project, version, git) = enricher.enrich(&zed_repo_target, chrono::Utc::now());
+        assert!(project.is_some());
+        assert!(version.is_some());
+        assert_eq!(
+            git.and_then(|g| g.commit).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Doubao Browser works like Chromium and excludes Chinese private windows.
+        let doubao = extract_live_restore_target(
+            "豆包浏览器",
+            Some("文档 - 豆包浏览器"),
+            &args(&["DoubaoBrowser.exe", "--profile-directory=Default"]),
+            Some("https://docs.example.test/doubao"),
+            |_| true,
+        )
+        .expect("doubao browser url");
+        assert_eq!(doubao.app.as_deref(), Some("doubao-browser"));
+        assert_eq!(doubao.kind, "url");
+        assert_eq!(doubao.value, "https://docs.example.test/doubao");
+
+        for private_title in [
+            "无痕模式 - 豆包浏览器",
+            "隐私浏览 - DoubaoBrowser",
+            "隐私窗口",
+        ] {
+            assert!(extract_live_restore_target(
+                "doubaobrowser",
+                Some(private_title),
+                &args(&["DoubaoBrowser.exe"]),
+                Some("https://docs.example.test/private"),
+                |_| true,
+            )
+            .is_none());
+        }
+
+        // Plain desktop Doubao app is never treated as a browser.
+        assert!(extract_live_restore_target(
+            "doubao",
+            Some("Chat - 豆包"),
+            &args(&["Doubao.exe"]),
+            Some("https://docs.example.test/ignore"),
             |_| true,
         )
         .is_none());

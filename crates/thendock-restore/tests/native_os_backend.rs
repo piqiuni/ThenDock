@@ -31,8 +31,10 @@ impl InstallationProbe for FakeInstallation {
         let executable = match app {
             AppKind::Chrome => "C:/synthetic/chrome.exe",
             AppKind::Edge => "C:/synthetic/msedge.exe",
+            AppKind::DoubaoBrowser => "C:/synthetic/DoubaoBrowser.exe",
             AppKind::VSCode => "C:/synthetic/Code.exe",
             AppKind::VSCodeInsiders => "C:/synthetic/Code - Insiders.exe",
+            AppKind::Zed => "C:/synthetic/zed.exe",
         };
         Ok(InstallationInfo::installed(
             PathBuf::from(executable),

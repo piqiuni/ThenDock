@@ -585,7 +585,13 @@ fn normalize_ui_address(value: &str) -> Option<String> {
 
 fn private_window_marker(value: &str) -> bool {
     let lowered = value.to_ascii_lowercase();
-    lowered.contains("incognito") || lowered.contains("inprivate")
+    lowered.contains("incognito")
+        || lowered.contains("inprivate")
+        || value.contains("\u{65e0}\u{75d5}")
+        || value.contains("\u{9690}\u{79c1}\u{6a21}\u{5f0f}")
+        || value.contains("\u{9690}\u{79c1}\u{6d4f}\u{89c8}")
+        || value.contains("\u{9690}\u{79c1}\u{7a97}\u{53e3}")
+        || value.contains("\u{79c1}\u{5bc6}\u{6d4f}\u{89c8}")
 }
 
 fn uia_indicates_private(automation: &IUIAutomation, root: &IUIAutomationElement) -> bool {
@@ -595,7 +601,17 @@ fn uia_indicates_private(automation: &IUIAutomation, root: &IUIAutomationElement
     {
         return true;
     }
-    ["Incognito", "InPrivate"].iter().any(|marker| {
+    [
+        "Incognito",
+        "InPrivate",
+        "\u{65e0}\u{75d5}",
+        "\u{9690}\u{79c1}\u{6a21}\u{5f0f}",
+        "\u{9690}\u{79c1}\u{6d4f}\u{89c8}",
+        "\u{9690}\u{79c1}\u{7a97}\u{53e3}",
+        "\u{79c1}\u{5bc6}\u{6d4f}\u{89c8}",
+    ]
+    .iter()
+    .any(|marker| {
         let Some(condition) =
             property_condition(automation, UIA_NamePropertyId, VARIANT::from(*marker))
         else {
@@ -936,6 +952,7 @@ impl WindowsNativeOsBackend {
         let expected = match browser {
             BrowserKind::Chrome => "chrome.exe",
             BrowserKind::Edge => "msedge.exe",
+            BrowserKind::Doubao => "doubaobrowser.exe",
         };
         let windows: Vec<EnumeratedWindow> = enumerate_windows()
             .into_iter()
