@@ -1,9 +1,10 @@
-use std::io::Write;
+use std::fs;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thendock_core::{CoreError, CoreResult};
 use thendock_ui::{
@@ -16,6 +17,12 @@ use tokio::sync::{watch, Mutex};
 use crate::process_job::KillOnCloseJob;
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const UI_PROFILE_PREFIX: &str = "thendock-ui-session-";
+const ACTIVE_UI_SESSION_PID_FILE: &str = "active-ui-session.pid";
+const PROFILE_RECLAIM_TIMEOUT: Duration = Duration::from_secs(2);
+const PROFILE_RECLAIM_POLL: Duration = Duration::from_millis(25);
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 pub(crate) enum UiSessionOpen {
     Started,
@@ -225,6 +232,7 @@ async fn stop_session(mut session: ActiveUiSession) {
 
 pub(crate) struct UiProcessChildLauncher {
     program: PathBuf,
+    state_dir: Option<PathBuf>,
 }
 
 pub(crate) struct UnavailableUiChildLauncher;
@@ -244,12 +252,20 @@ impl UiProcessChildLauncher {
         Self::in_directory(directory)
     }
 
+    pub(crate) fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.state_dir = Some(state_dir);
+        self
+    }
+
     fn in_directory(directory: &Path) -> Option<Self> {
         ["thendock-ui.exe", "thendock-ui"]
             .into_iter()
             .map(|name| directory.join(name))
             .find(|candidate| candidate.is_file())
-            .map(|program| Self { program })
+            .map(|program| Self {
+                program,
+                state_dir: None,
+            })
     }
 
     fn command(&self) -> Command {
@@ -359,9 +375,203 @@ where
     Ok(job)
 }
 
+fn is_reparse_or_symlink(path: &Path) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn directory_contains_reparse_or_symlink(dir: &Path) -> io::Result<bool> {
+    if is_reparse_or_symlink(dir)? {
+        return Ok(true);
+    }
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current)? {
+            let entry = entry?;
+            let path = entry.path();
+            if is_reparse_or_symlink(&path)? {
+                return Ok(true);
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn matches_ui_profile_dir_name(name: &str, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let prefix = format!("{UI_PROFILE_PREFIX}{pid}-");
+    let Some(suffix) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    suffix.len() == 32
+        && suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(windows)]
+fn is_process_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = unsafe { GetLastError() };
+        return error != ERROR_INVALID_PARAMETER;
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    wait != WAIT_OBJECT_0
+}
+
+#[cfg(not(windows))]
+fn is_process_running(_pid: u32) -> bool {
+    true
+}
+
+pub(crate) fn reclaim_ui_profile_directories_for_pid(pid: u32, temp_root: &Path) -> bool {
+    if pid == 0 || is_process_running(pid) {
+        return false;
+    }
+    if !matches!(is_reparse_or_symlink(temp_root), Ok(false)) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(temp_root) else {
+        return false;
+    };
+    let mut all_reclaimed = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            all_reclaimed = false;
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !matches_ui_profile_dir_name(&name, pid) {
+            continue;
+        }
+        let path = entry.path();
+        if !matches!(is_reparse_or_symlink(&path), Ok(false)) {
+            all_reclaimed = false;
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            all_reclaimed = false;
+            continue;
+        }
+        if !matches!(directory_contains_reparse_or_symlink(&path), Ok(false)) {
+            all_reclaimed = false;
+            continue;
+        }
+        let deadline = Instant::now() + PROFILE_RECLAIM_TIMEOUT;
+        loop {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(_) if Instant::now() >= deadline => {
+                    all_reclaimed = false;
+                    break;
+                }
+                Err(_) => std::thread::sleep(PROFILE_RECLAIM_POLL),
+            }
+        }
+    }
+    all_reclaimed
+}
+
+fn record_active_ui_session_pid(state_dir: &Path, pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if !matches!(is_reparse_or_symlink(state_dir), Ok(false)) {
+        return;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(state_dir) else {
+        return;
+    };
+    if !dir_meta.is_dir() {
+        return;
+    }
+    let marker = state_dir.join(ACTIVE_UI_SESSION_PID_FILE);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) => {
+            if !matches!(is_reparse_or_symlink(&marker), Ok(false)) || !meta.is_file() {
+                return;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let _ = fs::write(&marker, pid.to_string());
+}
+
+fn read_active_ui_session_pid(state_dir: &Path) -> Option<u32> {
+    if !matches!(is_reparse_or_symlink(state_dir), Ok(false)) {
+        return None;
+    }
+    let marker = state_dir.join(ACTIVE_UI_SESSION_PID_FILE);
+    if !matches!(is_reparse_or_symlink(&marker), Ok(false)) {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(&marker).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 32 {
+        return None;
+    }
+    let text = fs::read_to_string(&marker).ok()?;
+    let pid = text.trim().parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn clear_active_ui_session_pid(state_dir: &Path, expected_pid: u32) {
+    if read_active_ui_session_pid(state_dir) == Some(expected_pid) {
+        let _ = fs::remove_file(state_dir.join(ACTIVE_UI_SESSION_PID_FILE));
+    }
+}
+
+pub(crate) fn reclaim_stale_ui_session_profile_in(state_dir: &Path, temp_root: &Path) {
+    let Some(pid) = read_active_ui_session_pid(state_dir) else {
+        return;
+    };
+    if reclaim_ui_profile_directories_for_pid(pid, temp_root) {
+        clear_active_ui_session_pid(state_dir, pid);
+    }
+}
+
+pub(crate) fn reclaim_stale_ui_session_profile(state_dir: &Path) {
+    reclaim_stale_ui_session_profile_in(state_dir, &std::env::temp_dir());
+}
+
 struct ProcessUiChild {
     child: Child,
+    child_pid: u32,
     stdin: Option<ChildStdin>,
+    state_dir: Option<PathBuf>,
     #[cfg(windows)]
     job: KillOnCloseJob,
     terminated: bool,
@@ -398,9 +608,14 @@ impl UiChildHandle for ProcessUiChild {
             return;
         }
         self.terminated = true;
+        self.stdin.take();
         #[cfg(windows)]
         self.job.terminate();
         reap_spawned_child(&mut self.child);
+        let _ = reclaim_ui_profile_directories_for_pid(self.child_pid, &std::env::temp_dir());
+        if let Some(dir) = &self.state_dir {
+            clear_active_ui_session_pid(dir, self.child_pid);
+        }
     }
 }
 
@@ -416,18 +631,26 @@ impl UiChildLauncher for UiProcessChildLauncher {
             .command()
             .spawn()
             .map_err(|error| CoreError::Unavailable(format!("ui_child_launch_failed: {error}")))?;
+        let child_pid = child.id();
         #[cfg(windows)]
         let job = contain_spawned_ui_child(
             &mut child,
             |child| KillOnCloseJob::assign(child, "ui_child"),
             resume_suspended_process,
         )?;
+        if let Some(state_dir) = &self.state_dir {
+            record_active_ui_session_pid(state_dir, child_pid);
+        }
         let mut stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
                 #[cfg(windows)]
                 job.terminate();
                 reap_spawned_child(&mut child);
+                let _ = reclaim_ui_profile_directories_for_pid(child_pid, &std::env::temp_dir());
+                if let Some(state_dir) = &self.state_dir {
+                    clear_active_ui_session_pid(state_dir, child_pid);
+                }
                 return Err(CoreError::Unavailable("ui_child_stdin_unavailable".into()));
             }
         };
@@ -435,14 +658,21 @@ impl UiChildLauncher for UiProcessChildLauncher {
             .write_stdin(&mut stdin)
             .map_err(|_| CoreError::Unavailable("ui_child_credential_write_failed".into()));
         if let Err(error) = write_result {
+            drop(stdin);
             #[cfg(windows)]
             job.terminate();
             reap_spawned_child(&mut child);
+            let _ = reclaim_ui_profile_directories_for_pid(child_pid, &std::env::temp_dir());
+            if let Some(state_dir) = &self.state_dir {
+                clear_active_ui_session_pid(state_dir, child_pid);
+            }
             return Err(error);
         }
         Ok(Box::new(ProcessUiChild {
             child,
+            child_pid,
             stdin: Some(stdin),
+            state_dir: self.state_dir.clone(),
             #[cfg(windows)]
             job,
             terminated: false,
@@ -715,6 +945,7 @@ mod tests {
     fn production_child_command_never_places_credentials_in_argv() {
         let launcher = UiProcessChildLauncher {
             program: PathBuf::from("synthetic-ui-child.exe"),
+            state_dir: None,
         };
         let command = launcher.command();
         assert_eq!(command.get_args().count(), 0);
@@ -845,5 +1076,107 @@ mod tests {
             ]
         );
         host.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    fn find_dead_unused_pid() -> u32 {
+        let mut candidate = 2_147_483_000_u32;
+        for _ in 0..10_000 {
+            if !is_process_running(candidate) {
+                return candidate;
+            }
+            candidate -= 1;
+        }
+        panic!("could not find an unused PID for synthetic reclamation test");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reclaim_ui_profile_directories_removes_only_exact_dead_pid_profile() {
+        let temp_root = tempfile::TempDir::new().expect("temp root");
+        let dead_pid = find_dead_unused_pid();
+        let sibling_pid = if dead_pid > 1 { dead_pid - 1 } else { 1 };
+        let matching_dir = temp_root.path().join(format!(
+            "{UI_PROFILE_PREFIX}{dead_pid}-0123456789abcdef0123456789abcdef"
+        ));
+        let nested_dir = matching_dir.join("EBWebView");
+        fs::create_dir_all(&nested_dir).expect("nested dir");
+        fs::write(nested_dir.join("state.bin"), b"synthetic").expect("nested file");
+
+        let sibling_dir = temp_root.path().join(format!(
+            "{UI_PROFILE_PREFIX}{sibling_pid}-fedcba9876543210fedcba9876543210"
+        ));
+        fs::create_dir(&sibling_dir).expect("sibling dir");
+
+        let invalid_dir = temp_root
+            .path()
+            .join(format!("{UI_PROFILE_PREFIX}{dead_pid}-not-a-hex-suffix"));
+        fs::create_dir(&invalid_dir).expect("invalid dir");
+
+        let junction_target = tempfile::TempDir::new().expect("junction target");
+        let target_marker = junction_target.path().join("keep.txt");
+        fs::write(&target_marker, b"keep").expect("target marker");
+        let junction_dir = temp_root.path().join(format!(
+            "{UI_PROFILE_PREFIX}{dead_pid}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+        let status = Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&junction_dir)
+            .arg(junction_target.path())
+            .status()
+            .expect("create junction");
+        assert!(status.success(), "mklink /J failed");
+
+        let all_reclaimed = reclaim_ui_profile_directories_for_pid(dead_pid, temp_root.path());
+        assert!(
+            !all_reclaimed,
+            "junction directory must prevent full-reclaim claim"
+        );
+        assert!(
+            !matching_dir.exists(),
+            "exact dead-PID profile must be removed"
+        );
+        assert!(sibling_dir.exists(), "sibling PID profile must remain");
+        assert!(invalid_dir.exists(), "non-hex same-PID dir must remain");
+        assert!(
+            junction_dir.exists(),
+            "junction profile must not be removed"
+        );
+        assert!(
+            target_marker.exists(),
+            "junction target file must remain intact"
+        );
+
+        fs::remove_dir(&junction_dir).expect("remove junction link");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reclaim_stale_ui_session_profile_respects_live_pid_and_cleans_dead_pid() {
+        let state_dir = tempfile::TempDir::new().expect("state dir");
+        let temp_root = tempfile::TempDir::new().expect("temp root");
+
+        let live_pid = std::process::id();
+        let live_profile = temp_root.path().join(format!(
+            "{UI_PROFILE_PREFIX}{live_pid}-11111111111111111111111111111111"
+        ));
+        fs::create_dir(&live_profile).expect("live profile");
+        record_active_ui_session_pid(state_dir.path(), live_pid);
+        reclaim_stale_ui_session_profile_in(state_dir.path(), temp_root.path());
+        assert!(
+            live_profile.exists(),
+            "live PID profile must not be deleted"
+        );
+        assert_eq!(read_active_ui_session_pid(state_dir.path()), Some(live_pid));
+
+        let dead_pid = find_dead_unused_pid();
+        let dead_profile = temp_root.path().join(format!(
+            "{UI_PROFILE_PREFIX}{dead_pid}-22222222222222222222222222222222"
+        ));
+        fs::create_dir(&dead_profile).expect("dead profile");
+        record_active_ui_session_pid(state_dir.path(), dead_pid);
+        reclaim_stale_ui_session_profile_in(state_dir.path(), temp_root.path());
+        assert!(!dead_profile.exists(), "dead PID profile must be deleted");
+        assert_eq!(read_active_ui_session_pid(state_dir.path()), None);
     }
 }

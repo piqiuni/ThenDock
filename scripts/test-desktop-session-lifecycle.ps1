@@ -631,6 +631,36 @@ Start-Sleep -Seconds 45
     ) 'orchestration outcome did not accept a complete clean run'
 
     $mainSource = [IO.File]::ReadAllText($mainScript)
+    Assert-Test (-not $mainSource.Contains('$uiCrashOpenFailures', [StringComparison]::Ordinal)) `
+        'verify-desktop-session-lifecycle.ps1 must not reference undefined $uiCrashOpenFailures'
+    Assert-FailureCode @(
+        Get-DesktopClosedFailures -Observation $residualProfile `
+            -ExpectTrayRoot $true -ColdBaseline $cold.Report
+    ) 'temporary_profile_residue'
+    $deferredHostCrash = New-Snapshot `
+        -TrayAlive $false -OwnedProcesses 0 -MemoryMb 0.0 -HandleCount 0 `
+        -VramMb 0.0 -VramStatus 'not_applicable:no_owned_processes' -Profiles 1
+    Assert-Test (@(
+        Get-DesktopClosedFailures -Observation $deferredHostCrash `
+            -ExpectTrayRoot $false -ColdBaseline $cold.Report `
+            -AllowDeferredProfileReclamation
+    ).Count -eq 0) 'deferred host_crash profile reclamation rejected single crashed profile'
+    $deferredHostCrashTwoProfiles = New-Snapshot `
+        -TrayAlive $false -OwnedProcesses 0 -MemoryMb 0.0 -HandleCount 0 `
+        -VramMb 0.0 -VramStatus 'not_applicable:no_owned_processes' -Profiles 2
+    Assert-FailureCode @(
+        Get-DesktopClosedFailures -Observation $deferredHostCrashTwoProfiles `
+            -ExpectTrayRoot $false -ColdBaseline $cold.Report `
+            -AllowDeferredProfileReclamation
+    ) 'temporary_profile_residue'
+    $deferredHostCrashResidualUi = New-Snapshot `
+        -TrayAlive $false -OwnedProcesses 1 -UiProcesses 1 -MemoryMb 20.0 -HandleCount 10 `
+        -VramMb 0.0 -Profiles 1
+    Assert-FailureCode @(
+        Get-DesktopClosedFailures -Observation $deferredHostCrashResidualUi `
+            -ExpectTrayRoot $false -ColdBaseline $cold.Report `
+            -AllowDeferredProfileReclamation
+    ) 'ui_process_residue'
     $initIndex = $mainSource.IndexOf('Initialize-ThenDockDesktopLifecycleNative', [StringComparison]::Ordinal)
     $firstNativeUse = $mainSource.IndexOf('[ThenDockDesktopLifecycleNative]::', [StringComparison]::Ordinal)
     $tryIndex = $mainSource.IndexOf('$trayProcess = Start-IsolatedTray', [StringComparison]::Ordinal)

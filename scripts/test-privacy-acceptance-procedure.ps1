@@ -533,6 +533,33 @@ try {
         $blockedReport.real_acceptance_claimed -eq $false) 'BLOCKED report fields invalid'
     Assert-Test (@(Get-ChildItem -LiteralPath $blockedData -Force).Count -eq 0) 'unauthorized live invocation touched DataDir'
 
+    # 5h. Strict-mode live search summary parsing handles 0, 1, and 2 hits
+    $searchHelperAst = $launcherAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'ConvertTo-PrivacySearchSummary'
+    }, $true)
+    Assert-Test ($null -ne $searchHelperAst) 'ConvertTo-PrivacySearchSummary helper missing from launcher'
+    Invoke-Expression $searchHelperAst.Extent.Text
+    $s0 = ConvertTo-PrivacySearchSummary -Response ([pscustomobject]@{
+        StatusCode = 200
+        Json = ('{"observations":[],"visual_evidence":[]}' | ConvertFrom-Json -Depth 8)
+    })
+    Assert-Test ($s0.ok -eq $true -and $s0.observation_count -eq 0 -and $s0.visual_evidence_count -eq 0 -and @($s0.visual_evidence_ids).Count -eq 0) `
+        'search summary failed for 0 hits'
+    $s1 = ConvertTo-PrivacySearchSummary -Response ([pscustomobject]@{
+        StatusCode = 200
+        Json = ('{"observations":[{"observation":{"id":"o1"}}],"visual_evidence":[{"evidence":{"id":"v1"}}]}' | ConvertFrom-Json -Depth 8)
+    })
+    Assert-Test ($s1.ok -eq $true -and $s1.observation_count -eq 1 -and $s1.visual_evidence_count -eq 1 -and @($s1.visual_evidence_ids)[0] -eq 'v1') `
+        'search summary failed for 1 hit'
+    $s2 = ConvertTo-PrivacySearchSummary -Response ([pscustomobject]@{
+        StatusCode = 200
+        Json = ('{"observations":[{"observation":{"id":"o1"}},{"observation":{"id":"o2"}}],"visual_evidence":[{"evidence":{"id":"v1"}},{"evidence":{"id":"v2"}}]}' | ConvertFrom-Json -Depth 8)
+    })
+    Assert-Test ($s2.ok -eq $true -and $s2.observation_count -eq 2 -and $s2.visual_evidence_count -eq 2 -and (@($s2.visual_evidence_ids) -join ',') -eq 'v1,v2') `
+        'search summary failed for 2 hits'
+
     # 6. Cleanup safety check: unrelated sibling temp dir and process intact; no launcher scratch dir left behind
     Assert-Test (Test-Path -LiteralPath $siblingTempDir -PathType Container) 'unrelated sibling temp dir was removed'
     Assert-Test (-not $unrelatedProcess.HasExited) 'unrelated process was terminated'

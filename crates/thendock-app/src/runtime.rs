@@ -834,7 +834,10 @@ impl AppRuntime {
             Arc::new(DiagnosticBrowserLauncher)
         } else {
             UiProcessChildLauncher::system()
-                .map(|launcher| Arc::new(launcher) as Arc<dyn UiChildLauncher>)
+                .map(|launcher| {
+                    Arc::new(launcher.with_state_dir(self.config.data_dir.clone()))
+                        as Arc<dyn UiChildLauncher>
+                })
                 .unwrap_or_else(|| Arc::new(UnavailableUiChildLauncher))
         };
         let request = UiRunRequest {
@@ -869,6 +872,7 @@ impl AppRuntime {
         }
         let _instance_guard = TrayInstanceGuard::acquire(&self.config.data_dir)
             .context("a native tray is already running for this data directory")?;
+        crate::ui_host::reclaim_stale_ui_session_profile(&self.config.data_dir);
         let tray_control = Arc::new(RecordingTrayControl::new(
             self.recording.clone(),
             self.consent_store.clone(),
