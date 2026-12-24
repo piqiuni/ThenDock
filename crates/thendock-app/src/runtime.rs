@@ -1,14 +1,15 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
 use serde_json::json;
 use thendock_agent_adapters::{AgentSource, CapabilityMatrixEntry, RefreshReport};
-use thendock_capture::CaptureStatus;
+use thendock_capture::{CaptureStatus, DisplayCadence, DisplayPolicy};
 use thendock_core::{
     BlobStore, Clock, ContextStore, CoreError, CoreResult, ImportReport, PermissionScope,
     Principal, PrincipalKind, RetentionPolicy, StoreStats, SyntheticScene, SystemClock,
@@ -25,12 +26,14 @@ use thendock_privacy::{
 use thendock_resource::{
     ModuleAvailability, ModuleStateSnapshot, ModuleStateSource, ResourceModule, ResourcePolicy,
 };
+use thendock_terminal_office::OfficeSuiteSelection;
 use thendock_ui::{
-    OcrStatusProvider, PrivacyRuleMutation, QuickSearchController, ThemePreference, TrayControl,
-    UiHealthProvider, UiLifecycle, UiManagementProvider, UiModuleProvider, UiResourceStats,
-    UiRuntimeResourceStats, UiServer, UiServerConfig, UiServerOptions, UiService, UiSessionSecret,
-    UiSettingsSnapshot, UiSettingsStore, UiShellCommand, UiShellHost, UiStorageUsage,
-    UiUserPreferences, WindowClosePolicy,
+    GlobalHotkey, OcrStatusProvider, PrivacyRuleMutation, QuickSearchController, ThemePreference,
+    TrayControl, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiHealthProvider, UiLifecycle,
+    UiManagementProvider, UiModuleProvider, UiResourceStats, UiRuntimeResourceStats, UiServer,
+    UiServerConfig, UiServerOptions, UiService, UiSessionSecret, UiSettingsSnapshot,
+    UiSettingsStore, UiShellCommand, UiShellHost, UiStorageUsage, UiUserPreferences,
+    WindowClosePolicy,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -47,7 +50,7 @@ use crate::grants::{EncryptedRunMarkerStore, PersistentGrantStore};
 use crate::keyring;
 use crate::modules::ModuleController;
 use crate::ocr::{production_ocr_engine, ProductionOcrService};
-use crate::quick_search::register_quick_search_hotkey;
+use crate::quick_search::ManagedQuickSearchHotkey;
 use crate::runtime_support::{
     build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
 };
@@ -86,6 +89,9 @@ pub struct AppRuntime {
     ui_preferences: Arc<EncryptedUiSettings>,
     storage_budget: Arc<StorageBudgetMonitor>,
     autostart: Arc<dyn AutostartController>,
+    office_suite_preference: Arc<RwLock<OfficeSuiteSelection>>,
+    display_policies: Arc<capture::DisplayPolicyStore>,
+    hotkey_manager: Arc<Mutex<Option<Arc<ManagedQuickSearchHotkey>>>>,
 }
 
 impl AppRuntime {
@@ -187,6 +193,14 @@ impl AppRuntime {
         let initial_prefs = ui_preferences
             .load_preferences()
             .context("failed to load encrypted UI preferences")?;
+        let initial_office_suite =
+            OfficeSuiteSelection::parse(Some(&initial_prefs.office_suite_preference))
+                .unwrap_or(OfficeSuiteSelection::Auto);
+        let office_suite_preference = Arc::new(RwLock::new(initial_office_suite));
+        let initial_display_policies = ui_preferences
+            .load_display_policies()
+            .context("failed to load encrypted per-display capture policies")?;
+        let display_policies = Arc::new(capture::DisplayPolicyStore::new(initial_display_policies));
         let mut initial_budgets = ResourcePolicy::balanced().budgets;
         initial_budgets.monthly_storage_bytes = initial_prefs
             .monthly_storage_budget_mb
@@ -207,7 +221,10 @@ impl AppRuntime {
             })
             .context("invalid retention policy")?,
         );
-        let adapters = Arc::new(adapters::assemble(modules.clone()));
+        let adapters = Arc::new(adapters::assemble_with_office_preference(
+            modules.clone(),
+            office_suite_preference.clone(),
+        ));
         let mut app_builder = ApplicationService::builder(store_trait.clone())
             .catalog(store.clone())
             .blob_store(blob_trait.clone())
@@ -241,6 +258,7 @@ impl AppRuntime {
                 markers: markers.clone(),
                 adapters: adapters.clone(),
                 storage_budget: storage_budget.clone(),
+                display_policies: display_policies.clone(),
                 #[cfg(test)]
                 signal_probe,
             },
@@ -269,6 +287,9 @@ impl AppRuntime {
             ui_preferences,
             storage_budget,
             autostart,
+            office_suite_preference,
+            display_policies,
+            hotkey_manager: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -730,7 +751,7 @@ impl AppRuntime {
                     detail: Some("AI is never called implicitly".to_owned()),
                 }
             },
-            unknown_capabilities: unknown_capabilities(),
+            unknown_capabilities: self.unknown_capabilities(),
         })
     }
 
@@ -990,17 +1011,35 @@ impl AppRuntime {
         let quick_search = Arc::new(QuickSearchController::new(
             ui_entry.clone() as Arc<dyn UiShellHost>
         ));
+        let initial_hotkey = self
+            .ui_preferences
+            .load_preferences()
+            .ok()
+            .and_then(|prefs| GlobalHotkey::parse(&prefs.quick_search_hotkey).ok())
+            .unwrap_or_else(GlobalHotkey::quick_search);
         let _hotkey_registration = match driver.hotkey_registrar() {
-            Some(registrar) => match register_quick_search_hotkey(registrar.as_ref(), quick_search)
-            {
-                Ok(registration) => Some(registration),
-                Err(error) => {
-                    let _ = self.runtime_scheduler.stop();
-                    guard.disarm();
-                    let _ = self.application.shutdown();
-                    bail!("failed to register quick-search hotkey: {error}");
+            Some(registrar) => {
+                match ManagedQuickSearchHotkey::new(registrar, quick_search, initial_hotkey) {
+                    Ok(manager) => {
+                        let manager = Arc::new(manager);
+                        *self
+                            .hotkey_manager
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(manager.clone());
+                        Some(ActiveHotkeyGuard {
+                            slot: self.hotkey_manager.clone(),
+                            manager,
+                        })
+                    }
+                    Err(error) => {
+                        let _ = self.runtime_scheduler.stop();
+                        guard.disarm();
+                        let _ = self.application.shutdown();
+                        bail!("failed to register quick-search hotkey: {error}");
+                    }
                 }
-            },
+            }
             None => None,
         };
         let tray_session = match driver.spawn(controller, shutdown_tx.clone()) {
@@ -1389,6 +1428,89 @@ impl AppRuntime {
             low_disk: sample.low_disk,
         }
     }
+
+    fn display_capture_settings(&self) -> Vec<UiDisplayCaptureSetting> {
+        let overrides = self.display_policies.snapshot();
+        let mut live: BTreeMap<String, thendock_core::DisplayInfo> = BTreeMap::new();
+        #[cfg(windows)]
+        if !self.config.isolated {
+            use thendock_capture::ScreenSource;
+            if let Ok(displays) = thendock_capture::WindowsScreenSource::new().enumerate_displays()
+            {
+                for display in displays {
+                    live.insert(display.id.clone(), display);
+                }
+            }
+        }
+        let mut ids: std::collections::BTreeSet<String> = live.keys().cloned().collect();
+        ids.extend(overrides.keys().cloned());
+        ids.into_iter()
+            .map(|display_id| {
+                let info = live.get(&display_id);
+                let policy = overrides.get(&display_id).copied().unwrap_or_default();
+                let (cadence, interval_secs) = match policy.cadence {
+                    DisplayCadence::Auto => ("auto".to_owned(), None),
+                    DisplayCadence::OnChange => ("on_change".to_owned(), None),
+                    DisplayCadence::Interval { seconds } => ("interval".to_owned(), Some(seconds)),
+                };
+                UiDisplayCaptureSetting {
+                    display_id,
+                    primary: info.is_some_and(|d| d.primary),
+                    width: info.and_then(|d| d.bounds.map(|b| b.width)),
+                    height: info.and_then(|d| d.bounds.map(|b| b.height)),
+                    scale_factor_pct: info
+                        .and_then(|d| d.scale_factor)
+                        .map(|scale| (scale * 100.0).round() as u32),
+                    enabled: policy.enabled,
+                    cadence,
+                    interval_secs,
+                }
+            })
+            .collect()
+    }
+
+    fn unknown_capabilities(&self) -> Vec<String> {
+        let module_state = self.module_state();
+        let ocr_enabled = module_state.availability(ResourceModule::Ocr).allowed;
+        let configured_agents = self
+            .adapters
+            .agent_configuration
+            .values()
+            .filter(|&&configured| configured)
+            .count();
+        let ai_configured = matches!(&self.config.ai_provider, AiProviderConfig::Command { .. })
+            && !self.application.ai_disabled();
+        vec![
+            "screen capture and executable privacy masking are connected, but real multi-display behavior and 8-hour stability remain unverified"
+                .to_owned(),
+            "real Windows foreground activity, idle and lock-state acceptance (#25) remains unverified"
+                .to_owned(),
+            "Chrome/Edge native inspection is connected conservatively, but real profile, UIA and tab reuse (#33) remain unverified"
+                .to_owned(),
+            "VS Code native inspection is connected conservatively, but real window, workspace and position reuse (#33) remain unverified"
+                .to_owned(),
+            if configured_agents > 0 {
+                format!("{configured_agents} agent source(s) configured read-only with preview-first session reopen wired; real third-party session reopen remains unverified")
+            } else {
+                "no agent history directories are configured (0/4 sources authorized); preview-first reopen is wired but unverified on live sessions".to_owned()
+            },
+            if ocr_enabled {
+                "Windows.Media.Ocr worker is enabled via module settings; real production OCR worker acceptance remains unverified".to_owned()
+            } else {
+                "Windows.Media.Ocr worker is wired but currently disabled by module settings (default off)".to_owned()
+            },
+            "the native Windows tray host is connected, but Explorer restart recovery (#114) and IME confirmation (#57) remain unverified"
+                .to_owned(),
+            if ai_configured {
+                "explicit opt-in command AI provider is configured for on-demand ask_ai requests only"
+                    .to_owned()
+            } else {
+                "no AI provider is configured and AI is never called implicitly".to_owned()
+            },
+            "clean-machine Windows 11 install/upgrade/uninstall and 5x8h resource gates (#35) remain unverified"
+                .to_owned(),
+        ]
+    }
 }
 
 impl UiManagementProvider for AppRuntime {
@@ -1405,26 +1527,76 @@ impl UiManagementProvider for AppRuntime {
             .list()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
         let recent_audit = self.recent_audit(50)?;
+        let displays = self.display_capture_settings();
         Ok(UiSettingsSnapshot {
             preferences,
             privacy_rules,
             storage: self.storage_usage(),
             grants,
             recent_audit,
+            displays,
         })
     }
 
     fn update_preferences(&self, prefs: UiUserPreferences) -> CoreResult<UiUserPreferences> {
         prefs.validate()?;
         let previous = self.ui_preferences.load_preferences()?;
+        let next_suite = OfficeSuiteSelection::parse(Some(&prefs.office_suite_preference))
+            .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
+        let next_hotkey =
+            GlobalHotkey::parse(&prefs.quick_search_hotkey).map_err(CoreError::InvalidInput)?;
+        if prefs.quick_search_hotkey.trim() != previous.quick_search_hotkey.trim() {
+            let manager = self
+                .hotkey_manager
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(manager) = manager {
+                manager.rebind(next_hotkey)?;
+            }
+        }
         if prefs.autostart_enabled != previous.autostart_enabled {
             self.autostart.set_enabled(prefs.autostart_enabled)?;
         }
         self.ui_preferences.save_preferences(&prefs)?;
+        *self
+            .office_suite_preference
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_suite;
         self.lifecycle.set_retention_days(prefs.retention_days)?;
         self.storage_budget
             .set_monthly_budget_bytes(prefs.monthly_storage_budget_mb.saturating_mul(1_000_000));
         Ok(prefs)
+    }
+
+    fn update_display_policy(
+        &self,
+        update: UiDisplayPolicyUpdate,
+    ) -> CoreResult<Vec<UiDisplayCaptureSetting>> {
+        update.validate()?;
+        let display_id = update.display_id.trim();
+        let cadence = match update.cadence.as_str() {
+            "auto" => DisplayCadence::Auto,
+            "on_change" => DisplayCadence::OnChange,
+            "interval" => DisplayCadence::Interval {
+                seconds: update.interval_secs.ok_or_else(|| {
+                    CoreError::InvalidInput("interval_secs is required for interval cadence".into())
+                })?,
+            },
+            _ => {
+                return Err(CoreError::InvalidInput(
+                    "cadence must be auto, on_change, or interval".to_owned(),
+                ))
+            }
+        };
+        let policy = DisplayPolicy {
+            enabled: update.enabled,
+            cadence,
+        };
+        self.ui_preferences
+            .save_display_policy(display_id, policy)?;
+        self.display_policies.set(display_id.to_owned(), policy);
+        Ok(self.display_capture_settings())
     }
 
     fn mutate_privacy_rule(
@@ -1521,24 +1693,25 @@ fn write_ready_file(path: &Path, url: &str) -> Result<()> {
     Ok(())
 }
 
-fn unknown_capabilities() -> Vec<String> {
-    vec![
-        "screen capture and executable privacy masking are connected, but real multi-display behavior is unverified"
-            .to_owned(),
-        "real Windows foreground activity, idle and lock-state capture have not been validated"
-            .to_owned(),
-        "Chrome/Edge native inspection is connected conservatively, but real profile, UIA and tab reuse remain unverified"
-            .to_owned(),
-        "VS Code native inspection is connected conservatively, but real window, workspace and position reuse remain unverified"
-            .to_owned(),
-        "agent session reopening is not connected and reports unsupported".to_owned(),
-        "OCR indexing is disabled in the production UI and no OCR worker is connected".to_owned(),
-        "the native Windows tray host is connected, but real icon, menu and Explorer behavior remain unverified"
-            .to_owned(),
-        "no cloud AI provider is configured and AI is never called implicitly".to_owned(),
-        "real third-party applications, clean-machine install and 8-hour acceptance are unverified"
-            .to_owned(),
-    ]
+struct ActiveHotkeyGuard {
+    slot: Arc<Mutex<Option<Arc<ManagedQuickSearchHotkey>>>>,
+    manager: Arc<ManagedQuickSearchHotkey>,
+}
+
+impl Drop for ActiveHotkeyGuard {
+    fn drop(&mut self) {
+        self.manager.unregister();
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.manager))
+        {
+            *guard = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2980,6 +3153,69 @@ mod tests {
         assert_eq!(saved, prefs);
         assert_eq!(runtime.lifecycle.retention_policy().unwrap().days, 14);
         assert_eq!(runtime.storage_usage().monthly_budget_bytes, 2_500_000_000);
+        assert_eq!(
+            *runtime.office_suite_preference.read().unwrap(),
+            OfficeSuiteSelection::Wps
+        );
+
+        // Update per-display capture policy and verify persistence across reopen.
+        let displays = runtime
+            .update_display_policy(UiDisplayPolicyUpdate {
+                display_id: "DISPLAY-TEST-2".to_owned(),
+                enabled: false,
+                cadence: "interval".to_owned(),
+                interval_secs: Some(120),
+            })
+            .expect("update display policy");
+        let updated = displays
+            .iter()
+            .find(|d| d.display_id == "DISPLAY-TEST-2")
+            .expect("display entry present");
+        assert!(!updated.enabled);
+        assert_eq!(updated.cadence, "interval");
+        assert_eq!(updated.interval_secs, Some(120));
+        assert_eq!(
+            runtime.display_policies.snapshot()["DISPLAY-TEST-2"],
+            DisplayPolicy {
+                enabled: false,
+                cadence: DisplayCadence::Interval { seconds: 120 },
+            }
+        );
+
+        // Verify doctor unknown_capabilities no longer emits stale OCR/Agent claims.
+        let caps = runtime.doctor().expect("doctor").unknown_capabilities;
+        assert!(caps
+            .iter()
+            .all(|line| !line.contains("no OCR worker is connected")));
+        assert!(caps
+            .iter()
+            .all(|line| !line.contains("agent session reopening is not connected")));
+
+        // Verify active hotkey manager rebinds on preference update.
+        let hotkey_registrar = Arc::new(RecordingHotkeyRegistrar::default());
+        let controller = Arc::new(QuickSearchController::new(Arc::new(NoopShellHost)));
+        let manager = Arc::new(
+            ManagedQuickSearchHotkey::new(
+                hotkey_registrar.clone(),
+                controller,
+                GlobalHotkey::quick_search(),
+            )
+            .expect("initial hotkey"),
+        );
+        *runtime.hotkey_manager.lock().unwrap() = Some(manager.clone());
+        let next_prefs = UiUserPreferences {
+            quick_search_hotkey: "Alt+F9".to_owned(),
+            ..prefs.clone()
+        };
+        runtime
+            .update_preferences(next_prefs.clone())
+            .expect("rebind hotkey via preferences");
+        assert_eq!(
+            manager.current().expect("current hotkey").to_chord_string(),
+            "Alt+F9"
+        );
+        *runtime.hotkey_manager.lock().unwrap() = None;
+        manager.unregister();
 
         // Revoke grant.
         let mut perms = PermissionSet::new();
@@ -3006,15 +3242,33 @@ mod tests {
         assert_eq!(usage.monthly_budget_bytes, 2_500_000_000);
         let _audit = runtime.recent_audit(10).expect("recent audit");
 
-        // Reopen runtime -> rule & preferences persist cleanly across restart.
+        // Reopen runtime -> rule, preferences, office suite, and display policies persist.
         drop(runtime);
         let reopened = AppRuntime::open(config).expect("reopen runtime");
         let snap = reopened.settings_snapshot().expect("snapshot after reopen");
-        assert_eq!(snap.preferences, prefs);
+        assert_eq!(snap.preferences, next_prefs);
         assert_eq!(reopened.lifecycle.retention_policy().unwrap().days, 14);
+        assert_eq!(
+            *reopened.office_suite_preference.read().unwrap(),
+            OfficeSuiteSelection::Wps
+        );
+        assert!(snap
+            .displays
+            .iter()
+            .any(|d| d.display_id == "DISPLAY-TEST-2"
+                && !d.enabled
+                && d.cadence == "interval"
+                && d.interval_secs == Some(120)));
         assert!(snap
             .privacy_rules
             .iter()
             .any(|r| r.id == "custom-secret" && !r.enabled));
+    }
+
+    struct NoopShellHost;
+    impl UiShellHost for NoopShellHost {
+        fn dispatch(&self, _command: UiShellCommand) -> CoreResult<()> {
+            Ok(())
+        }
     }
 }

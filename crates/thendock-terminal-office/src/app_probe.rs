@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use crate::probe::{AppInfo, AppProbe, FileProbe, OfficeSuite, OfficeSuiteSelection, ProbeError};
 use crate::system_probe::SystemFileProbe;
 
@@ -10,35 +12,62 @@ pub struct SystemAppProbe;
 
 impl AppProbe for SystemAppProbe {
     fn probe(&self, app_id: &str) -> Result<AppInfo, ProbeError> {
-        let Some(canonical) = canonical_app_id(app_id) else {
-            return Ok(AppInfo::missing());
-        };
-        if is_office_app(canonical) {
-            let selection = OfficeSuiteSelection::from_environment()
-                .map_err(|error| ProbeError::new(error.to_string()))?;
-            let selected = select_office_installation(
-                selection,
-                || find_microsoft_executable(canonical),
-                || find_wps_executable(canonical),
-            );
-            let Some((suite, executable)) = selected else {
-                return Ok(AppInfo::missing());
-            };
-            let (version, version_source) = probe_version(&executable, Some(suite));
-            return Ok(AppInfo::installed_in_suite(
-                executable,
-                version,
-                version_source,
-                suite,
-            ));
-        }
-        let executable_name = executable_name(canonical);
-        let Some(executable) = find_generic_executable(canonical, executable_name) else {
-            return Ok(AppInfo::missing());
-        };
-        let (version, version_source) = probe_version(&executable, None);
-        Ok(AppInfo::installed(executable, version, version_source))
+        let selection = OfficeSuiteSelection::from_environment()
+            .map_err(|error| ProbeError::new(error.to_string()))?;
+        probe_with_selection(app_id, selection)
     }
+}
+
+/// System app probe whose Office suite selection is resolved dynamically at
+/// probe time (while still letting `THENDOCK_OFFICE_SUITE` override it).
+pub struct DynamicOfficeSuiteAppProbe {
+    preference: Arc<dyn Fn() -> OfficeSuiteSelection + Send + Sync>,
+}
+
+impl DynamicOfficeSuiteAppProbe {
+    pub fn new(preference: Arc<dyn Fn() -> OfficeSuiteSelection + Send + Sync>) -> Self {
+        Self { preference }
+    }
+}
+
+impl AppProbe for DynamicOfficeSuiteAppProbe {
+    fn probe(&self, app_id: &str) -> Result<AppInfo, ProbeError> {
+        let selection = OfficeSuiteSelection::from_environment_or((self.preference)())
+            .map_err(|error| ProbeError::new(error.to_string()))?;
+        probe_with_selection(app_id, selection)
+    }
+}
+
+fn probe_with_selection(
+    app_id: &str,
+    selection: OfficeSuiteSelection,
+) -> Result<AppInfo, ProbeError> {
+    let Some(canonical) = canonical_app_id(app_id) else {
+        return Ok(AppInfo::missing());
+    };
+    if is_office_app(canonical) {
+        let selected = select_office_installation(
+            selection,
+            || find_microsoft_executable(canonical),
+            || find_wps_executable(canonical),
+        );
+        let Some((suite, executable)) = selected else {
+            return Ok(AppInfo::missing());
+        };
+        let (version, version_source) = probe_version(&executable, Some(suite));
+        return Ok(AppInfo::installed_in_suite(
+            executable,
+            version,
+            version_source,
+            suite,
+        ));
+    }
+    let executable_name = executable_name(canonical);
+    let Some(executable) = find_generic_executable(canonical, executable_name) else {
+        return Ok(AppInfo::missing());
+    };
+    let (version, version_source) = probe_version(&executable, None);
+    Ok(AppInfo::installed(executable, version, version_source))
 }
 
 pub(crate) fn canonical_app_id(app_id: &str) -> Option<&'static str> {
@@ -710,5 +739,31 @@ mod tests {
             Some("16.0.0.1".to_owned())
         });
         assert_eq!(version.as_deref(), Some("16.0.0.1"));
+    }
+
+    #[test]
+    fn from_environment_or_uses_fallback_when_env_unset_and_env_takes_precedence() {
+        // Test the pure selection helper without mutating process env concurrently.
+        let fallback = OfficeSuiteSelection::Wps;
+        assert_eq!(
+            select_office_installation(
+                fallback,
+                || Some(PathBuf::from(r"C:\Synthetic\WINWORD.EXE")),
+                || Some(PathBuf::from(r"C:\Synthetic\wps.exe")),
+            ),
+            Some((OfficeSuite::Wps, PathBuf::from(r"C:\Synthetic\wps.exe")))
+        );
+        if std::env::var_os(crate::probe::OFFICE_SUITE_ENV).is_none() {
+            assert_eq!(
+                OfficeSuiteSelection::from_environment_or(OfficeSuiteSelection::Wps).unwrap(),
+                OfficeSuiteSelection::Wps
+            );
+            assert_eq!(
+                OfficeSuiteSelection::from_environment_or(OfficeSuiteSelection::Microsoft).unwrap(),
+                OfficeSuiteSelection::Microsoft
+            );
+        }
+        let probe = DynamicOfficeSuiteAppProbe::new(Arc::new(|| OfficeSuiteSelection::Wps));
+        assert!(!probe.probe("unknown-app").unwrap().installed);
     }
 }

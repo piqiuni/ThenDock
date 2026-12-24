@@ -455,13 +455,22 @@ impl SchedulerActivity for CollectedActivity {
 struct RuntimeCaptureTask {
     engine: Option<CaptureEngine>,
     ocr: Arc<ProductionOcrService>,
+    display_policies: Arc<crate::capture::DisplayPolicyStore>,
+    applied_display_policy_revision: u64,
 }
 
 impl RuntimeCaptureTask {
-    fn new(engine: CaptureEngine, ocr: Arc<ProductionOcrService>) -> Self {
+    fn new(
+        engine: CaptureEngine,
+        ocr: Arc<ProductionOcrService>,
+        display_policies: Arc<crate::capture::DisplayPolicyStore>,
+        applied_display_policy_revision: u64,
+    ) -> Self {
         Self {
             engine: Some(engine),
             ocr,
+            display_policies,
+            applied_display_policy_revision,
         }
     }
 }
@@ -487,11 +496,18 @@ impl SchedulerCapture for RuntimeCaptureTask {
     fn tick(&mut self, context: &CaptureContext) -> Result<CaptureOutcome, String> {
         self.ocr.set_foreground_busy(true);
         let _guard = OcrForegroundGuard(&self.ocr);
-        self.engine
+        let engine = self
+            .engine
             .as_mut()
-            .ok_or_else(|| "capture engine is stopped".to_owned())?
-            .tick(context)
-            .map_err(|error| error.to_string())
+            .ok_or_else(|| "capture engine is stopped".to_owned())?;
+        let current_revision = self.display_policies.revision();
+        if current_revision != self.applied_display_policy_revision {
+            let overrides = self.display_policies.snapshot();
+            capture::apply_display_policy_overrides(engine, &overrides)
+                .map_err(|error| error.to_string())?;
+            self.applied_display_policy_revision = current_revision;
+        }
+        engine.tick(context).map_err(|error| error.to_string())
     }
 
     fn set_compression_enabled(&mut self, enabled: bool) {
@@ -683,6 +699,7 @@ pub(crate) struct ProductionRuntimeDependencies {
     pub markers: Arc<EncryptedRunMarkerStore>,
     pub adapters: Arc<AdapterAssembly>,
     pub storage_budget: Arc<StorageBudgetMonitor>,
+    pub display_policies: Arc<crate::capture::DisplayPolicyStore>,
     #[cfg(test)]
     pub signal_probe: Option<Arc<dyn crate::system_signals::ResourceSignalProbe>>,
 }
@@ -756,6 +773,7 @@ pub(crate) fn build_production_scheduler(
         markers,
         adapters,
         storage_budget,
+        display_policies,
         #[cfg(test)]
         signal_probe,
     } = dependencies;
@@ -823,6 +841,7 @@ pub(crate) fn build_production_scheduler(
     let capture_policy = policy;
     let capture_ocr = ocr.clone();
     let capture_modules = modules.clone();
+    let capture_display_policies = display_policies;
     let capture_factory: CaptureFactory = Arc::new(move || {
         let compression_enabled = capture_modules
             .availability(ResourceModule::Compression)
@@ -838,10 +857,16 @@ pub(crate) fn build_production_scheduler(
         )
         .map_err(|error| error.to_string())?;
         engine.set_compression_enabled(compression_enabled);
-        Ok(
-            Box::new(RuntimeCaptureTask::new(engine, capture_ocr.clone()))
-                as Box<dyn SchedulerCapture>,
-        )
+        let revision = capture_display_policies.revision();
+        let overrides = capture_display_policies.snapshot();
+        capture::apply_display_policy_overrides(&mut engine, &overrides)
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(RuntimeCaptureTask::new(
+            engine,
+            capture_ocr.clone(),
+            capture_display_policies.clone(),
+            revision,
+        )) as Box<dyn SchedulerCapture>)
     });
     let context = Arc::new(RuntimeCaptureContextProvider::new(
         inventory,

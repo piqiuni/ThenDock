@@ -1067,6 +1067,18 @@ body.modules-open { overflow: hidden; }
 .settings-row-copy strong { font-size: 12px; overflow-wrap: anywhere; }
 .settings-row-copy span { font-size: 11px; color: var(--muted); }
 .settings-row-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.settings-display-row { flex-wrap: wrap; }
+.settings-display-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.settings-display-controls select, .settings-display-controls input[type="number"] {
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
+.settings-display-controls input[type="number"] { width: 76px; }
 .settings-prefs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; align-items: end; }
 .settings-prefs-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-2); }
 .settings-prefs-grid label.settings-checkbox { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px; }

@@ -18,6 +18,7 @@
   let hotkeyInput;
   let officeSuiteSelect;
   let prefsForm;
+  let displaysList;
   let grantsList;
   let auditList;
   let snapshot = null;
@@ -127,6 +128,71 @@
     });
   }
 
+  function renderDisplays(displays) {
+    if (!displaysList) return;
+    displaysList.replaceChildren();
+    if (!Array.isArray(displays) || !displays.length) {
+      displaysList.innerHTML = '<p class="modules-muted">暂无已检测或已配置的显示器</p>';
+      return;
+    }
+    displays.forEach((display) => {
+      const row = document.createElement("div");
+      row.className = "settings-row settings-display-row";
+      const meta = [];
+      if (display.primary) meta.push("主屏");
+      if (display.width && display.height) meta.push(`${display.width}×${display.height}`);
+      if (display.scale_factor_pct) meta.push(`${display.scale_factor_pct}%`);
+      row.innerHTML = `
+        <div class="settings-row-copy">
+          <strong>${esc(display.display_id)}</strong>
+          <span>${esc(meta.join(" · ") || "已保存策略")}</span>
+        </div>
+        <div class="settings-display-controls">
+          <label class="settings-checkbox"><input type="checkbox" data-role="enabled"${display.enabled ? " checked" : ""}>启用</label>
+          <select data-role="cadence" aria-label="采样模式">
+            <option value="auto"${display.cadence === "auto" ? " selected" : ""}>自动</option>
+            <option value="on_change"${display.cadence === "on_change" ? " selected" : ""}>仅变化</option>
+            <option value="interval"${display.cadence === "interval" ? " selected" : ""}>固定间隔</option>
+          </select>
+          <input type="number" data-role="interval" min="5" max="3600" value="${esc(String(display.interval_secs ?? 60))}" aria-label="间隔秒数">
+          <button class="text-button" type="button" data-action="save-display">保存</button>
+        </div>`;
+      const cadenceEl = row.querySelector('[data-role="cadence"]');
+      const intervalEl = row.querySelector('[data-role="interval"]');
+      const syncIntervalVisibility = () => {
+        intervalEl.disabled = cadenceEl.value !== "interval";
+      };
+      syncIntervalVisibility();
+      cadenceEl.addEventListener("change", syncIntervalVisibility);
+      row.querySelector('[data-action="save-display"]').addEventListener("click", () => {
+        const enabledEl = row.querySelector('[data-role="enabled"]');
+        const payload = {
+          display_id: display.display_id,
+          enabled: Boolean(enabledEl.checked),
+          cadence: cadenceEl.value,
+          interval_secs: cadenceEl.value === "interval" ? Number(intervalEl.value) : null,
+        };
+        void saveDisplayPolicy(payload);
+      });
+      displaysList.append(row);
+    });
+  }
+
+  async function saveDisplayPolicy(payload) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const displays = await api("/api/settings/displays", { method: "POST", body: payload });
+      if (snapshot) snapshot.displays = displays;
+      renderDisplays(displays);
+      toast(`显示器策略已更新：${payload.display_id}`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function renderSnapshot(data) {
     snapshot = data;
     if (!data) return;
@@ -138,6 +204,7 @@
     officeSuiteSelect.value = prefs.office_suite_preference || "auto";
     renderPrivacyRules(data.privacy_rules || []);
     renderStorage(data.storage);
+    renderDisplays(data.displays || []);
     renderGrants(data.grants || []);
     renderAudit(data.recent_audit || []);
   }
@@ -256,6 +323,7 @@
     hotkeyInput = $("settings-hotkey");
     officeSuiteSelect = $("settings-office-suite");
     prefsForm = $("settings-preferences-form");
+    displaysList = $("settings-displays-list");
     grantsList = $("settings-grants-list");
     auditList = $("settings-audit-list");
 
