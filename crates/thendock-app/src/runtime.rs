@@ -85,6 +85,25 @@ pub struct AppRuntime {
 
 impl AppRuntime {
     pub fn open(config: AppConfig) -> Result<Self> {
+        Self::open_inner(
+            config,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_signal_probe_for_test(
+        config: AppConfig,
+        signal_probe: Arc<dyn crate::system_signals::ResourceSignalProbe>,
+    ) -> Result<Self> {
+        Self::open_inner(config, Some(signal_probe))
+    }
+
+    fn open_inner(
+        config: AppConfig,
+        #[cfg(test)] signal_probe: Option<Arc<dyn crate::system_signals::ResourceSignalProbe>>,
+    ) -> Result<Self> {
         ensure_directory(&config.data_dir).map_err(anyhow::Error::msg)?;
         let loaded_key = keyring::load_or_create_key(
             &config.database_path(),
@@ -152,6 +171,7 @@ impl AppRuntime {
             clock.clone(),
             ResourcePolicy::balanced(),
         ));
+        store.set_indexing_enabled(modules.availability(ResourceModule::Indexing).allowed);
         let ocr = Arc::new(ProductionOcrService::new(
             store.clone(),
             modules.clone(),
@@ -196,6 +216,8 @@ impl AppRuntime {
                 policy: policy.clone(),
                 lifecycle: lifecycle.clone(),
                 markers: markers.clone(),
+                #[cfg(test)]
+                signal_probe,
             },
         )
         .map_err(|error| anyhow::anyhow!("failed to assemble runtime scheduler: {error}"))?;
@@ -1466,6 +1488,7 @@ mod tests {
                 retention_purge_interval: Duration::from_secs(3600),
                 activity_retry_interval: Duration::from_secs(60),
                 supervisor_poll_interval,
+                resource_signal_poll_interval: Duration::from_secs(60),
             },
             runtime.clock.clone(),
             runtime.recording.clone(),

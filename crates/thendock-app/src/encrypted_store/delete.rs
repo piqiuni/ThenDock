@@ -13,8 +13,8 @@ use super::matchutil::{
     observation_matches_delete, snapshot_matches_delete, validate_time_range,
 };
 use super::{
-    db_error, delete_ocr_index_record, delete_record, get_record, ocr_index_is_eligible,
-    scan_records,
+    db_error, delete_ocr_index_record, delete_record, delete_search_index_record, get_record,
+    ocr_index_is_eligible, scan_records, KIND_OBSERVATION, KIND_VISUAL_EVIDENCE,
 };
 
 pub(super) fn delete(
@@ -59,6 +59,9 @@ pub(super) fn delete(
     let mut report = DeleteReport::default();
     for id in observation_ids {
         let deleted = delete_record::<Observation>(&transaction, cipher, &id)?;
+        if deleted > 0 {
+            delete_search_index_record(&transaction, cipher, KIND_OBSERVATION, &id)?;
+        }
         report.observations += deleted;
         report.derived_items += deleted;
     }
@@ -70,6 +73,7 @@ pub(super) fn delete(
         let deleted = delete_record::<VisualEvidence>(&transaction, cipher, &id)?;
         if deleted > 0 {
             delete_ocr_index_record(&transaction, cipher, &id)?;
+            delete_search_index_record(&transaction, cipher, KIND_VISUAL_EVIDENCE, &id)?;
         }
         report.visual_evidence += deleted;
         if deleted > 0 {
