@@ -5,6 +5,7 @@ mod config;
 mod context;
 mod engine;
 mod error;
+mod git_version;
 mod identity;
 mod marker;
 mod model;
@@ -19,6 +20,9 @@ pub use config::{ActivityConfig, CollectorConfig};
 pub use context::extract_live_restore_target;
 pub use engine::ActivityEngine;
 pub use error::{ActivityError, ActivityResult};
+pub use git_version::{
+    derive_project_name, probe_file_version_at, probe_git_at, DEFAULT_MAX_INLINE_HASH_BYTES,
+};
 pub use marker::{
     FileRunMarkerStore, LifecycleState, MemoryRunMarkerStore, OpenActivityCheckpoint,
     OpenGapCheckpoint, RunMarker, RunMarkerStore,

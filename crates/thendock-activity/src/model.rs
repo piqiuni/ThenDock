@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use thendock_core::{DisplayInfo, RestoreTarget, Timestamp, WindowBounds};
+use thendock_core::{
+    DisplayInfo, GitEvidence, RestoreTarget, Timestamp, VersionEvidence, WindowBounds,
+};
 
 /// Short-lived hints used only to correlate windows within one running process.
 /// Neither value is ever used as a cross-restart stable identity.
@@ -33,6 +35,12 @@ pub struct WindowInfo {
     pub virtual_desktop: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<VersionEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitEvidence>,
 }
 
 impl WindowInfo {
@@ -48,6 +56,9 @@ impl WindowInfo {
             bounds: None,
             virtual_desktop: None,
             restore: None,
+            project: None,
+            version: None,
+            git: None,
         }
     }
 
@@ -78,6 +89,26 @@ impl WindowInfo {
 
     pub fn with_focused(mut self, focused: bool) -> Self {
         self.focused = focused;
+        self
+    }
+
+    pub fn with_restore(mut self, restore: RestoreTarget) -> Self {
+        self.restore = Some(restore);
+        self
+    }
+
+    pub fn with_project(mut self, project: impl Into<String>) -> Self {
+        self.project = Some(project.into());
+        self
+    }
+
+    pub fn with_version(mut self, version: VersionEvidence) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    pub fn with_git(mut self, git: GitEvidence) -> Self {
+        self.git = Some(git);
         self
     }
 }

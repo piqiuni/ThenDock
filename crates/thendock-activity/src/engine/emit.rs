@@ -456,7 +456,10 @@ impl ActivityEngine {
                 .restore
                 .as_ref()
                 .filter(|restore| {
-                    restore.kind.eq_ignore_ascii_case("url") && !restore.value.trim().is_empty()
+                    matches!(
+                        restore.kind.as_str(),
+                        "url" | "file" | "workspace" | "office_document" | "directory"
+                    ) && !restore.value.trim().is_empty()
                 })
                 .map(|restore| restore.value.clone());
             let observation = Observation {
@@ -469,11 +472,11 @@ impl ActivityEngine {
                 capabilities: activity_capabilities(),
                 title: window.title.clone(),
                 app: Some(window.app.clone()),
-                project: None,
+                project: window.project.clone(),
                 uri,
                 searchable_text: None,
-                version: None,
-                git: None,
+                version: window.version.clone(),
+                git: window.git.clone(),
                 restore: window.restore.clone(),
                 payload: serde_json::to_value(&segment)?,
             };
