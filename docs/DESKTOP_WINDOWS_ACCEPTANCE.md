@@ -168,9 +168,47 @@ Windows 构建、WebView2 Runtime、应用版本、显示配置和合成输入�
   独立 `KILL_ON_JOB_CLOSE` Job Object 再恢复执行；分配/恢复失败会回收子进程。
   真实 Windows 隔离测试证明关闭一个作业句柄只终止其拥有的父/后代树，独立树继续
   存活，显式终止作业可回收完整树。
-- `BLOCKED`：授权远端 `piqiuni` 网络/SSH 不可达；未运行真实 wry/WebView2 窗口，未声明
-  原生关闭、主题栏、数据目录清理、跨应用全局热键或 20 次资源回落通过。
-- `BLOCKED`：未在授权专用桌面上实际杀死托盘宿主并核对 WebView2 后代随作业句柄关闭
-  而退出；内核级隔离测试不能替代该实机证据。
+- `PASS`（授权实机自动化生命周期）：候选 `8bfec7c4b585890f0902c2188ca432d3b68a5356`
+  （`ThenDock-Beta-0.1.0-windows-x64.zip` SHA-256
+  `ffb346b6f330acb13b950f6e0d8855f019543671aed31daa7c142f1178cfaeef`，
+  `thendock.exe` SHA-256
+  `cbf124ebdb40dc0c8d954cd7421ae120bd855462adf832dccddde60c67bfdc1a`，
+  `thendock-ui.exe` SHA-256
+  `18d424a40384d24457c294a22c0846c2c6602da1ca1d32d948a0c8ff3a97f06e`），
+  在授权 Windows 11 隔离虚拟桌面（`4 → 5 → 4`，Build `26300`、`AMD64`、8 逻辑核、
+  WebView2 Runtime `159.0.4402.78`）执行 `scripts/verify-desktop-session-lifecycle.ps1`
+  得到 `status=PASS`、`automated_desktop_lifecycle_claimed=true`、`failures=[]`、
+  `20/20` 交替开关轮次全部通过（退出码 `0`）：
+  - `cold_start`：私有工作集 `1.75 MB`、专用显存 `0.0 MB`、句柄 `196`、
+    无 UI/WebView2 进程、无管理监听、无临时配置目录。
+  - `tray_open` / `tray_reuse`：`128.934 MB` / `125.578 MB`，同一 `thendock-ui.exe`
+    身份、主窗 HWND 与回环端口 `6480`（`6` 个 WebView2 子进程，`1` 个临时配置目录）。
+  - `hotkey_open` / `hotkey_reuse`：`foreground_was_external=true`，真实跨应用
+    `Ctrl+Alt+K` 复用同一 UI 与端口 `6480`（`138.879 MB` / `147.82 MB`，`1` 主窗 +
+    `1` 快捷搜索浮窗）。
+  - `quick_search_close`：`136.461 MB`，浮窗关闭而主窗保持 `1`。
+  - `graceful_close`：`2.023 MB`、专用显存 `0.0 MB`、共享 GPU `0.0 MB`、句柄 `208`、
+    `0` UI/WebView2/监听/临时配置目录。
+  - `ui_crash` / `restart_after_ui_crash`：强制终止 UI 根进程后存活托盘立即终止作业
+    并回收临时配置目录（`2.129 MB`、`0.0 MB` 显存、`0` 残留）；随后重开恢复正常
+    （`130.5 MB`、`0.0 MB` 显存）。
+  - `host_crash` / `restart_after_host_crash`：强制终止托盘宿主后内核
+    `KillOnCloseJob` 立即清除全部进程/窗口/监听（`0` 进程、`0.0 MB` 显存，1 个已崩溃
+    临时配置目录按设计延迟至重启）；重新启动 `thendock.exe tray` 后立即回收该目录
+    （`1.793 MB`、`0.0 MB` 显存、句柄 `196`、`0` 临时配置目录）。
+  - `twenty_cycles`：`20/20 PASS`；全阶段峰值私有工作集 `148.461 MB`（≤ `200 MB`），
+    关闭后最大私有工作集 `2.406 MB`、最大专用显存 `0.0 MB`（≤ `1 MiB`）；第 1 轮关闭
+    `1.969 MB` / `208` 句柄，第 20 轮关闭 `2.191 MB` / `211` 句柄。
+  - `final_closed_baseline` / `tray_exit` / `post_tray_exit`：托盘正常退出码 `0`，
+    退出后 `0` 进程、`0` 监听、`0` 临时配置目录。
+  - 清理核对：`harness_cleanup.profiles_removed=0`（全部由产品自行回收）、
+    `final_cleanup_processes_stopped=0`、`temporary_data_removed=true`、
+    `cleanup_identity_mismatches_rejected=1`（PID 复用保护实际拦截），虚拟桌面恢复
+    `4 → 5 → 4`。
+- `BLOCKED`（人工/特殊硬件桌面专项，#57 保持开放）：
+  - **多屏混合 DPI**（测试机仅 1 台活跃显示器）。
+  - **软渲染 / WARP**（测试机为硬件显卡路径，非 Microsoft Basic Render Driver）。
+  - **微软拼音交互式输入**（无人工值守输入与候选窗目视确认）。
+  - **原生主题标题栏目视确认**（未在授权会话执行人工深浅/系统主题外观复核）。
 
 任何未执行项保持 `BLOCKED`，不得以合成旅程或打包成功关闭真实桌面验收。

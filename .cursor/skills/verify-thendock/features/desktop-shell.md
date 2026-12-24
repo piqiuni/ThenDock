@@ -149,5 +149,6 @@ the browser journey, binary presence or package verification.
 | Path | Status | Scope |
 |---|---|---|
 | Desktop lifecycle analyzer and crash-orphan self-test | `PASS` | Windows Beta CI synthetic fixture only; no tray, WebView2 or desktop operation |
-| Authorized 20-cycle lifecycle and crash cleanup run | `BLOCKED` | Dedicated Windows 11 authorization and candidate binaries required |
-| UI process-tree Job Object containment | `PASS` (synthetic) | Production suspended-assignment path and real Windows isolated two-tree handle-close/termination test; authorized tray crash remains `BLOCKED` |
+| Authorized 20-cycle lifecycle and crash cleanup run | `PASS` (automated lifecycle) | Candidate `8bfec7c4b585890f0902c2188ca432d3b68a5356` (ZIP `ffb346b6f330acb13b950f6e0d8855f019543671aed31daa7c142f1178cfaeef`), isolated Win11 virtual desktop (`4 -> 5 -> 4`), build `26300`, WebView2 `159.0.4402.78`: all 14 phases & `20/20` cycles passed, peak WS `148.461 MB`, max closed WS `2.406 MB`, closed dedicated VRAM `0.0 MB`, `ui_crash` immediate profile reclamation, `host_crash` `KillOnCloseJob` termination, `restart_after_host_crash` product profile reclamation, `tray_exit=0`, `profiles_removed=0` |
+| UI process-tree Job Object containment | `PASS` (synthetic + authorized crash replay) | Production suspended-assignment path, isolated two-tree test, and real Win11 `ui_crash` / `host_crash` replay on candidate `8bfec7c` |
+| Manual desktop specialties (multi-display mixed DPI, WARP/soft rendering, attended Microsoft Pinyin IME, visual native-theme titlebar check) | `BLOCKED` | Single-display hardware-GPU remote environment without attended interactive operator; `#57` remains OPEN |
