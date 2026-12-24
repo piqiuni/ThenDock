@@ -1051,6 +1051,17 @@ body.modules-open { overflow: hidden; }
 .settings-body { padding: 16px 18px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
 .settings-section { padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); }
 .settings-inline-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.settings-template-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.settings-display-controls input[type="text"] {
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  min-width: 180px;
+}
 .settings-inline-form select, .settings-inline-form input, .settings-prefs-grid input, .settings-prefs-grid select {
   padding: 6px 10px;
   border: 1px solid var(--line-strong);

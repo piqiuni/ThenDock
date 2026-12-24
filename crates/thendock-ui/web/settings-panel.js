@@ -19,6 +19,14 @@
   let officeSuiteSelect;
   let prefsForm;
   let displaysList;
+  let templatesBar;
+  let agentsList;
+  let aiStatus;
+  let aiForm;
+  let aiEnabledInput;
+  let aiProgramInput;
+  let aiArgsInput;
+  let aiSaveButton;
   let grantsList;
   let auditList;
   let snapshot = null;
@@ -28,6 +36,13 @@
     process: "进程",
     window_title: "窗口标题",
     website: "网址",
+  };
+
+  const AGENT_LABEL = {
+    chatgpt_web: "ChatGPT Web 导出",
+    claude_code: "Claude Code 项目目录",
+    codex: "Codex 会话目录",
+    cursor: "Cursor 本地存储",
   };
 
   function formatBytes(bytes) {
@@ -193,6 +208,133 @@
     }
   }
 
+  function renderTemplates(templates) {
+    if (!templatesBar) return;
+    templatesBar.replaceChildren();
+    if (!Array.isArray(templates) || !templates.length) return;
+    templates.forEach((tpl) => {
+      const btn = document.createElement("button");
+      btn.className = "text-button";
+      btn.type = "button";
+      btn.title = tpl.description || tpl.name;
+      btn.textContent = `导入：${tpl.name} (${tpl.rule_count})`;
+      btn.addEventListener("click", () => {
+        void mutatePrivacy({ action: "apply_template", template_id: tpl.id });
+      });
+      templatesBar.append(btn);
+    });
+  }
+
+  function renderAgentSources(sources) {
+    if (!agentsList) return;
+    agentsList.replaceChildren();
+    if (!Array.isArray(sources) || !sources.length) {
+      agentsList.innerHTML = '<p class="modules-muted">暂无可配置的 Agent 数据源</p>';
+      return;
+    }
+    sources.forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "settings-row settings-display-row";
+      const label = AGENT_LABEL[entry.source] || entry.source;
+      const statusText = entry.managed_by_env
+        ? "由环境变量托管"
+        : entry.configured
+          ? `已授权只读${entry.path_name ? ` · ${entry.path_name}` : ""}`
+          : "未授权 / 已关闭";
+      row.innerHTML = `
+        <div class="settings-row-copy">
+          <strong>${esc(label)}</strong>
+          <span>${esc(statusText)}</span>
+        </div>
+        <div class="settings-display-controls">
+          <label class="settings-checkbox"><input type="checkbox" data-role="enabled"${entry.enabled ? " checked" : ""}${entry.managed_by_env ? " disabled" : ""}>启用</label>
+          <input type="text" data-role="path" maxlength="1024" placeholder="填写本地目录或文件" aria-label="${esc(label)} 路径"${entry.managed_by_env ? " disabled" : ""}>
+          <button class="text-button" type="button" data-action="save-agent"${entry.managed_by_env ? " disabled" : ""}>保存</button>
+        </div>`;
+      if (!entry.managed_by_env) {
+        row.querySelector('[data-action="save-agent"]').addEventListener("click", () => {
+          const enabled = Boolean(row.querySelector('[data-role="enabled"]').checked);
+          const rawPath = row.querySelector('[data-role="path"]').value.trim();
+          void saveAgentSource({
+            source: entry.source,
+            enabled,
+            path: rawPath || null,
+          });
+        });
+      }
+      agentsList.append(row);
+    });
+  }
+
+  function renderAiProvider(ai) {
+    if (!aiStatus || !aiForm) return;
+    const info = ai || { enabled: false, source: "none", managed_by_env: false, arg_count: 0 };
+    const statusLabel = info.managed_by_env
+      ? `由环境变量托管（${info.enabled ? "已启用" : "已停用"}）`
+      : info.enabled
+        ? `已启用${info.program_name ? ` · ${info.program_name}` : ""} · ${info.arg_count} 个参数`
+        : "未启用（AI 不会自动调用）";
+    aiStatus.textContent = `当前状态：${statusLabel}`;
+    aiEnabledInput.checked = Boolean(info.enabled);
+    aiEnabledInput.disabled = Boolean(info.managed_by_env);
+    aiProgramInput.disabled = Boolean(info.managed_by_env);
+    aiArgsInput.disabled = Boolean(info.managed_by_env);
+    aiSaveButton.disabled = Boolean(info.managed_by_env);
+    aiProgramInput.value = "";
+    aiArgsInput.value = "";
+  }
+
+  async function saveAgentSource(payload) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const updated = await api("/api/settings/agent-sources", { method: "POST", body: payload });
+      if (snapshot) snapshot.agent_sources = updated;
+      renderAgentSources(updated);
+      toast(`Agent 授权已更新：${AGENT_LABEL[payload.source] || payload.source}`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveAiProvider(event) {
+    event.preventDefault();
+    if (busy) return;
+    const enabled = Boolean(aiEnabledInput.checked);
+    const program = aiProgramInput.value.trim();
+    const rawArgs = aiArgsInput.value.trim();
+    let args = [];
+    if (rawArgs) {
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
+          toast("参数必须是字符串 JSON 数组", true);
+          return;
+        }
+        args = parsed;
+      } catch {
+        toast("参数 JSON 格式无效", true);
+        return;
+      }
+    }
+    setBusy(true);
+    try {
+      const updated = await api("/api/settings/ai-provider", {
+        method: "POST",
+        body: { enabled, program: program || null, args },
+      });
+      if (snapshot) snapshot.ai_provider = updated;
+      renderAiProvider(updated);
+      toast(enabled ? "按需 AI Provider 已保存" : "按需 AI Provider 已关闭");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function renderSnapshot(data) {
     snapshot = data;
     if (!data) return;
@@ -202,9 +344,12 @@
     autostartInput.checked = Boolean(prefs.autostart_enabled);
     hotkeyInput.value = prefs.quick_search_hotkey || "Ctrl+Alt+K";
     officeSuiteSelect.value = prefs.office_suite_preference || "auto";
+    renderTemplates(data.privacy_templates || []);
     renderPrivacyRules(data.privacy_rules || []);
     renderStorage(data.storage);
     renderDisplays(data.displays || []);
+    renderAgentSources(data.agent_sources || []);
+    renderAiProvider(data.ai_provider);
     renderGrants(data.grants || []);
     renderAudit(data.recent_audit || []);
   }
@@ -324,6 +469,14 @@
     officeSuiteSelect = $("settings-office-suite");
     prefsForm = $("settings-preferences-form");
     displaysList = $("settings-displays-list");
+    templatesBar = $("settings-privacy-templates");
+    agentsList = $("settings-agents-list");
+    aiStatus = $("settings-ai-status");
+    aiForm = $("settings-ai-form");
+    aiEnabledInput = $("settings-ai-enabled");
+    aiProgramInput = $("settings-ai-program");
+    aiArgsInput = $("settings-ai-args");
+    aiSaveButton = $("settings-ai-save");
     grantsList = $("settings-grants-list");
     auditList = $("settings-audit-list");
 
@@ -333,6 +486,7 @@
     resetPrivacyButton.addEventListener("click", () => void mutatePrivacy({ action: "reset_defaults" }));
     purgeButton.addEventListener("click", () => void purgeStorage());
     prefsForm.addEventListener("submit", (event) => void savePreferences(event));
+    if (aiForm) aiForm.addEventListener("submit", (event) => void saveAiProvider(event));
     privacyForm.addEventListener("submit", (event) => {
       event.preventDefault();
       const pattern = rulePattern.value.trim();

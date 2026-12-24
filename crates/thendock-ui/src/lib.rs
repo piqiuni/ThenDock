@@ -38,10 +38,12 @@ pub use lifecycle::{
     UiLifecycle, WindowClosePolicy,
 };
 pub use management::{
-    GrantRevokeRequest, PrivacyRuleMutation, StoragePurgeResponse, UiDisplayCaptureSetting,
-    UiDisplayPolicyUpdate, UiManagementProvider, UiSettingsSnapshot, UiStorageUsage,
-    UiUserPreferences, DEFAULT_MONTHLY_STORAGE_BUDGET_MB, DEFAULT_OFFICE_SUITE_PREFERENCE,
-    DEFAULT_QUICK_SEARCH_HOTKEY, DEFAULT_RETENTION_DAYS,
+    GrantRevokeRequest, PrivacyRuleMutation, StoragePurgeResponse, UiAgentSourceSetting,
+    UiAgentSourceUpdate, UiAiProviderSetting, UiAiProviderUpdate, UiDisplayCaptureSetting,
+    UiDisplayPolicyUpdate, UiManagementProvider, UiPrivacyTemplate, UiSettingsSnapshot,
+    UiStorageUsage, UiUserPreferences, DEFAULT_MONTHLY_STORAGE_BUDGET_MB,
+    DEFAULT_OFFICE_SUITE_PREFERENCE, DEFAULT_QUICK_SEARCH_HOTKEY, DEFAULT_RETENTION_DAYS,
+    KNOWN_AGENT_SOURCES,
 };
 pub use modules::{
     UiModulePanel, UiModuleProvider, UiModuleToggleRequest, UiResourceStats, UiRuntimeResourceStats,

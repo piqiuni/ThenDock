@@ -11,9 +11,10 @@ use thendock_core::{
 use thendock_mcp::{ApplicationService, GrantStore};
 use thendock_ui::{
     MemoryBlobStore, MemoryContextStore, OcrService, PrivacyRuleMutation, SyntheticOcrEngine,
-    TrayRuntime, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiLifecycle, UiManagementProvider,
-    UiServer, UiServerConfig, UiServerOptions, UiService, UiSettingsSnapshot, UiStorageUsage,
-    UiUserPreferences,
+    TrayRuntime, UiAgentSourceSetting, UiAgentSourceUpdate, UiAiProviderSetting,
+    UiAiProviderUpdate, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiLifecycle,
+    UiManagementProvider, UiPrivacyTemplate, UiServer, UiServerConfig, UiServerOptions, UiService,
+    UiSettingsSnapshot, UiStorageUsage, UiUserPreferences,
 };
 
 struct MemoryManagement {
@@ -61,6 +62,20 @@ impl UiManagementProvider for MemoryManagement {
             grants: self.grants.lock().unwrap().clone(),
             recent_audit: Vec::new(),
             displays: self.displays.lock().unwrap().clone(),
+            privacy_templates: vec![UiPrivacyTemplate {
+                id: "personal_im".to_owned(),
+                name: "IM".to_owned(),
+                description: "IM".to_owned(),
+                rule_count: 1,
+            }],
+            agent_sources: Vec::new(),
+            ai_provider: Some(UiAiProviderSetting {
+                enabled: false,
+                source: "none".to_owned(),
+                managed_by_env: false,
+                program_name: None,
+                arg_count: 0,
+            }),
         })
     }
 
@@ -85,6 +100,16 @@ impl UiManagementProvider for MemoryManagement {
             }
             PrivacyRuleMutation::Remove { id } => rules.retain(|r| r.id != id),
             PrivacyRuleMutation::ResetDefaults => rules.clear(),
+            PrivacyRuleMutation::ApplyTemplate { template_id } => {
+                if template_id == "personal_im" {
+                    rules.push(ExclusionRule::new(
+                        "tpl-im-wechat",
+                        ExclusionKind::Process,
+                        "*wechat*",
+                        false,
+                    ));
+                }
+            }
         }
         Ok(rules.clone())
     }
@@ -129,6 +154,33 @@ impl UiManagementProvider for MemoryManagement {
             displays.push(entry);
         }
         Ok(displays.clone())
+    }
+
+    fn update_agent_source(
+        &self,
+        update: UiAgentSourceUpdate,
+    ) -> CoreResult<Vec<UiAgentSourceSetting>> {
+        Ok(vec![UiAgentSourceSetting {
+            source: update.source,
+            enabled: update.enabled,
+            configured: update.enabled && update.path.is_some(),
+            managed_by_env: false,
+            path_name: update.path.map(|_| "sessions".to_owned()),
+        }])
+    }
+
+    fn update_ai_provider(&self, update: UiAiProviderUpdate) -> CoreResult<UiAiProviderSetting> {
+        Ok(UiAiProviderSetting {
+            enabled: update.enabled,
+            source: if update.enabled {
+                "settings".to_owned()
+            } else {
+                "none".to_owned()
+            },
+            managed_by_env: false,
+            program_name: update.enabled.then(|| "synthetic-ai.exe".to_owned()),
+            arg_count: update.args.len(),
+        })
     }
 }
 
@@ -566,6 +618,98 @@ async fn settings_endpoints_enforce_auth_csrf_manage_and_crud() {
         .await
         .unwrap();
     assert_eq!(grants[0]["revoked"], true);
+
+    // Privacy template action.
+    let tpl_rules: serde_json::Value = client
+        .post(format!("{ep}/api/settings/privacy-rules"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({ "action": "apply_template", "template_id": "personal_im" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tpl_rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == "tpl-im-wechat"));
+
+    // Agent source authorization enforces CSRF & validates source/path.
+    let agent_no_csrf = client
+        .post(format!("{ep}/api/settings/agent-sources"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .json(&json!({ "source": "codex", "enabled": true, "path": "C:/synthetic/sessions" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let agent_bad = client
+        .post(format!("{ep}/api/settings/agent-sources"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({ "source": "unknown_src", "enabled": true, "path": "C:/synthetic" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_bad.status(), StatusCode::BAD_REQUEST);
+
+    let agent_ok: serde_json::Value = client
+        .post(format!("{ep}/api/settings/agent-sources"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({ "source": "codex", "enabled": true, "path": "C:/synthetic/sessions" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(agent_ok[0]["source"], "codex");
+    assert_eq!(agent_ok[0]["configured"], true);
+
+    // AI provider enforces CSRF & validates bounds.
+    let ai_bad = client
+        .post(format!("{ep}/api/settings/ai-provider"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({ "enabled": true, "program": "", "args": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ai_bad.status(), StatusCode::BAD_REQUEST);
+
+    let ai_ok: serde_json::Value = client
+        .post(format!("{ep}/api/settings/ai-provider"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({ "enabled": true, "program": "C:/synthetic/ai.exe", "args": ["--q"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ai_ok["enabled"], true);
+    assert_eq!(ai_ok["arg_count"], 1);
+    assert!(!serde_json::to_string(&ai_ok)
+        .unwrap()
+        .contains("C:/synthetic/ai.exe"));
 
     // Purge + audit.
     let purged: serde_json::Value = client

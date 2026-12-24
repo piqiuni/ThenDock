@@ -19,9 +19,9 @@ use thendock_mcp::{
     McpServer, McpServerConfig,
 };
 use thendock_privacy::{
-    EncryptedBlobStore, EncryptedJsonStore, EncryptedRecordingConsentStore, EncryptedTempStore,
-    ExclusionPolicy, KeyProvider, LifecycleService, NoopPendingTasks, RecordingConsentState,
-    RecordingController,
+    recommended_privacy_templates, EncryptedBlobStore, EncryptedJsonStore,
+    EncryptedRecordingConsentStore, EncryptedTempStore, ExclusionPolicy, KeyProvider,
+    LifecycleService, NoopPendingTasks, RecordingConsentState, RecordingController,
 };
 use thendock_resource::{
     ModuleAvailability, ModuleStateSnapshot, ModuleStateSource, ResourceModule, ResourcePolicy,
@@ -29,11 +29,12 @@ use thendock_resource::{
 use thendock_terminal_office::OfficeSuiteSelection;
 use thendock_ui::{
     GlobalHotkey, OcrStatusProvider, PrivacyRuleMutation, QuickSearchController, ThemePreference,
-    TrayControl, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiHealthProvider, UiLifecycle,
-    UiManagementProvider, UiModuleProvider, UiResourceStats, UiRuntimeResourceStats, UiServer,
-    UiServerConfig, UiServerOptions, UiService, UiSessionSecret, UiSettingsSnapshot,
-    UiSettingsStore, UiShellCommand, UiShellHost, UiStorageUsage, UiUserPreferences,
-    WindowClosePolicy,
+    TrayControl, UiAgentSourceSetting, UiAgentSourceUpdate, UiAiProviderSetting,
+    UiAiProviderUpdate, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiHealthProvider,
+    UiLifecycle, UiManagementProvider, UiModuleProvider, UiPrivacyTemplate, UiResourceStats,
+    UiRuntimeResourceStats, UiServer, UiServerConfig, UiServerOptions, UiService, UiSessionSecret,
+    UiSettingsSnapshot, UiSettingsStore, UiShellCommand, UiShellHost, UiStorageUsage,
+    UiUserPreferences, WindowClosePolicy, KNOWN_AGENT_SOURCES,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -64,7 +65,9 @@ use crate::ui_host::{
     OnDemandUiHost, UiChildLauncher, UiProcessChildLauncher, UiServiceFactory,
     UnavailableUiChildLauncher,
 };
-use crate::ui_preferences::EncryptedUiSettings;
+use crate::ui_preferences::{
+    EncryptedUiSettings, StoredAgentSourceSetting, StoredAiProviderSetting,
+};
 
 pub struct AppRuntime {
     config: AppConfig,
@@ -92,6 +95,7 @@ pub struct AppRuntime {
     office_suite_preference: Arc<RwLock<OfficeSuiteSelection>>,
     display_policies: Arc<capture::DisplayPolicyStore>,
     hotkey_manager: Arc<Mutex<Option<Arc<ManagedQuickSearchHotkey>>>>,
+    ai_configured_via_settings: RwLock<bool>,
 }
 
 impl AppRuntime {
@@ -225,6 +229,23 @@ impl AppRuntime {
             modules.clone(),
             office_suite_preference.clone(),
         ));
+        let stored_agent_sources = ui_preferences
+            .load_agent_sources()
+            .context("failed to load encrypted agent source settings")?;
+        for (name, stored) in stored_agent_sources {
+            if adapters.is_agent_managed_by_env(&name) {
+                continue;
+            }
+            if let Some(source) = AgentSource::from_adapter_id(&name) {
+                adapters
+                    .configure_agent_source(
+                        source,
+                        stored.path.as_deref().map(Path::new),
+                        stored.enabled,
+                    )
+                    .with_context(|| format!("failed to apply stored agent source `{name}`"))?;
+            }
+        }
         let mut app_builder = ApplicationService::builder(store_trait.clone())
             .catalog(store.clone())
             .blob_store(blob_trait.clone())
@@ -232,11 +253,24 @@ impl AppRuntime {
             .audit_log(audit.clone() as Arc<dyn McpAuditLog>)
             .clock(clock.clone())
             .restore_backend(adapters.restore.clone());
+        let mut ai_configured_via_settings = false;
         if let AiProviderConfig::Command { program, args } = &config.ai_provider {
             app_builder = app_builder.ai_provider(Arc::new(thendock_mcp::CommandAiProvider::new(
                 program.clone(),
                 args.clone(),
             )));
+        } else if let Some(stored_ai) = ui_preferences
+            .load_ai_provider()
+            .context("failed to load encrypted AI provider settings")?
+        {
+            if stored_ai.enabled && !stored_ai.program.trim().is_empty() {
+                app_builder =
+                    app_builder.ai_provider(Arc::new(thendock_mcp::CommandAiProvider::new(
+                        PathBuf::from(stored_ai.program.trim()),
+                        stored_ai.args,
+                    )));
+                ai_configured_via_settings = true;
+            }
         }
         let application = Arc::new(app_builder.build());
         let markers = Arc::new(EncryptedRunMarkerStore::new(
@@ -290,6 +324,7 @@ impl AppRuntime {
             office_suite_preference,
             display_policies,
             hotkey_manager: Arc::new(Mutex::new(None)),
+            ai_configured_via_settings: RwLock::new(ai_configured_via_settings),
         })
     }
 
@@ -630,33 +665,29 @@ impl AppRuntime {
         } else {
             "stopped"
         };
+        let agent_config = self.adapters.agent_configuration_snapshot();
         let agent_sources = self
             .adapters
             .agent_sources
             .iter()
             .map(|name| AgentSourceReport {
                 name: name.clone(),
-                configured_via_env: self
-                    .adapters
-                    .agent_configuration
-                    .get(name)
-                    .copied()
-                    .unwrap_or(false),
+                configured_via_env: self.adapters.is_agent_managed_by_env(name),
                 status: if !agent_adapters_allowed {
                     "disabled_by_module".to_owned()
-                } else if self
-                    .adapters
-                    .agent_configuration
-                    .get(name)
-                    .copied()
-                    .unwrap_or(false)
-                {
+                } else if agent_config.get(name).copied().unwrap_or(false) {
                     "configured_read_only".to_owned()
                 } else {
                     "not_configured".to_owned()
                 },
             })
             .collect();
+        let ai_configured = (matches!(&self.config.ai_provider, AiProviderConfig::Command { .. })
+            || *self
+                .ai_configured_via_settings
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()))
+            && !self.application.ai_disabled();
         Ok(DoctorReport {
             status: "ok".to_owned(),
             data_dir: self.config.data_dir.display().to_string(),
@@ -733,9 +764,7 @@ impl AppRuntime {
                 enabled: adapters_allowed,
             },
             agent_sources,
-            ai: if matches!(&self.config.ai_provider, AiProviderConfig::Command { .. })
-                && !self.application.ai_disabled()
-            {
+            ai: if ai_configured {
                 BackendReport {
                     backend: "command-explicit".to_owned(),
                     status: "configured_on_demand".to_owned(),
@@ -1469,16 +1498,93 @@ impl AppRuntime {
             .collect()
     }
 
+    fn agent_source_settings(&self) -> CoreResult<Vec<UiAgentSourceSetting>> {
+        let stored = self.ui_preferences.load_agent_sources()?;
+        let live_config = self.adapters.agent_configuration_snapshot();
+        Ok(KNOWN_AGENT_SOURCES
+            .iter()
+            .map(|&source| {
+                let managed_by_env = self.adapters.is_agent_managed_by_env(source);
+                let configured = live_config.get(source).copied().unwrap_or(false);
+                let entry = stored.get(source);
+                let enabled = if managed_by_env {
+                    true
+                } else {
+                    entry.is_some_and(|item| item.enabled)
+                };
+                let path_name = if managed_by_env {
+                    None
+                } else {
+                    entry
+                        .and_then(|item| item.path.as_deref())
+                        .and_then(path_basename)
+                };
+                UiAgentSourceSetting {
+                    source: source.to_owned(),
+                    enabled,
+                    configured,
+                    managed_by_env,
+                    path_name,
+                }
+            })
+            .collect())
+    }
+
+    fn ai_provider_setting(&self) -> CoreResult<UiAiProviderSetting> {
+        let managed_by_env = matches!(&self.config.ai_provider, AiProviderConfig::Command { .. });
+        if managed_by_env {
+            let (program_name, arg_count) = match &self.config.ai_provider {
+                AiProviderConfig::Command { program, args } => (
+                    program
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned),
+                    args.len(),
+                ),
+                AiProviderConfig::Disabled => (None, 0),
+            };
+            return Ok(UiAiProviderSetting {
+                enabled: !self.application.ai_disabled(),
+                source: "env".to_owned(),
+                managed_by_env: true,
+                program_name,
+                arg_count,
+            });
+        }
+        let stored = self.ui_preferences.load_ai_provider()?;
+        if let Some(entry) = stored.filter(|item| item.enabled && !item.program.trim().is_empty()) {
+            Ok(UiAiProviderSetting {
+                enabled: !self.application.ai_disabled(),
+                source: "settings".to_owned(),
+                managed_by_env: false,
+                program_name: path_basename(&entry.program),
+                arg_count: entry.args.len(),
+            })
+        } else {
+            Ok(UiAiProviderSetting {
+                enabled: false,
+                source: "none".to_owned(),
+                managed_by_env: false,
+                program_name: None,
+                arg_count: 0,
+            })
+        }
+    }
+
     fn unknown_capabilities(&self) -> Vec<String> {
         let module_state = self.module_state();
         let ocr_enabled = module_state.availability(ResourceModule::Ocr).allowed;
         let configured_agents = self
             .adapters
-            .agent_configuration
+            .agent_configuration_snapshot()
             .values()
             .filter(|&&configured| configured)
             .count();
-        let ai_configured = matches!(&self.config.ai_provider, AiProviderConfig::Command { .. })
+        let ai_configured = (matches!(&self.config.ai_provider, AiProviderConfig::Command { .. })
+            || *self
+                .ai_configured_via_settings
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()))
             && !self.application.ai_disabled();
         vec![
             "screen capture and executable privacy masking are connected, but real multi-display behavior and 8-hour stability remain unverified"
@@ -1528,6 +1634,17 @@ impl UiManagementProvider for AppRuntime {
             .map_err(|error| CoreError::Storage(error.to_string()))?;
         let recent_audit = self.recent_audit(50)?;
         let displays = self.display_capture_settings();
+        let privacy_templates = recommended_privacy_templates()
+            .into_iter()
+            .map(|tpl| UiPrivacyTemplate {
+                id: tpl.id,
+                name: tpl.name,
+                description: tpl.description,
+                rule_count: tpl.rules.len(),
+            })
+            .collect();
+        let agent_sources = self.agent_source_settings()?;
+        let ai_provider = Some(self.ai_provider_setting()?);
         Ok(UiSettingsSnapshot {
             preferences,
             privacy_rules,
@@ -1535,6 +1652,9 @@ impl UiManagementProvider for AppRuntime {
             grants,
             recent_audit,
             displays,
+            privacy_templates,
+            agent_sources,
+            ai_provider,
         })
     }
 
@@ -1616,6 +1736,9 @@ impl UiManagementProvider for AppRuntime {
                 next.remove_rule(&id)?;
             }
             PrivacyRuleMutation::ResetDefaults => next.reset_defaults(),
+            PrivacyRuleMutation::ApplyTemplate { template_id } => {
+                next.apply_template(&template_id)?;
+            }
         }
         next.validate()?;
         let policy_store =
@@ -1627,6 +1750,78 @@ impl UiManagementProvider for AppRuntime {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
         Ok(rules)
+    }
+
+    fn update_agent_source(
+        &self,
+        update: UiAgentSourceUpdate,
+    ) -> CoreResult<Vec<UiAgentSourceSetting>> {
+        update.validate()?;
+        if self.adapters.is_agent_managed_by_env(&update.source) {
+            return Err(CoreError::InvalidInput(
+                "agent source is managed by environment variables".to_owned(),
+            ));
+        }
+        let source = AgentSource::from_adapter_id(&update.source)
+            .ok_or_else(|| CoreError::NotFound("unknown agent source".to_owned()))?;
+        let cleaned_path = update
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        self.ui_preferences.save_agent_source(
+            &update.source,
+            StoredAgentSourceSetting {
+                enabled: update.enabled,
+                path: update.enabled.then_some(cleaned_path.clone()).flatten(),
+            },
+        )?;
+        self.adapters.configure_agent_source(
+            source,
+            cleaned_path.as_deref().map(Path::new),
+            update.enabled,
+        )?;
+        self.agent_source_settings()
+    }
+
+    fn update_ai_provider(&self, update: UiAiProviderUpdate) -> CoreResult<UiAiProviderSetting> {
+        update.validate()?;
+        if matches!(&self.config.ai_provider, AiProviderConfig::Command { .. }) {
+            return Err(CoreError::InvalidInput(
+                "AI provider is managed by environment variables".to_owned(),
+            ));
+        }
+        if update.enabled {
+            let program = update
+                .program
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            self.ui_preferences
+                .save_ai_provider(Some(StoredAiProviderSetting {
+                    enabled: true,
+                    program: program.clone(),
+                    args: update.args.clone(),
+                }))?;
+            self.install_ai_provider(Arc::new(thendock_mcp::CommandAiProvider::new(
+                PathBuf::from(program),
+                update.args,
+            )))?;
+            *self
+                .ai_configured_via_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        } else {
+            self.ui_preferences.save_ai_provider(None)?;
+            self.disable_ai_provider();
+            *self
+                .ai_configured_via_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+        }
+        self.ai_provider_setting()
     }
 
     fn purge_storage(&self) -> CoreResult<(thendock_core::DeleteReport, UiStorageUsage)> {
@@ -1664,6 +1859,17 @@ impl UiManagementProvider for AppRuntime {
         events.truncate(limit);
         Ok(events)
     }
+}
+
+fn path_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
 }
 
 fn probe_writable(data_dir: &Path) -> bool {
@@ -3263,6 +3469,140 @@ mod tests {
             .privacy_rules
             .iter()
             .any(|r| r.id == "custom-secret" && !r.enabled));
+    }
+
+    #[test]
+    fn settings_templates_agent_sources_and_ai_provider_persist_encrypted_without_leaks() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-a4-passphrase", true);
+        let runtime = AppRuntime::open(config.clone()).expect("open runtime");
+
+        // Apply privacy template twice -> idempotent, adds rules once.
+        let before = runtime.settings_snapshot().unwrap().privacy_rules.len();
+        let after_first = runtime
+            .mutate_privacy_rule(PrivacyRuleMutation::ApplyTemplate {
+                template_id: "personal_im".to_owned(),
+            })
+            .expect("apply template");
+        assert!(after_first.len() > before);
+        assert!(after_first.iter().any(|r| r.id == "tpl-im-wechat"));
+        let after_second = runtime
+            .mutate_privacy_rule(PrivacyRuleMutation::ApplyTemplate {
+                template_id: "personal_im".to_owned(),
+            })
+            .expect("apply template idempotent");
+        assert_eq!(after_first.len(), after_second.len());
+        assert!(runtime
+            .mutate_privacy_rule(PrivacyRuleMutation::ApplyTemplate {
+                template_id: "nonexistent".to_owned(),
+            })
+            .is_err());
+
+        // Enable Codex agent source with synthetic path -> encrypted on disk, basename only in UI.
+        let agent_dir = temp.path().join("synthetic-codex-secret-dir");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let sources = runtime
+            .update_agent_source(UiAgentSourceUpdate {
+                source: "codex".to_owned(),
+                enabled: true,
+                path: Some(agent_dir.display().to_string()),
+            })
+            .expect("enable codex source");
+        let codex = sources.iter().find(|s| s.source == "codex").unwrap();
+        assert!(codex.enabled);
+        assert!(codex.configured);
+        assert_eq!(
+            codex.path_name.as_deref(),
+            Some("synthetic-codex-secret-dir")
+        );
+        assert!(!serde_json::to_string(&sources)
+            .unwrap()
+            .contains(&temp.path().display().to_string()));
+        let doc = runtime.doctor().expect("doctor");
+        assert_eq!(
+            doc.agent_sources
+                .iter()
+                .find(|s| s.name == "codex")
+                .unwrap()
+                .status,
+            "configured_read_only"
+        );
+
+        // Enable on-demand AI provider -> doctor & snapshot omit full path and secret args.
+        let ai_bin = temp.path().join("secret-ai-bin.exe");
+        let ai_setting = runtime
+            .update_ai_provider(UiAiProviderUpdate {
+                enabled: true,
+                program: Some(ai_bin.display().to_string()),
+                args: vec!["--token-flag".to_owned(), "synthetic-arg-secret".to_owned()],
+            })
+            .expect("enable ai provider");
+        assert!(ai_setting.enabled);
+        assert_eq!(ai_setting.source, "settings");
+        assert_eq!(
+            ai_setting.program_name.as_deref(),
+            Some("secret-ai-bin.exe")
+        );
+        assert_eq!(ai_setting.arg_count, 2);
+        let ai_json = serde_json::to_string(&ai_setting).unwrap();
+        assert!(!ai_json.contains("synthetic-arg-secret"));
+        assert!(!ai_json.contains(&temp.path().display().to_string()));
+        let doc = runtime.doctor().expect("doctor after ai");
+        assert_eq!(doc.ai.status, "configured_on_demand");
+        let doc_json = serde_json::to_string(&doc).unwrap();
+        assert!(!doc_json.contains("secret-ai-bin.exe"));
+        assert!(!doc_json.contains("synthetic-arg-secret"));
+
+        // Verify zero plaintext secret path or arg in preferences dir.
+        for entry in std::fs::read_dir(config.preferences_dir()).expect("prefs dir") {
+            let bytes = std::fs::read(entry.expect("entry").path()).expect("bytes");
+            assert!(!bytes
+                .windows(b"synthetic-arg-secret".len())
+                .any(|w| w == b"synthetic-arg-secret"));
+            assert!(!bytes
+                .windows(b"synthetic-codex-secret-dir".len())
+                .any(|w| w == b"synthetic-codex-secret-dir"));
+        }
+
+        // Reopen runtime -> persisted settings reload cleanly.
+        drop(runtime);
+        let reopened = AppRuntime::open(config).expect("reopen runtime");
+        let doc2 = reopened.doctor().expect("doctor reopened");
+        assert_eq!(
+            doc2.agent_sources
+                .iter()
+                .find(|s| s.name == "codex")
+                .unwrap()
+                .status,
+            "configured_read_only"
+        );
+        assert_eq!(doc2.ai.status, "configured_on_demand");
+
+        // Disable both cleanly.
+        let disabled_sources = reopened
+            .update_agent_source(UiAgentSourceUpdate {
+                source: "codex".to_owned(),
+                enabled: false,
+                path: None,
+            })
+            .expect("disable codex");
+        assert!(
+            !disabled_sources
+                .iter()
+                .find(|s| s.source == "codex")
+                .unwrap()
+                .configured
+        );
+        let disabled_ai = reopened
+            .update_ai_provider(UiAiProviderUpdate {
+                enabled: false,
+                program: None,
+                args: Vec::new(),
+            })
+            .expect("disable ai");
+        assert!(!disabled_ai.enabled);
+        assert_eq!(reopened.doctor().unwrap().ai.status, "not_configured");
     }
 
     struct NoopShellHost;

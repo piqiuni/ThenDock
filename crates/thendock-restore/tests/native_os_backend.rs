@@ -32,6 +32,7 @@ impl InstallationProbe for FakeInstallation {
             AppKind::Chrome => "C:/synthetic/chrome.exe",
             AppKind::Edge => "C:/synthetic/msedge.exe",
             AppKind::VSCode => "C:/synthetic/Code.exe",
+            AppKind::VSCodeInsiders => "C:/synthetic/Code - Insiders.exe",
         };
         Ok(InstallationInfo::installed(
             PathBuf::from(executable),

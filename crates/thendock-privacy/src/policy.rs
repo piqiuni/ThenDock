@@ -195,6 +195,34 @@ impl ExclusionPolicy {
         self.rules = default_rules();
     }
 
+    pub fn apply_template(&mut self, template_id: &str) -> CoreResult<usize> {
+        let template = crate::rules::recommended_privacy_templates()
+            .into_iter()
+            .find(|entry| entry.id == template_id)
+            .ok_or_else(|| CoreError::NotFound("privacy_template_not_found".into()))?;
+        let mut next = self.rules.clone();
+        let mut existing_ids: HashSet<String> = next.iter().map(|rule| rule.id.clone()).collect();
+        let mut existing_patterns: HashSet<String> = next
+            .iter()
+            .map(|rule| format!("{:?}:{}", rule.kind, rule.pattern.trim().to_lowercase()))
+            .collect();
+        let mut added = 0_usize;
+        for rule in template.rules {
+            let key = format!("{:?}:{}", rule.kind, rule.pattern.trim().to_lowercase());
+            if existing_ids.contains(&rule.id) || existing_patterns.contains(&key) {
+                continue;
+            }
+            existing_ids.insert(rule.id.clone());
+            existing_patterns.insert(key);
+            next.push(rule);
+            added += 1;
+        }
+        let candidate = Self { rules: next };
+        candidate.validate()?;
+        self.rules = candidate.rules;
+        Ok(added)
+    }
+
     pub fn load(path: &Path) -> CoreResult<Self> {
         let bytes = fs::read(path)?;
         let file: PolicyFile = serde_json::from_slice(&bytes)?;
@@ -251,5 +279,52 @@ fn validate_rule(rule: &ExclusionRule) -> CoreResult<()> {
         Ok(())
     } else {
         Err(CoreError::InvalidInput("invalid_rule_pattern".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_template_is_idempotent_and_rejects_unknown_template() {
+        let mut policy = ExclusionPolicy::with_defaults();
+        let initial = policy.rules.len();
+        let added = policy.apply_template("personal_im").expect("apply im");
+        assert!(added >= 4);
+        assert_eq!(policy.rules.len(), initial + added);
+        assert!(
+            !policy
+                .evaluate_window(&WindowContext {
+                    process: Some("WeChat.exe".to_owned()),
+                    title: None,
+                    website: None,
+                })
+                .allowed
+        );
+
+        let repeated = policy.apply_template("personal_im").expect("repeat im");
+        assert_eq!(repeated, 0);
+        assert_eq!(policy.rules.len(), initial + added);
+
+        // Case-insensitive pattern deduplication skips rules whose pattern already exists.
+        let mut custom = ExclusionPolicy::empty();
+        custom
+            .add_rule(ExclusionRule::new(
+                "user-wechat",
+                ExclusionKind::Process,
+                "*WECHAT*",
+                false,
+            ))
+            .unwrap();
+        let custom_added = custom.apply_template("personal_im").expect("dedup im");
+        assert_eq!(custom_added, 4);
+
+        assert!(policy.apply_template("remote_desktop").is_ok());
+        assert!(policy.apply_template("finance_auth").is_ok());
+        assert!(matches!(
+            policy.apply_template("unknown_tpl"),
+            Err(CoreError::NotFound(_))
+        ));
     }
 }

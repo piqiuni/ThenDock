@@ -11,6 +11,7 @@ pub enum AppKind {
     Chrome,
     Edge,
     VSCode,
+    VSCodeInsiders,
 }
 
 impl AppKind {
@@ -19,6 +20,7 @@ impl AppKind {
             Self::Chrome => "chrome",
             Self::Edge => "edge",
             Self::VSCode => "vscode",
+            Self::VSCodeInsiders => "vscode-insiders",
         }
     }
 
@@ -27,6 +29,7 @@ impl AppKind {
             Self::Chrome => "Google Chrome",
             Self::Edge => "Microsoft Edge",
             Self::VSCode => "Visual Studio Code",
+            Self::VSCodeInsiders => "Visual Studio Code - Insiders",
         }
     }
 
@@ -35,6 +38,7 @@ impl AppKind {
             Self::Chrome => "THENDOCK_CHROME_PATH",
             Self::Edge => "THENDOCK_EDGE_PATH",
             Self::VSCode => "THENDOCK_VSCODE_PATH",
+            Self::VSCodeInsiders => "THENDOCK_VSCODE_INSIDERS_PATH",
         }
     }
 
@@ -44,6 +48,11 @@ impl AppKind {
             Self::Edge => &["msedge.exe", "msedge"],
             // Prefer the native executable over the .cmd shim on Windows.
             Self::VSCode => &["Code.exe", "code.exe", "code"],
+            Self::VSCodeInsiders => &[
+                "Code - Insiders.exe",
+                "code - insiders.exe",
+                "code-insiders",
+            ],
         }
     }
 }
@@ -152,6 +161,16 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
                 ));
                 paths.push((root.join("Microsoft VS Code/Code.exe"), "common_path"));
             }
+            AppKind::VSCodeInsiders => {
+                paths.push((
+                    root.join("Programs/Microsoft VS Code Insiders/Code - Insiders.exe"),
+                    "common_path",
+                ));
+                paths.push((
+                    root.join("Microsoft VS Code Insiders/Code - Insiders.exe"),
+                    "common_path",
+                ));
+            }
         }
     }
     paths
@@ -159,7 +178,7 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
 
 fn detect_version(app: AppKind, executable: &Path) -> Option<String> {
     match app {
-        AppKind::VSCode => vscode_package_version(executable),
+        AppKind::VSCode | AppKind::VSCodeInsiders => vscode_package_version(executable),
         AppKind::Chrome | AppKind::Edge => version_directory(executable),
     }
 }
