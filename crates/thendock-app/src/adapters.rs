@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use thendock_agent_adapters::{
     AgentSessionOpener, AgentSessionRestoreAdapter, AgentSource, AgentSourceRegistry,
-    ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, SessionOpenGate,
-    SupportedAgentSessionOpener, AGENT_EXPORT_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV,
-    CURSOR_STORAGE_ENV,
+    AntigravityAdapter, ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter,
+    OpenCodeAdapter, SessionOpenGate, SupportedAgentSessionOpener, AGENT_EXPORT_ENV,
+    ANTIGRAVITY_DIR_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV,
+    OPENCODE_DIR_ENV,
 };
 use thendock_core::{
     AgentGrant, CoreError, CoreResult, Observation, RestoreConfirmation, RestoreItemResult,
@@ -209,6 +210,14 @@ impl AdapterAssembly {
                     Some(path) => registry.register(CursorAdapter::new(path)),
                     None => registry.register(CursorAdapter::unconfigured()),
                 },
+                AgentSource::Antigravity => match active_path {
+                    Some(path) => registry.register(AntigravityAdapter::new(path)),
+                    None => registry.register(AntigravityAdapter::unconfigured()),
+                },
+                AgentSource::OpenCode => match active_path {
+                    Some(path) => registry.register(OpenCodeAdapter::new(path)),
+                    None => registry.register(OpenCodeAdapter::unconfigured()),
+                },
             }
             registry.set_enabled(source, enabled)?;
         }
@@ -248,10 +257,12 @@ fn assemble_with_agent_opener_and_modules(
 ) -> AdapterAssembly {
     let registry = Arc::new(Mutex::new(
         AgentSourceRegistry::new()
+            .with_adapter(AntigravityAdapter::from_env())
             .with_adapter(ChatGptWebAdapter::from_env())
             .with_adapter(ClaudeCodeAdapter::from_env())
             .with_adapter(CursorAdapter::from_env())
-            .with_adapter(CodexAdapter::from_env()),
+            .with_adapter(CodexAdapter::from_env())
+            .with_adapter(OpenCodeAdapter::from_env()),
     ));
     assemble_with_agent_components_and_modules(
         opener,
@@ -330,10 +341,12 @@ fn assemble_with_agent_components_and_modules(
         })
         .collect();
     let env_agent_configuration: BTreeMap<String, bool> = [
+        ("antigravity", ANTIGRAVITY_DIR_ENV),
         ("chatgpt_web", AGENT_EXPORT_ENV),
         ("claude_code", CLAUDE_PROJECTS_ENV),
         ("cursor", CURSOR_STORAGE_ENV),
         ("codex", CODEX_SESSIONS_ENV),
+        ("opencode", OPENCODE_DIR_ENV),
     ]
     .into_iter()
     .map(|(name, variable)| {

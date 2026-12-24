@@ -39,10 +39,12 @@
   };
 
   const AGENT_LABEL = {
+    antigravity: "Antigravity (agy) 会话目录",
     chatgpt_web: "ChatGPT Web 导出",
     claude_code: "Claude Code 项目目录",
     codex: "Codex 会话目录",
     cursor: "Cursor 本地存储",
+    opencode: "OpenCode 会话目录",
   };
 
   function formatBytes(bytes) {

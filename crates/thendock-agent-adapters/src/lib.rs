@@ -12,8 +12,9 @@ mod restore;
 mod status;
 
 pub use adapters::{
-    ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, LocalAdapterConfig,
-    AGENT_EXPORT_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV,
+    AntigravityAdapter, ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter,
+    LocalAdapterConfig, OpenCodeAdapter, AGENT_EXPORT_ENV, ANTIGRAVITY_DIR_ENV,
+    CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV, OPENCODE_DIR_ENV,
 };
 pub use model::{
     AgentMessage, AgentMessageRole, AgentSession, AgentSource, EvidenceOrigin, FileOperation,
@@ -27,7 +28,7 @@ pub use open::{
 pub use opener::{
     AgentSessionCommandLauncher, AgentSessionLaunchCommand, AgentSessionTerminalMode,
     SupportedAgentSessionOpener, SystemAgentSessionCommandLauncher, CLAUDE_EXECUTABLE_ENV,
-    CODEX_EXECUTABLE_ENV,
+    CODEX_EXECUTABLE_ENV, OPENCODE_EXECUTABLE_ENV,
 };
 pub use query::{
     AgentContentMatch, AgentQueryResult, AgentQueryService, AgentSearchHit, AgentSearchQuery,
