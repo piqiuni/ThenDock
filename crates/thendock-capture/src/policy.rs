@@ -9,6 +9,119 @@ pub const DEFAULT_ACTIVE_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_CHANGE_POLL_INTERVAL_SECS: u64 = 5;
 /// Default longest edge of a stored thumbnail.
 pub const DEFAULT_THUMBNAIL_MAX_EDGE: u32 = 320;
+/// Default JPEG quality for adaptive main frames.
+pub const DEFAULT_JPEG_QUALITY: u8 = 78;
+/// Default JPEG quality for adaptive thumbnails.
+pub const DEFAULT_THUMBNAIL_JPEG_QUALITY: u8 = 70;
+/// Default minimum JPEG quality used during adaptive step-down.
+pub const DEFAULT_MIN_JPEG_QUALITY: u8 = 55;
+/// Default target byte budget for adaptive main frames.
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 350_000;
+/// Default target byte budget for adaptive thumbnails.
+pub const DEFAULT_MAX_THUMBNAIL_BYTES: usize = 25_000;
+/// Default maximum dHash Hamming distance treated as a near-duplicate frame.
+pub const DEFAULT_PERCEPTUAL_DEDUP_MAX_DISTANCE: u32 = 2;
+
+/// Stored image format selected by `CompressionPolicy`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureImageFormat {
+    #[default]
+    Png,
+    AdaptiveJpeg,
+}
+
+/// Adaptive compression and perceptual deduplication settings.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CompressionPolicy {
+    pub enabled: bool,
+    pub format: CaptureImageFormat,
+    pub jpeg_quality: u8,
+    pub thumbnail_jpeg_quality: u8,
+    pub min_jpeg_quality: u8,
+    pub max_frame_bytes: Option<usize>,
+    pub max_thumbnail_bytes: Option<usize>,
+    pub perceptual_dedup_max_distance: u32,
+}
+
+impl Default for CompressionPolicy {
+    fn default() -> Self {
+        Self::lossless()
+    }
+}
+
+impl CompressionPolicy {
+    /// Lossless PNG with exact content-hash deduplication only.
+    pub fn lossless() -> Self {
+        Self {
+            enabled: false,
+            format: CaptureImageFormat::Png,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            thumbnail_jpeg_quality: DEFAULT_THUMBNAIL_JPEG_QUALITY,
+            min_jpeg_quality: DEFAULT_MIN_JPEG_QUALITY,
+            max_frame_bytes: None,
+            max_thumbnail_bytes: None,
+            perceptual_dedup_max_distance: 0,
+        }
+    }
+
+    /// Adaptive JPEG compression with bounded dHash near-duplicate suppression.
+    pub fn adaptive() -> Self {
+        Self {
+            enabled: true,
+            format: CaptureImageFormat::AdaptiveJpeg,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            thumbnail_jpeg_quality: DEFAULT_THUMBNAIL_JPEG_QUALITY,
+            min_jpeg_quality: DEFAULT_MIN_JPEG_QUALITY,
+            max_frame_bytes: Some(DEFAULT_MAX_FRAME_BYTES),
+            max_thumbnail_bytes: Some(DEFAULT_MAX_THUMBNAIL_BYTES),
+            perceptual_dedup_max_distance: DEFAULT_PERCEPTUAL_DEDUP_MAX_DISTANCE,
+        }
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        for (name, quality) in [
+            ("jpeg_quality", self.jpeg_quality),
+            ("thumbnail_jpeg_quality", self.thumbnail_jpeg_quality),
+            ("min_jpeg_quality", self.min_jpeg_quality),
+        ] {
+            if !(1..=100).contains(&quality) {
+                return Err(CoreError::InvalidInput(format!(
+                    "{name} must be between 1 and 100"
+                )));
+            }
+        }
+        if self.enabled && self.format == CaptureImageFormat::AdaptiveJpeg {
+            if self.min_jpeg_quality > self.jpeg_quality {
+                return Err(CoreError::InvalidInput(
+                    "min_jpeg_quality must not exceed jpeg_quality".into(),
+                ));
+            }
+            if self.min_jpeg_quality > self.thumbnail_jpeg_quality {
+                return Err(CoreError::InvalidInput(
+                    "min_jpeg_quality must not exceed thumbnail_jpeg_quality".into(),
+                ));
+            }
+        }
+        if self.perceptual_dedup_max_distance > 64 {
+            return Err(CoreError::InvalidInput(
+                "perceptual_dedup_max_distance must be between 0 and 64".into(),
+            ));
+        }
+        if self.max_frame_bytes == Some(0) {
+            return Err(CoreError::InvalidInput(
+                "max_frame_bytes must be greater than zero".into(),
+            ));
+        }
+        if self.max_thumbnail_bytes == Some(0) {
+            return Err(CoreError::InvalidInput(
+                "max_thumbnail_bytes must be greater than zero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Per-display scheduling mode.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,6 +184,7 @@ pub struct CapturePolicy {
     pub active_interval_secs: u64,
     pub change_poll_interval_secs: u64,
     pub thumbnail_max_edge: u32,
+    pub compression: CompressionPolicy,
     pub displays: BTreeMap<String, DisplayPolicy>,
 }
 
@@ -80,12 +194,21 @@ impl Default for CapturePolicy {
             active_interval_secs: DEFAULT_ACTIVE_INTERVAL_SECS,
             change_poll_interval_secs: DEFAULT_CHANGE_POLL_INTERVAL_SECS,
             thumbnail_max_edge: DEFAULT_THUMBNAIL_MAX_EDGE,
+            compression: CompressionPolicy::lossless(),
             displays: BTreeMap::new(),
         }
     }
 }
 
 impl CapturePolicy {
+    /// Production capture policy with adaptive JPEG compression and perceptual dedup.
+    pub fn production() -> Self {
+        Self {
+            compression: CompressionPolicy::adaptive(),
+            ..Self::default()
+        }
+    }
+
     pub fn validate(&self) -> CoreResult<()> {
         if self.active_interval_secs == 0 {
             return Err(CoreError::InvalidInput(
@@ -102,6 +225,7 @@ impl CapturePolicy {
                 "thumbnail_max_edge must be greater than zero".into(),
             ));
         }
+        self.compression.validate()?;
         for (display_id, policy) in &self.displays {
             if let DisplayCadence::Interval { seconds } = policy.cadence {
                 if seconds == 0 {

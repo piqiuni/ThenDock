@@ -19,7 +19,7 @@ use thendock_privacy::{
     EncryptedBlobStore, EncryptedRecordingConsentStore, ExclusionPolicy, LifecycleService,
     RecordingController, WindowContext,
 };
-use thendock_resource::ModuleStateSource;
+use thendock_resource::{ModuleStateSource, ResourceModule, ResourcePolicy};
 
 use crate::capture;
 use crate::config::AppConfig;
@@ -31,6 +31,7 @@ use crate::scheduler::{
     RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks, SchedulerActivity,
     SchedulerCapture, SchedulerRetention,
 };
+use crate::storage_budget::StorageBudgetMonitor;
 
 const MAX_RELATED_OBSERVATIONS: usize = 8;
 const RELATED_OBSERVATION_TTL_SECS: i64 = 60;
@@ -491,6 +492,12 @@ impl SchedulerCapture for RuntimeCaptureTask {
             .map_err(|error| error.to_string())
     }
 
+    fn set_compression_enabled(&mut self, enabled: bool) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_compression_enabled(enabled);
+        }
+    }
+
     fn purge_expired(&mut self, now: Timestamp, retention: RetentionPolicy) -> Result<(), String> {
         let engine = self
             .engine
@@ -518,6 +525,7 @@ pub(crate) struct RuntimeCaptureContextProvider {
     inventory: Arc<SharedActivityState>,
     clock: Arc<dyn Clock>,
     idle_threshold: ChronoDuration,
+    storage_budget: Arc<StorageBudgetMonitor>,
 }
 
 impl RuntimeCaptureContextProvider {
@@ -525,19 +533,25 @@ impl RuntimeCaptureContextProvider {
         inventory: Arc<SharedActivityState>,
         clock: Arc<dyn Clock>,
         idle_threshold: ChronoDuration,
+        storage_budget: Arc<StorageBudgetMonitor>,
     ) -> Self {
         Self {
             inventory,
             clock,
             idle_threshold,
+            storage_budget,
         }
     }
 }
 
 impl CaptureContextProvider for RuntimeCaptureContextProvider {
     fn context(&self, recording_state: RecordingState) -> Result<CaptureContext, String> {
-        self.inventory
-            .capture_context(recording_state, self.idle_threshold, self.clock.now())
+        let now = self.clock.now();
+        let mut context =
+            self.inventory
+                .capture_context(recording_state, self.idle_threshold, now)?;
+        context.budget_exhausted = self.storage_budget.sample(now).budget_exhausted;
+        Ok(context)
     }
 }
 
@@ -545,6 +559,7 @@ pub(crate) struct StoreLifecycleRetention {
     store: Arc<EncryptedSqliteContextStore>,
     blobs: Arc<EncryptedBlobStore>,
     lifecycle: Arc<LifecycleService>,
+    storage_budget: Option<Arc<StorageBudgetMonitor>>,
 }
 
 impl StoreLifecycleRetention {
@@ -557,7 +572,13 @@ impl StoreLifecycleRetention {
             store,
             blobs,
             lifecycle,
+            storage_budget: None,
         }
+    }
+
+    pub(crate) fn with_storage_budget(mut self, storage_budget: Arc<StorageBudgetMonitor>) -> Self {
+        self.storage_budget = Some(storage_budget);
+        self
     }
 }
 
@@ -732,6 +753,10 @@ pub(crate) fn build_production_scheduler(
             Err("Windows activity provider is unavailable on this platform".to_owned())
         }
     });
+    let storage_budget = Arc::new(StorageBudgetMonitor::new(
+        &config.data_dir,
+        &ResourcePolicy::balanced().budgets,
+    ));
     let capture_device_id = config.device_id.clone();
     let capture_clock = clock.clone();
     let capture_store = store.clone();
@@ -739,8 +764,12 @@ pub(crate) fn build_production_scheduler(
     let capture_recording = recording.clone();
     let capture_policy = policy;
     let capture_ocr = ocr.clone();
+    let capture_modules = modules.clone();
     let capture_factory: CaptureFactory = Arc::new(move || {
-        let engine = capture::build_capture_engine(
+        let compression_enabled = capture_modules
+            .availability(ResourceModule::Compression)
+            .allowed;
+        let mut engine = capture::build_capture_engine(
             capture_device_id.clone(),
             capture_clock.clone(),
             capture_store.clone(),
@@ -750,6 +779,7 @@ pub(crate) fn build_production_scheduler(
             capture_ocr.clone(),
         )
         .map_err(|error| error.to_string())?;
+        engine.set_compression_enabled(compression_enabled);
         Ok(
             Box::new(RuntimeCaptureTask::new(engine, capture_ocr.clone()))
                 as Box<dyn SchedulerCapture>,
@@ -759,8 +789,11 @@ pub(crate) fn build_production_scheduler(
         inventory,
         clock.clone(),
         idle_threshold,
+        storage_budget.clone(),
     ));
-    let retention = Arc::new(StoreLifecycleRetention::new(store, blobs, lifecycle));
+    let retention = Arc::new(
+        StoreLifecycleRetention::new(store, blobs, lifecycle).with_storage_budget(storage_budget),
+    );
     let consent_source: Arc<dyn ConsentSource> = consent_store;
     let module_source: Arc<dyn ModuleStateSource> = modules;
     let ocr_for_modules = ocr;
@@ -790,8 +823,13 @@ impl SchedulerRetention for StoreLifecycleRetention {
     }
 
     fn purge(&self, now: Timestamp) -> Result<DeleteReport, String> {
-        purge_expired_and_reconcile_blobs(&self.store, &self.blobs, &self.lifecycle, now)
-            .map_err(|error| error.to_string())
+        let result =
+            purge_expired_and_reconcile_blobs(&self.store, &self.blobs, &self.lifecycle, now)
+                .map_err(|error| error.to_string());
+        if let Some(budget) = &self.storage_budget {
+            budget.invalidate();
+        }
+        result
     }
 }
 

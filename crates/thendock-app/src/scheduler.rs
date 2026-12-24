@@ -217,6 +217,7 @@ pub trait SchedulerActivity: Send {
 pub trait SchedulerCapture: Send {
     fn start(&mut self) -> Result<(), String>;
     fn tick(&mut self, context: &CaptureContext) -> Result<CaptureOutcome, String>;
+    fn set_compression_enabled(&mut self, _enabled: bool) {}
     fn purge_expired(
         &mut self,
         _now: Timestamp,
@@ -487,6 +488,7 @@ struct LiveTasks {
     next_activity_attempt: Option<Timestamp>,
     next_pause_sync: Option<Timestamp>,
     capture: Option<Box<dyn SchedulerCapture>>,
+    capture_compression_enabled: Option<bool>,
     next_capture_attempt: Option<Timestamp>,
     next_capture: Option<Timestamp>,
     next_retention: Option<Timestamp>,
@@ -501,6 +503,7 @@ impl LiveTasks {
             next_activity_attempt: Some(now),
             next_pause_sync: None,
             capture: None,
+            capture_compression_enabled: None,
             next_capture_attempt: Some(now),
             next_capture: (capture_state == RecordingState::Active).then_some(now),
             next_retention: Some(now),
@@ -604,6 +607,11 @@ fn run_worker(
         }
         let activity_enabled = module_enabled(module_state.as_ref(), ResourceModule::Activity);
         let capture_enabled = module_enabled(module_state.as_ref(), ResourceModule::ScreenCapture);
+        let compression_enabled =
+            module_enabled(module_state.as_ref(), ResourceModule::Compression);
+        let interval_multiplier = module_state
+            .as_ref()
+            .map_or(1.0, ModuleStateSnapshot::capture_interval_multiplier);
         sync_module_switches(&context, &mut live, activity_enabled, capture_enabled, now);
         check_activity_health(&context, &mut live, now);
         ensure_activity(
@@ -620,6 +628,7 @@ fn run_worker(
             consent_granted && capture_enabled,
             now,
         );
+        sync_capture_compression(&mut live, compression_enabled);
         sync_activity_pause(&context, &mut live, last_state, now);
         run_retention_if_due(&context, &mut live, now);
         if controller_ok {
@@ -628,6 +637,7 @@ fn run_worker(
                 &mut live,
                 last_state,
                 consent_granted && capture_enabled,
+                interval_multiplier,
                 now,
             );
         } else {
@@ -701,6 +711,7 @@ fn sync_module_switches(
                 live.capture = Some(capture);
             } else {
                 update_capture_status(context, capture.as_ref());
+                live.capture_compression_enabled = None;
                 live.next_capture_attempt = Some(now);
                 live.next_capture = None;
                 live.capture_state = RecordingState::Paused;
@@ -708,6 +719,15 @@ fn sync_module_switches(
         }
         let mut status = lock_status(&context.status);
         status.capture.live = live.capture.is_some();
+    }
+}
+
+fn sync_capture_compression(live: &mut LiveTasks, compression_enabled: bool) {
+    if let Some(capture) = live.capture.as_mut() {
+        if live.capture_compression_enabled != Some(compression_enabled) {
+            capture.set_compression_enabled(compression_enabled);
+            live.capture_compression_enabled = Some(compression_enabled);
+        }
     }
 }
 
@@ -796,6 +816,7 @@ fn sync_capture_consent(
             );
         }
         update_capture_status(context, capture.as_ref());
+        live.capture_compression_enabled = None;
     }
     if let Some(mut activity) = live.activity.take() {
         if let Err(error) = activity.stop() {
@@ -926,6 +947,7 @@ fn ensure_capture(
             }
             update_capture_status(context, capture.as_ref());
             live.capture = Some(capture);
+            live.capture_compression_enabled = None;
             live.next_capture_attempt = None;
             live.next_capture = (recording_state == RecordingState::Active).then_some(now);
             let mut status = lock_status(&context.status);
@@ -1034,6 +1056,7 @@ fn run_capture_if_due(
     live: &mut LiveTasks,
     recording_state: RecordingState,
     module_enabled: bool,
+    interval_multiplier: f64,
     now: Timestamp,
 ) {
     if !module_enabled {
@@ -1063,10 +1086,22 @@ fn run_capture_if_due(
         return;
     }
     tick_capture(context, live, recording_state, now);
-    live.next_capture = Some(add_interval(
-        context.clock.now(),
-        context.config.capture_tick_interval,
-    ));
+    let scaled_interval = scale_duration(context.config.capture_tick_interval, interval_multiplier);
+    live.next_capture = Some(add_interval(context.clock.now(), scaled_interval));
+}
+
+fn scale_duration(base: Duration, multiplier: f64) -> Duration {
+    let factor = if multiplier.is_finite() {
+        multiplier.clamp(0.1, 60.0)
+    } else {
+        1.0
+    };
+    let nanos = (base.as_secs_f64() * factor * 1_000_000_000.0).round();
+    if !nanos.is_finite() || nanos < 1_000_000.0 {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_nanos(nanos.min(u64::MAX as f64) as u64)
+    }
 }
 
 fn tick_capture(

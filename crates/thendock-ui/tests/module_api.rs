@@ -67,6 +67,7 @@ impl ProviderState {
             dependency_blocked_modules,
             triggers: self.triggers.clone(),
             fail_closed: self.fail_closed,
+            capture_interval_scale_millis: 0,
         }
     }
 }

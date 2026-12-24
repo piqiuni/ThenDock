@@ -148,7 +148,7 @@ pub fn build_capture_engine(
             Arc::new(thendock_capture::WindowsScreenSource::new());
         CaptureEngine::new(
             device_id,
-            CapturePolicy::default(),
+            CapturePolicy::production(),
             clock,
             source,
             privacy_gate,
