@@ -10,7 +10,7 @@ use thendock_agent_adapters::{
 use thendock_core::{AgentGrant, Observation, RestoreConfirmation, RestoreItemResult, RestorePlan};
 use thendock_mcp::{RestoreBackend, ServiceError, ServiceResult};
 use thendock_resource::{ModuleStateSource, ResourceModule};
-use thendock_restore::{BrowserAdapter, RestoreEngine, VSCodeAdapter};
+use thendock_restore::{BrowserAdapter, DisplayTopology, RestoreEngine, VSCodeAdapter};
 use thendock_terminal_office::{
     ExcelAdapter, PowerPointAdapter, PowerShellAdapter, WindowsTerminalAdapter, WordAdapter,
 };
@@ -39,6 +39,22 @@ pub struct AdapterAssembly {
     module_source: Arc<dyn ModuleStateSource>,
 }
 
+struct WindowsDisplayTopology;
+
+impl DisplayTopology for WindowsDisplayTopology {
+    fn current_displays(&self) -> thendock_core::CoreResult<Vec<thendock_core::DisplayInfo>> {
+        #[cfg(windows)]
+        {
+            use thendock_capture::ScreenSource;
+            thendock_capture::WindowsScreenSource::new().enumerate_displays()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Vec::new())
+        }
+    }
+}
+
 pub struct RuntimeRestoreBackend {
     engine: RestoreEngine,
     module_source: Arc<dyn ModuleStateSource>,
@@ -48,8 +64,12 @@ impl RuntimeRestoreBackend {
     fn new(
         adapters: Vec<Arc<dyn thendock_core::RestoreAdapter>>,
         module_source: Arc<dyn ModuleStateSource>,
+        display_topology: Option<Arc<dyn DisplayTopology>>,
     ) -> Self {
-        let engine = RestoreEngine::new(adapters).with_authorizer(|_, _, _, _| Ok(true));
+        let mut engine = RestoreEngine::new(adapters).with_authorizer(|_, _, _, _| Ok(true));
+        if let Some(topology) = display_topology {
+            engine = engine.with_display_topology(topology);
+        }
         Self {
             engine,
             module_source,
@@ -179,9 +199,10 @@ fn assemble_with_agent_components_and_modules(
     let agent_restore = Arc::new(AgentSessionRestoreAdapter::for_restore_engine_with_gate(
         gate,
     ));
+    let display_topology: Arc<dyn DisplayTopology> = Arc::new(WindowsDisplayTopology);
     let adapters: Vec<Arc<dyn thendock_core::RestoreAdapter>> = vec![
-        Arc::new(BrowserAdapter::chrome_system()),
-        Arc::new(BrowserAdapter::edge_system()),
+        Arc::new(BrowserAdapter::chrome_system().with_display_topology(display_topology.clone())),
+        Arc::new(BrowserAdapter::edge_system().with_display_topology(display_topology.clone())),
         Arc::new(VSCodeAdapter::system()),
         Arc::new(PowerShellAdapter::system()),
         Arc::new(WindowsTerminalAdapter::system()),
@@ -194,7 +215,11 @@ fn assemble_with_agent_components_and_modules(
         .iter()
         .map(|adapter| adapter.adapter_id().to_owned())
         .collect::<Vec<_>>();
-    let restore = Arc::new(RuntimeRestoreBackend::new(adapters, module_source.clone()));
+    let restore = Arc::new(RuntimeRestoreBackend::new(
+        adapters,
+        module_source.clone(),
+        Some(display_topology),
+    ));
     let agent_sources = registry
         .lock()
         .expect("agent registry lock poisoned")
@@ -429,5 +454,65 @@ mod tests {
             .unwrap();
         assert_eq!(results[0].status, RestoreStatus::Failed);
         assert!(launcher.commands.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mixed_dpi_three_display_topology_fits_migrated_and_unplugged_windows() {
+        use thendock_core::{DisplayInfo, WindowBounds};
+        use thendock_restore::{bounds_visible_on_any_display, fit_bounds_to_displays};
+
+        let displays = vec![
+            DisplayInfo {
+                id: "primary-175".into(),
+                bounds: Some(WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 3840,
+                    height: 2160,
+                }),
+                scale_factor: Some(1.75),
+                primary: true,
+            },
+            DisplayInfo {
+                id: "portrait-100".into(),
+                bounds: Some(WindowBounds {
+                    x: 3840,
+                    y: 603,
+                    width: 1080,
+                    height: 1920,
+                }),
+                scale_factor: Some(1.0),
+                primary: false,
+            },
+            DisplayInfo {
+                id: "bottom-200".into(),
+                bounds: Some(WindowBounds {
+                    x: 749,
+                    y: 2160,
+                    width: 3072,
+                    height: 1920,
+                }),
+                scale_factor: Some(2.0),
+                primary: false,
+            },
+        ];
+        let on_portrait = WindowBounds {
+            x: 3900,
+            y: 700,
+            width: 900,
+            height: 1200,
+        };
+        let preserved =
+            fit_bounds_to_displays(on_portrait, &displays, &displays).expect("preserved");
+        assert_eq!(preserved, on_portrait);
+        assert!(bounds_visible_on_any_display(preserved, &displays));
+
+        let remaining = vec![displays[0].clone()];
+        let fallback =
+            fit_bounds_to_displays(on_portrait, &displays, &remaining).expect("unplug fallback");
+        assert!(bounds_visible_on_any_display(fallback, &remaining));
+        assert!(fallback.x >= 0 && fallback.y >= 0);
+        assert!(fallback.x + fallback.width as i32 <= 3840);
+        assert!(fallback.y + fallback.height as i32 <= 2160);
     }
 }

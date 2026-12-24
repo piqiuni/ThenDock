@@ -10,6 +10,7 @@ pub mod cli;
 pub mod config;
 mod diagnostic_browser;
 pub mod doctor;
+mod dpi;
 pub mod encrypted_store;
 pub mod grants;
 mod keyring;

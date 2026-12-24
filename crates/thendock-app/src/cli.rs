@@ -63,6 +63,7 @@ Legacy --scene, --grant-file, --audit-file and in-memory stores are not accepted
 ";
 
 pub fn run_main_entry() -> ExitCode {
+    crate::dpi::enable_per_monitor_dpi_awareness();
     let raw = std::env::args().skip(1).collect::<Vec<_>>();
     if let Some(exit_code) = handle_internal_worker_entry(&raw) {
         return exit_code;
@@ -86,6 +87,7 @@ pub fn run_main_entry() -> ExitCode {
 }
 
 pub fn run_mcp_entry() -> ExitCode {
+    crate::dpi::enable_per_monitor_dpi_awareness();
     let raw = std::env::args().skip(1).collect::<Vec<_>>();
     if let Some(exit_code) = handle_internal_worker_entry(&raw) {
         return exit_code;

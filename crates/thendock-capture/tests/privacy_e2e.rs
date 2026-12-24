@@ -1125,3 +1125,107 @@ fn independent_sentinel_reopens_encrypted_original_and_thumbnail_without_accepti
         "an all-black thumbnail must fail the public-region preservation check"
     );
 }
+
+#[test]
+fn mixed_dpi_three_display_spanning_sensitive_window_masks_every_display() {
+    let displays = [
+        DisplayInfo {
+            id: "display-primary-175".into(),
+            bounds: Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            }),
+            scale_factor: Some(1.75),
+            primary: true,
+        },
+        DisplayInfo {
+            id: "display-portrait-100".into(),
+            bounds: Some(WindowBounds {
+                x: 3840,
+                y: 603,
+                width: 1080,
+                height: 1920,
+            }),
+            scale_factor: Some(1.0),
+            primary: false,
+        },
+        DisplayInfo {
+            id: "display-bottom-200".into(),
+            bounds: Some(WindowBounds {
+                x: 749,
+                y: 2160,
+                width: 3072,
+                height: 1920,
+            }),
+            scale_factor: Some(2.0),
+            primary: false,
+        },
+    ];
+    let gate = PrivacyPolicyGate::new(ExclusionPolicy::with_defaults());
+    let spanning = WindowSnapshot {
+        app: "KeePassXC".into(),
+        title: Some("Synthetic vault".into()),
+        stable_id: Some("exe:c:/synthetic/keepassxc.exe".into()),
+        pid: Some(77),
+        focused: true,
+        minimized: false,
+        visible: true,
+        bounds: Some(WindowBounds {
+            x: 3600,
+            y: 1960,
+            width: 600,
+            height: 400,
+        }),
+        virtual_desktop: None,
+        restore: None,
+    };
+
+    assert_eq!(
+        gate.evaluate(&displays[0], std::slice::from_ref(&spanning)),
+        DisplayPrivacy::Mask(vec![MaskRegion::new(3600, 1960, 240, 200)])
+    );
+    assert_eq!(
+        gate.evaluate(&displays[1], std::slice::from_ref(&spanning)),
+        DisplayPrivacy::Mask(vec![MaskRegion::new(0, 1357, 360, 400)])
+    );
+    assert_eq!(
+        gate.evaluate(&displays[2], std::slice::from_ref(&spanning)),
+        DisplayPrivacy::Mask(vec![MaskRegion::new(2851, 0, 221, 200)])
+    );
+
+    // Verify relative mask coordinates stay inside a synthetic scaled-down
+    // portrait boundary without sentinel leakage.
+    let small_display = DisplayInfo {
+        id: "portrait-small".into(),
+        bounds: Some(WindowBounds {
+            x: 100,
+            y: 50,
+            width: 40,
+            height: 80,
+        }),
+        scale_factor: Some(1.0),
+        primary: false,
+    };
+    let small_window = WindowSnapshot {
+        bounds: Some(WindowBounds {
+            x: 90,
+            y: 70,
+            width: 30,
+            height: 20,
+        }),
+        ..spanning
+    };
+    let region = MaskRegion::new(0, 20, 20, 20);
+    assert_eq!(
+        gate.evaluate(&small_display, &[small_window]),
+        DisplayPrivacy::Mask(vec![region])
+    );
+    let mut frame = frame_with_sentinel(40, 80, region);
+    frame.apply_mask(&[region]).expect("mask clipped region");
+    assert_no_sentinel(&frame.rgba);
+    assert_eq!(pixel_at(&frame.rgba, 40, 0, 0), BACKGROUND);
+    assert_eq!(pixel_at(&frame.rgba, 40, 19, 39), MASK);
+    assert_eq!(pixel_at(&frame.rgba, 40, 20, 20), BACKGROUND);
+}

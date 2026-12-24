@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, SRCCOPY,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 use crate::frame::RawFrame;
 use crate::traits::{DisplaySession, ScreenSource};
@@ -128,10 +129,21 @@ unsafe extern "system" fn enum_monitor(
     displays.push(DisplayInfo {
         id,
         bounds: Some(bounds),
-        scale_factor: None,
+        scale_factor: monitor_scale_factor(monitor),
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
     });
     true.into()
+}
+
+fn scale_factor_from_dpi(dpi_x: u32) -> Option<f64> {
+    (dpi_x > 0).then(|| f64::from(dpi_x) / 96.0)
+}
+
+unsafe fn monitor_scale_factor(monitor: HMONITOR) -> Option<f64> {
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).ok()?;
+    scale_factor_from_dpi(dpi_x)
 }
 
 fn bounds_from_rect(rect: RECT) -> WindowBounds {
@@ -285,12 +297,68 @@ fn convert_bgra_to_rgba(pixels: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::convert_bgra_to_rgba;
+    use super::{convert_bgra_to_rgba, scale_factor_from_dpi};
 
     #[test]
     fn bgra_pixels_convert_to_opaque_rgba() {
         let mut pixels = [10, 20, 30, 0, 40, 50, 60, 7];
         convert_bgra_to_rgba(&mut pixels);
         assert_eq!(pixels, [30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn scale_factor_maps_standard_windows_dpi_values() {
+        assert_eq!(scale_factor_from_dpi(0), None);
+        assert_eq!(scale_factor_from_dpi(96), Some(1.0));
+        assert_eq!(scale_factor_from_dpi(120), Some(1.25));
+        assert_eq!(scale_factor_from_dpi(144), Some(1.5));
+        assert_eq!(scale_factor_from_dpi(168), Some(1.75));
+        assert_eq!(scale_factor_from_dpi(192), Some(2.0));
+    }
+
+    /// Manual metadata-only hardware check: enables PMv2 and verifies every
+    /// active monitor's captured frame dimensions match its physical bounds.
+    /// Does not persist or print any pixel data.
+    #[test]
+    #[ignore = "requires live Windows desktop monitors"]
+    fn live_displays_report_dpi_and_capture_matching_dimensions() {
+        use crate::traits::ScreenSource;
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let source = super::WindowsScreenSource::new();
+        let displays = source.enumerate_displays().expect("enumerate displays");
+        assert!(!displays.is_empty());
+        for display in &displays {
+            let bounds = display.bounds.expect("display bounds");
+            let scale = display.scale_factor.expect("display scale factor");
+            assert!(scale.is_finite() && scale > 0.0);
+            let mut session = source.open_display(&display.id).expect("open display");
+            let frame = session.capture().expect("capture display dimensions");
+            assert_eq!(
+                frame.width, bounds.width,
+                "width mismatch on {}",
+                display.id
+            );
+            assert_eq!(
+                frame.height, bounds.height,
+                "height mismatch on {}",
+                display.id
+            );
+            println!(
+                "{} bounds=({},{} {}x{}) scale={scale:.2} primary={} frame={}x{}",
+                display.id,
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                display.primary,
+                frame.width,
+                frame.height
+            );
+        }
     }
 }
