@@ -86,6 +86,9 @@
           <p id="timeline-summary">正在载入合成记录</p>
         </div>
         <div class="timeline-head-actions">
+          <button id="open-summary-panel" class="text-button" type="button" aria-controls="summary-panel" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>时长统计
+          </button>
           <button id="open-ask-panel" class="text-button" type="button" aria-controls="ask-panel" aria-expanded="false">
             <svg class="icon" aria-hidden="true"><use href="#i-bot"></use></svg>AI 问答
           </button>
@@ -339,6 +342,36 @@
     </div>
   </section>
 
+  <div id="summary-scrim" class="restore-scrim" hidden></div>
+  <aside id="summary-panel" class="restore-panel summary-panel" role="dialog" aria-modal="true" aria-labelledby="summary-title" aria-busy="false" hidden>
+    <header class="restore-head">
+      <div>
+        <h2 id="summary-title">活动时长统计</h2>
+        <p id="summary-window">汇总授权范围内的前景有效时长与缺口</p>
+      </div>
+      <div class="modules-header-actions">
+        <button id="summary-refresh" class="icon-button" type="button" title="刷新统计" aria-label="刷新统计"><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg></button>
+        <button id="summary-close" class="icon-button" type="button" title="关闭统计" aria-label="关闭统计"><svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg></button>
+      </div>
+    </header>
+    <div class="restore-body summary-body">
+      <div class="segmented" role="group" aria-label="统计范围">
+        <button type="button" data-summary-range="day" aria-pressed="true">当前筛选日期</button>
+        <button type="button" data-summary-range="7d" aria-pressed="false">最近 7 天</button>
+      </div>
+      <div id="summary-status" class="restore-alert" role="status" aria-live="polite" hidden></div>
+      <div class="summary-kpis">
+        <div class="summary-kpi"><span>有效活动时长</span><strong id="summary-kpi-active">0s</strong></div>
+        <div class="summary-kpi"><span>缺口总时长</span><strong id="summary-kpi-gap">0s</strong></div>
+        <div class="summary-kpi"><span>未观测时长</span><strong id="summary-kpi-unobserved">0s</strong></div>
+      </div>
+      <section class="ask-section"><h3>按应用分布</h3><div id="summary-by-app" class="summary-list"></div></section>
+      <section class="ask-section"><h3>按项目分布</h3><div id="summary-by-project" class="summary-list"></div></section>
+      <section class="ask-section"><h3>按日分布</h3><div id="summary-by-day" class="settings-list"></div></section>
+      <section class="ask-section"><h3>缺口原因分布</h3><div id="summary-by-gap" class="summary-list"></div></section>
+    </div>
+  </aside>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/app.js" defer></script>
   <script src="/shell-bridge.js" defer></script>
@@ -346,5 +379,6 @@
   <script src="/restore-panel.js" defer></script>
   <script src="/ask-panel.js" defer></script>
   <script src="/settings-panel.js" defer></script>
+  <script src="/summary-panel.js" defer></script>
 </body>
 </html>

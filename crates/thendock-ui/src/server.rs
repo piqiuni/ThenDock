@@ -32,6 +32,7 @@ use crate::{
     assets::{
         APP_JS, ASK_PANEL_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML,
         QUICK_SEARCH_JS, RESTORE_PANEL_JS, SETTINGS_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
+        SUMMARY_PANEL_JS,
     },
     demo::{MemoryBlobStore, MemoryContextStore},
     lifecycle::{ThemePreference, TrayStatus, UiLifecycle},
@@ -834,6 +835,10 @@ async fn settings_panel_js() -> Response {
     asset_response(SETTINGS_PANEL_JS, "text/javascript; charset=utf-8")
 }
 
+async fn summary_panel_js() -> Response {
+    asset_response(SUMMARY_PANEL_JS, "text/javascript; charset=utf-8")
+}
+
 async fn styles_css() -> Response {
     asset_response(STYLES_CSS, "text/css; charset=utf-8")
 }
@@ -1271,6 +1276,7 @@ fn build_router(
         .route("/quick-search.css", get(quick_search_css))
         .route("/restore-panel.js", get(restore_panel_js))
         .route("/settings-panel.js", get(settings_panel_js))
+        .route("/summary-panel.js", get(summary_panel_js))
         .route("/styles.css", get(styles_css));
     let protected = Router::new()
         .route("/healthz", get(health))
@@ -1292,6 +1298,7 @@ fn build_router(
         .merge(crate::restore::router())
         .merge(crate::modules::router())
         .merge(crate::management::router())
+        .merge(crate::activity_summary::router())
         .route_layer(middleware::from_fn(require_ui_session))
         .layer(Extension(Arc::new(SessionGate::new(
             session_secret,
