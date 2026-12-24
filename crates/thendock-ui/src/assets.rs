@@ -9,3 +9,4 @@ pub const RESTORE_PANEL_JS: &str = include_str!("../web/restore-panel.js");
 pub const SETTINGS_PANEL_JS: &str = include_str!("../web/settings-panel.js");
 pub const SHELL_BRIDGE_JS: &str = include_str!("../web/shell-bridge.js");
 pub const STYLES_CSS: &str = include_str!("../web/styles.css");
+pub const SUMMARY_PANEL_JS: &str = include_str!("../web/summary-panel.js");

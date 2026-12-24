@@ -4,6 +4,7 @@
 //! [`thendock_core::ContextStore`] and [`thendock_core::BlobStore`] contracts,
 //! so the same query and authorization behavior can be shared with the CLI.
 
+pub mod activity_summary;
 mod assets;
 pub mod demo;
 pub mod hotkey;
@@ -18,9 +19,14 @@ pub mod settings;
 pub mod shell;
 pub mod timeline;
 
+pub use activity_summary::{
+    summarize_activity, ActivityDaySummary, ActivityDurationBucket, ActivityGapSummary,
+    ActivitySummaryRequest, ActivitySummaryResult,
+};
 pub use assets::{
     APP_JS, ASK_PANEL_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML,
     QUICK_SEARCH_JS, RESTORE_PANEL_JS, SETTINGS_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
+    SUMMARY_PANEL_JS,
 };
 pub use demo::{MemoryBlobStore, MemoryContextStore};
 pub use hotkey::{
