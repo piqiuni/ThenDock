@@ -1,13 +1,18 @@
 use std::collections::BTreeMap;
 use std::env;
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use thendock_agent_adapters::{
-    AgentSessionOpener, AgentSessionRestoreAdapter, AgentSourceRegistry, ChatGptWebAdapter,
-    ClaudeCodeAdapter, CodexAdapter, CursorAdapter, SessionOpenGate, SupportedAgentSessionOpener,
-    AGENT_EXPORT_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV,
+    AgentSessionOpener, AgentSessionRestoreAdapter, AgentSource, AgentSourceRegistry,
+    ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, SessionOpenGate,
+    SupportedAgentSessionOpener, AGENT_EXPORT_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV,
+    CURSOR_STORAGE_ENV,
 };
-use thendock_core::{AgentGrant, Observation, RestoreConfirmation, RestoreItemResult, RestorePlan};
+use thendock_core::{
+    AgentGrant, CoreError, CoreResult, Observation, RestoreConfirmation, RestoreItemResult,
+    RestorePlan,
+};
 use thendock_mcp::{RestoreBackend, ServiceError, ServiceResult};
 use thendock_resource::{ModuleStateSource, ResourceModule};
 use thendock_restore::{BrowserAdapter, DisplayTopology, RestoreEngine, VSCodeAdapter};
@@ -36,7 +41,8 @@ pub struct AdapterAssembly {
     agent_registry: Arc<Mutex<AgentSourceRegistry>>,
     pub agent_restore: Arc<AgentSessionRestoreAdapter>,
     pub agent_sources: Vec<String>,
-    pub agent_configuration: BTreeMap<String, bool>,
+    agent_configuration: RwLock<BTreeMap<String, bool>>,
+    env_agent_configuration: BTreeMap<String, bool>,
     module_source: Arc<dyn ModuleStateSource>,
 }
 
@@ -160,6 +166,61 @@ impl AdapterAssembly {
             ServiceError::Unavailable("agent adapter registry lock is poisoned".to_owned())
         })
     }
+
+    pub fn agent_configuration_snapshot(&self) -> BTreeMap<String, bool> {
+        self.agent_configuration
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn is_agent_managed_by_env(&self, source: &str) -> bool {
+        self.env_agent_configuration
+            .get(source)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn configure_agent_source(
+        &self,
+        source: AgentSource,
+        path: Option<&Path>,
+        enabled: bool,
+    ) -> CoreResult<()> {
+        let active_path = path.filter(|_| enabled);
+        {
+            let mut registry = self.agent_registry.lock().map_err(|_| {
+                CoreError::Unavailable("agent adapter registry lock is poisoned".to_owned())
+            })?;
+            match source {
+                AgentSource::ChatGptWeb => match active_path {
+                    Some(path) => registry.register(ChatGptWebAdapter::new(path)),
+                    None => registry.register(ChatGptWebAdapter::unconfigured()),
+                },
+                AgentSource::ClaudeCode => match active_path {
+                    Some(path) => registry.register(ClaudeCodeAdapter::new(path)),
+                    None => registry.register(ClaudeCodeAdapter::unconfigured()),
+                },
+                AgentSource::Codex => match active_path {
+                    Some(path) => registry.register(CodexAdapter::new(path)),
+                    None => registry.register(CodexAdapter::unconfigured()),
+                },
+                AgentSource::Cursor => match active_path {
+                    Some(path) => registry.register(CursorAdapter::new(path)),
+                    None => registry.register(CursorAdapter::unconfigured()),
+                },
+            }
+            registry.set_enabled(source, enabled)?;
+        }
+        if !enabled {
+            self.agent_restore.invalidate_source(source);
+        }
+        self.agent_configuration
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(source.adapter_id().to_owned(), active_path.is_some());
+        Ok(())
+    }
 }
 
 pub fn assemble(module_source: Arc<dyn ModuleStateSource>) -> AdapterAssembly {
@@ -266,7 +327,7 @@ fn assemble_with_agent_components_and_modules(
                 .unwrap_or_else(|| "unknown".to_owned())
         })
         .collect();
-    let agent_configuration = [
+    let env_agent_configuration: BTreeMap<String, bool> = [
         ("chatgpt_web", AGENT_EXPORT_ENV),
         ("claude_code", CLAUDE_PROJECTS_ENV),
         ("cursor", CURSOR_STORAGE_ENV),
@@ -286,7 +347,8 @@ fn assemble_with_agent_components_and_modules(
         agent_registry: registry,
         agent_restore,
         agent_sources,
-        agent_configuration,
+        agent_configuration: RwLock::new(env_agent_configuration.clone()),
+        env_agent_configuration,
         module_source,
     }
 }

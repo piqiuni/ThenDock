@@ -387,7 +387,11 @@ fn title_confirms_workspace(title: Option<&str>, path: &Path, workspace_file: bo
     } else {
         label
     };
-    let Some(body) = title.trim().strip_suffix(" - Visual Studio Code") else {
+    let trimmed = title.trim();
+    let Some(body) = trimmed
+        .strip_suffix(" - Visual Studio Code - Insiders")
+        .or_else(|| trimmed.strip_suffix(" - Visual Studio Code"))
+    else {
         return false;
     };
     let workspace_label = format!("{label} (Workspace)");
@@ -986,17 +990,22 @@ impl BrowserOsBackend for WindowsNativeOsBackend {
     }
 }
 
+fn is_vscode_executable_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("code.exe") || name.eq_ignore_ascii_case("code - insiders.exe")
+}
+
 impl WindowsNativeOsBackend {
     fn inspect_editor_windows(self) -> CoreResult<Vec<EditorOsWindow>> {
         let _com = ComGuard::new();
         let windows: Vec<EnumeratedWindow> = enumerate_windows()
             .into_iter()
-            .filter(|window| window.file_name == "code.exe")
+            .filter(|window| is_vscode_executable_name(&window.file_name))
             .collect();
         if windows.is_empty() {
             return Ok(Vec::new());
         }
-        let command_lines = query_command_lines(&["Code.exe"]).unwrap_or_default();
+        let command_lines =
+            query_command_lines(&["Code.exe", "Code - Insiders.exe"]).unwrap_or_default();
         let mut by_pid: HashMap<u32, usize> = HashMap::new();
         for window in &windows {
             *by_pid.entry(window.pid).or_default() += 1;
@@ -1118,7 +1127,7 @@ impl WindowsNativeOsBackend {
         }
         let executable_matches = query_process_image(live_pid).is_some_and(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("Code.exe"))
+                .is_some_and(|name| is_vscode_executable_name(&name.to_string_lossy()))
         });
         if live_pid != pid || !executable_matches {
             return Err(CoreError::NotFound(

@@ -300,6 +300,7 @@
             <div><h3 id="settings-privacy-title">隐私排除规则</h3><p>保存后立即热更新采集与活动隐私网关</p></div>
             <button id="settings-privacy-reset" class="text-button" type="button">恢复默认规则</button>
           </div>
+          <div id="settings-privacy-templates" class="settings-template-bar" aria-label="推荐隐私规则模板"></div>
           <form id="settings-privacy-form" class="settings-inline-form">
             <select id="settings-rule-kind" aria-label="规则类型">
               <option value="process">进程</option>
@@ -329,6 +330,20 @@
         <section class="settings-section" aria-labelledby="settings-displays-title">
           <div class="modules-section-head"><div><h3 id="settings-displays-title">显示器采集策略</h3><p>按屏启停采集或设置采样模式（保存后热更新）</p></div></div>
           <div id="settings-displays-list" class="settings-list"></div>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-agents-title">
+          <div class="modules-section-head"><div><h3 id="settings-agents-title">Agent 会话只读授权</h3><p>默认关闭；显式填写本地历史目录并保存后才纳入同步</p></div></div>
+          <div id="settings-agents-list" class="settings-list"></div>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-ai-title">
+          <div class="modules-section-head"><div><h3 id="settings-ai-title">按需 AI Provider</h3><p>默认关闭；仅在显式提问时调用，不会在日志或状态接口回显完整路径与参数</p></div></div>
+          <div id="settings-ai-status" class="settings-storage-meta"></div>
+          <form id="settings-ai-form" class="settings-prefs-grid">
+            <label class="settings-checkbox"><input id="settings-ai-enabled" type="checkbox">启用按需命令 AI</label>
+            <label>可执行程序路径<input id="settings-ai-program" type="text" maxlength="512" placeholder="仅启用时填写，留空关闭"></label>
+            <label>参数 JSON 数组<input id="settings-ai-args" type="text" maxlength="2048" placeholder='例如 ["--flag"]'></label>
+            <button id="settings-ai-save" class="text-button primary" type="submit">保存 AI 配置</button>
+          </form>
         </section>
         <section class="settings-section" aria-labelledby="settings-grants-title">
           <div class="modules-section-head"><div><h3 id="settings-grants-title">授权管理</h3><p>查看与吊销已授权主体</p></div></div>

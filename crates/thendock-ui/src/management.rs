@@ -138,6 +138,106 @@ impl UiDisplayPolicyUpdate {
     }
 }
 
+pub const KNOWN_AGENT_SOURCES: [&str; 4] = ["chatgpt_web", "claude_code", "codex", "cursor"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiPrivacyTemplate {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub rule_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiAgentSourceSetting {
+    pub source: String,
+    pub enabled: bool,
+    pub configured: bool,
+    pub managed_by_env: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiAgentSourceUpdate {
+    pub source: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl UiAgentSourceUpdate {
+    pub fn validate(&self) -> CoreResult<()> {
+        if !KNOWN_AGENT_SOURCES.contains(&self.source.as_str()) {
+            return Err(CoreError::InvalidInput(
+                "unknown agent source identifier".to_owned(),
+            ));
+        }
+        let cleaned = self.path.as_deref().map(str::trim).unwrap_or("");
+        if self.enabled && cleaned.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "path is required when enabling an agent source".to_owned(),
+            ));
+        }
+        if cleaned.len() > 1024 || cleaned.chars().any(char::is_control) {
+            return Err(CoreError::InvalidInput(
+                "agent source path must be 1..=1024 printable characters".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiAiProviderSetting {
+    pub enabled: bool,
+    pub source: String,
+    pub managed_by_env: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_name: Option<String>,
+    pub arg_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiAiProviderUpdate {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl UiAiProviderUpdate {
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.args.len() > 32 {
+            return Err(CoreError::InvalidInput(
+                "AI provider supports at most 32 arguments".to_owned(),
+            ));
+        }
+        if self
+            .args
+            .iter()
+            .any(|arg| arg.len() > 256 || arg.chars().any(char::is_control))
+        {
+            return Err(CoreError::InvalidInput(
+                "AI provider arguments must be printable and <= 256 chars".to_owned(),
+            ));
+        }
+        let program = self.program.as_deref().map(str::trim).unwrap_or("");
+        if self.enabled && program.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "program is required when enabling AI provider".to_owned(),
+            ));
+        }
+        if program.len() > 512 || program.chars().any(char::is_control) {
+            return Err(CoreError::InvalidInput(
+                "AI provider program must be printable and <= 512 chars".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiSettingsSnapshot {
     pub preferences: UiUserPreferences,
@@ -147,6 +247,12 @@ pub struct UiSettingsSnapshot {
     pub recent_audit: Vec<AuditEvent>,
     #[serde(default)]
     pub displays: Vec<UiDisplayCaptureSetting>,
+    #[serde(default)]
+    pub privacy_templates: Vec<UiPrivacyTemplate>,
+    #[serde(default)]
+    pub agent_sources: Vec<UiAgentSourceSetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_provider: Option<UiAiProviderSetting>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +263,7 @@ pub enum PrivacyRuleMutation {
     Toggle { id: String, enabled: bool },
     Remove { id: String },
     ResetDefaults,
+    ApplyTemplate { template_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -188,6 +295,19 @@ pub trait UiManagementProvider: Send + Sync {
     ) -> CoreResult<Vec<UiDisplayCaptureSetting>> {
         Err(CoreError::Unavailable(
             "per-display capture policy is unavailable in this session".to_owned(),
+        ))
+    }
+    fn update_agent_source(
+        &self,
+        _update: UiAgentSourceUpdate,
+    ) -> CoreResult<Vec<UiAgentSourceSetting>> {
+        Err(CoreError::Unavailable(
+            "agent source configuration is unavailable in this session".to_owned(),
+        ))
+    }
+    fn update_ai_provider(&self, _update: UiAiProviderUpdate) -> CoreResult<UiAiProviderSetting> {
+        Err(CoreError::Unavailable(
+            "AI provider configuration is unavailable in this session".to_owned(),
         ))
     }
 }
@@ -227,6 +347,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/settings/storage/purge", post(purge_storage))
         .route("/api/settings/grants/revoke", post(revoke_grant))
         .route("/api/settings/displays", post(update_display_policy))
+        .route("/api/settings/agent-sources", post(update_agent_source))
+        .route("/api/settings/ai-provider", post(update_ai_provider))
         .route("/api/settings/audit", get(recent_audit))
 }
 
@@ -296,6 +418,24 @@ async fn update_display_policy(
     let provider = require_manage_provider(&state.service)?;
     update.validate()?;
     Ok(Json(provider.update_display_policy(update)?))
+}
+
+async fn update_agent_source(
+    State(state): State<AppState>,
+    Json(update): Json<UiAgentSourceUpdate>,
+) -> Result<Json<Vec<UiAgentSourceSetting>>, ManagementApiError> {
+    let provider = require_manage_provider(&state.service)?;
+    update.validate()?;
+    Ok(Json(provider.update_agent_source(update)?))
+}
+
+async fn update_ai_provider(
+    State(state): State<AppState>,
+    Json(update): Json<UiAiProviderUpdate>,
+) -> Result<Json<UiAiProviderSetting>, ManagementApiError> {
+    let provider = require_manage_provider(&state.service)?;
+    update.validate()?;
+    Ok(Json(provider.update_ai_provider(update)?))
 }
 
 async fn recent_audit(

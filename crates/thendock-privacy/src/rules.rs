@@ -242,6 +242,70 @@ pub fn default_rules() -> Vec<ExclusionRule> {
     rules
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyRuleTemplate {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub rules: Vec<ExclusionRule>,
+}
+
+fn template_rule(id: &str, kind: ExclusionKind, pattern: &str) -> ExclusionRule {
+    ExclusionRule::new(id, kind, pattern, false)
+}
+
+pub fn recommended_privacy_templates() -> Vec<PrivacyRuleTemplate> {
+    vec![
+        PrivacyRuleTemplate {
+            id: "personal_im".to_owned(),
+            name: "个人聊天与社交通讯".to_owned(),
+            description: "排除微信、QQ、Discord、Telegram 等个人即时通讯客户端".to_owned(),
+            rules: vec![
+                template_rule("tpl-im-wechat", ExclusionKind::Process, "*wechat*"),
+                template_rule("tpl-im-weixin", ExclusionKind::Process, "*weixin*"),
+                template_rule("tpl-im-qq", ExclusionKind::Process, "*qq.exe"),
+                template_rule("tpl-im-discord", ExclusionKind::Process, "*discord*"),
+                template_rule("tpl-im-telegram", ExclusionKind::Process, "*telegram*"),
+            ],
+        },
+        PrivacyRuleTemplate {
+            id: "remote_desktop".to_owned(),
+            name: "远程桌面与内网穿透".to_owned(),
+            description: "排除向日葵、ToDesk、RustDesk、UU 远程与零信任客户端".to_owned(),
+            rules: vec![
+                template_rule("tpl-remote-sunlogin", ExclusionKind::Process, "*sunlogin*"),
+                template_rule("tpl-remote-todesk", ExclusionKind::Process, "*todesk*"),
+                template_rule("tpl-remote-rustdesk", ExclusionKind::Process, "*rustdesk*"),
+                template_rule("tpl-remote-uu", ExclusionKind::Process, "*uuremote*"),
+                template_rule("tpl-remote-atrust", ExclusionKind::Process, "*atrust*"),
+            ],
+        },
+        PrivacyRuleTemplate {
+            id: "finance_auth".to_owned(),
+            name: "银行支付与双因素认证".to_owned(),
+            description: "排除网上银行、支付宝、验证码与身份验证器窗口或站点".to_owned(),
+            rules: vec![
+                template_rule(
+                    "tpl-fin-bank-title",
+                    ExclusionKind::WindowTitle,
+                    "*网上银行*",
+                ),
+                template_rule(
+                    "tpl-fin-alipay-site",
+                    ExclusionKind::Website,
+                    "*alipay.com*",
+                ),
+                template_rule("tpl-fin-2fa-title", ExclusionKind::WindowTitle, "*验证码*"),
+                template_rule(
+                    "tpl-fin-otp-title",
+                    ExclusionKind::WindowTitle,
+                    "*authenticator*",
+                ),
+            ],
+        },
+    ]
+}
+
 /// Capture input boundaries. Global keyboard capture is never offered, and
 /// clipboard access requires an explicit caller opt-in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

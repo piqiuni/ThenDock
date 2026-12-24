@@ -785,6 +785,22 @@ impl VSCodeAdapter {
         }
     }
 
+    fn probe_vscode_installation(&self, prefer_insiders: bool) -> CoreResult<InstallationInfo> {
+        let (primary, fallback) = if prefer_insiders {
+            (AppKind::VSCodeInsiders, AppKind::VSCode)
+        } else {
+            (AppKind::VSCode, AppKind::VSCodeInsiders)
+        };
+        match self.installation.probe(primary) {
+            Ok(info) if info.installed => Ok(info),
+            Ok(primary_missing) => match self.installation.probe(fallback) {
+                Ok(info) if info.installed => Ok(info),
+                Ok(_) | Err(_) => Ok(primary_missing),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
     fn execute_item(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
         let Some(state) = parse_state(item) else {
             return Ok(item_result(
@@ -794,7 +810,7 @@ impl VSCodeAdapter {
                 false,
             ));
         };
-        let installation = match self.installation.probe(AppKind::VSCode) {
+        let installation = match self.probe_vscode_installation(state.prefer_insiders) {
             Ok(info) if info.installed => info,
             Ok(_) => {
                 return Ok(item_result(
@@ -1177,7 +1193,7 @@ impl RestoreAdapter for VSCodeAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let (reopen, notes) = match self.installation.probe(AppKind::VSCode) {
+        let (reopen, notes) = match self.probe_vscode_installation(false) {
             Ok(info) if info.installed => (
                 if info.executable.is_some() {
                     CapabilitySupport::Supported
@@ -1236,6 +1252,7 @@ struct RequestedFile {
 struct ParsedRequest {
     profile: Option<String>,
     remote_target: Option<String>,
+    prefer_insiders: bool,
     workspace_root: Option<PathBuf>,
     workspace_file: Option<PathBuf>,
     files: Vec<RequestedFile>,
@@ -1277,6 +1294,8 @@ struct VSCodeExecutionState {
     profile: Option<String>,
     #[serde(default)]
     remote_target: Option<String>,
+    #[serde(default)]
+    prefer_insiders: bool,
     #[serde(default)]
     workspace_root: Option<PathBuf>,
     #[serde(default)]
@@ -1460,6 +1479,7 @@ fn parse_request(observation: &Observation) -> Option<ParsedRequest> {
             .remote_target
             .clone()
             .filter(|value| !value.trim().is_empty()),
+        prefer_insiders: prefers_vscode_insiders(observation),
         ..ParsedRequest::default()
     };
 
@@ -1619,24 +1639,59 @@ fn is_workspace_file(path: &Path) -> bool {
 }
 
 fn normalize_vscode_token(value: &str) -> String {
-    value
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|ch| if ch == '_' || ch == ' ' { '-' } else { ch })
-        .collect()
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in value.trim().to_ascii_lowercase().chars() {
+        let mapped = if ch == '_' || ch == ' ' { '-' } else { ch };
+        if mapped == '-' {
+            if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        } else {
+            out.push(mapped);
+            last_dash = false;
+        }
+    }
+    out.strip_suffix(".exe").unwrap_or(&out).to_owned()
+}
+
+fn is_insiders_token(value: &str) -> bool {
+    matches!(
+        normalize_vscode_token(value).as_str(),
+        "vscode-insiders"
+            | "vs-code-insiders"
+            | "visual-studio-code-insiders"
+            | "code-insiders"
+            | "code-insiders-exe"
+            | "visual-studio-code-insiders-exe"
+    )
 }
 
 fn is_vscode_token(value: &str) -> bool {
-    matches!(
-        normalize_vscode_token(value).as_str(),
-        "vscode"
-            | "vs-code"
-            | "visual-studio-code"
-            | "code"
-            | "code-exe"
-            | "visual-studio-code-exe"
-    )
+    is_insiders_token(value)
+        || matches!(
+            normalize_vscode_token(value).as_str(),
+            "vscode"
+                | "vs-code"
+                | "visual-studio-code"
+                | "code"
+                | "code-exe"
+                | "visual-studio-code-exe"
+        )
+}
+
+fn prefers_vscode_insiders(observation: &Observation) -> bool {
+    observation.app.as_deref().is_some_and(is_insiders_token)
+        || is_insiders_token(&observation.source.adapter)
+        || observation.restore.as_ref().is_some_and(|restore| {
+            restore.app.as_deref().is_some_and(is_insiders_token)
+                || restore
+                    .metadata
+                    .get("channel")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|channel| channel.eq_ignore_ascii_case("insiders"))
+        })
 }
 
 fn is_vscode_observation(observation: &Observation) -> bool {
@@ -1849,7 +1904,7 @@ impl VSCodeAdapter {
                 "No Visual Studio Code workspace or file target was recorded.",
             ));
         };
-        let installation = match self.installation.probe(AppKind::VSCode) {
+        let installation = match self.probe_vscode_installation(request.prefer_insiders) {
             Ok(info) if info.installed => info,
             Ok(info) => {
                 return Ok(unavailable_item(
@@ -1996,6 +2051,7 @@ impl VSCodeAdapter {
             schema: 2,
             profile: request.profile.clone(),
             remote_target: request.remote_target.clone(),
+            prefer_insiders: request.prefer_insiders,
             workspace_root: valid_workspace_root,
             workspace_file: valid_workspace_file,
             workspace_file_fingerprint,
@@ -2009,7 +2065,12 @@ impl VSCodeAdapter {
             summary: String::new(),
         };
         state.summary = format!(
-            "editor=vscode; profile={}; version={}; reuse={}; existing_window={}",
+            "editor=vscode{}; profile={}; version={}; reuse={}; existing_window={}",
+            if state.prefer_insiders {
+                "(insiders)"
+            } else {
+                ""
+            },
             state.profile.as_deref().unwrap_or("default"),
             state.version_status,
             state.reuse_mode,
@@ -2082,5 +2143,113 @@ mod activity_restore_tests {
         let mut no_restore = obs.clone();
         no_restore.restore = None;
         assert!(!is_vscode_observation(&no_restore));
+    }
+
+    #[test]
+    fn insiders_tokens_and_channel_probe_insiders_before_stable_with_fallback() {
+        use std::sync::Mutex;
+
+        assert!(is_vscode_token("Code - Insiders.exe"));
+        assert!(is_vscode_token("Visual Studio Code - Insiders"));
+        assert!(is_vscode_token("vscode_insiders"));
+        assert!(is_insiders_token("Code - Insiders.exe"));
+        assert!(!is_insiders_token("Code.exe"));
+
+        let now = Utc::now();
+        let mut obs = Observation {
+            id: "act-insiders-1".into(),
+            device_id: "device-synthetic".into(),
+            source: SourceRef::new(SourceKind::Activity, "windows-activity"),
+            object_id: "window:insiders".into(),
+            observed_at: now,
+            recorded_at: now,
+            capabilities: Capabilities::view_only(),
+            title: Some("lib.rs - Visual Studio Code - Insiders".into()),
+            app: Some("vscode".into()),
+            project: None,
+            uri: None,
+            searchable_text: None,
+            version: None,
+            git: None,
+            restore: Some(RestoreTarget {
+                kind: "file".into(),
+                value: r"C:\repo\src\lib.rs".into(),
+                app: Some("vscode".into()),
+                metadata: serde_json::json!({ "channel": "insiders" }),
+                ..RestoreTarget::default()
+            }),
+            payload: serde_json::json!({}),
+        };
+        assert!(is_vscode_observation(&obs));
+        assert!(prefers_vscode_insiders(&obs));
+        obs.restore.as_mut().unwrap().metadata = serde_json::json!({});
+        assert!(!prefers_vscode_insiders(&obs));
+        obs.app = Some("Code - Insiders.exe".into());
+        assert!(prefers_vscode_insiders(&obs));
+
+        struct RecordingProbe {
+            order: Mutex<Vec<AppKind>>,
+            insiders_installed: bool,
+            stable_installed: bool,
+        }
+        impl InstallationProbe for RecordingProbe {
+            fn probe(&self, app: AppKind) -> CoreResult<InstallationInfo> {
+                self.order.lock().unwrap().push(app);
+                match app {
+                    AppKind::VSCodeInsiders if self.insiders_installed => {
+                        Ok(InstallationInfo::installed(
+                            "C:/synthetic/Code - Insiders.exe",
+                            Some("1.100.0-insider".into()),
+                            "test",
+                        ))
+                    }
+                    AppKind::VSCode if self.stable_installed => Ok(InstallationInfo::installed(
+                        "C:/synthetic/Code.exe",
+                        Some("1.99.0".into()),
+                        "test",
+                    )),
+                    _ => Ok(InstallationInfo::missing("missing")),
+                }
+            }
+        }
+        struct NoopInspector;
+        impl EditorSessionInspector for NoopInspector {
+            fn inspect(&self) -> CoreResult<EditorSessionState> {
+                Ok(EditorSessionState::default())
+            }
+        }
+        struct NoopLauncher;
+        impl ProcessLauncher for NoopLauncher {
+            fn launch(&self, _spec: &CommandSpec) -> CoreResult<crate::LaunchOutcome> {
+                Ok(crate::LaunchOutcome::started(None))
+            }
+        }
+        let probe = Arc::new(RecordingProbe {
+            order: Mutex::new(Vec::new()),
+            insiders_installed: true,
+            stable_installed: false,
+        });
+        let adapter = VSCodeAdapter::new(
+            Arc::new(NoopLauncher),
+            Arc::new(NoopInspector),
+            probe.clone(),
+            Arc::new(SystemFileProbe),
+            Arc::new(SystemVersionProbe::default()),
+        );
+        let picked = adapter.probe_vscode_installation(true).expect("insiders");
+        assert_eq!(
+            picked.executable.as_deref(),
+            Some(Path::new("C:/synthetic/Code - Insiders.exe"))
+        );
+        assert_eq!(*probe.order.lock().unwrap(), vec![AppKind::VSCodeInsiders]);
+        assert_eq!(adapter.capabilities().reopen, CapabilitySupport::Supported);
+        assert_eq!(
+            *probe.order.lock().unwrap(),
+            vec![
+                AppKind::VSCodeInsiders,
+                AppKind::VSCode,
+                AppKind::VSCodeInsiders
+            ]
+        );
     }
 }

@@ -61,6 +61,21 @@ impl StoredDisplayPolicy {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct StoredAgentSourceSetting {
+    pub(crate) enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct StoredAiProviderSetting {
+    pub(crate) enabled: bool,
+    pub(crate) program: String,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredUiPreferences {
     #[serde(default)]
@@ -77,6 +92,10 @@ struct StoredUiPreferences {
     office_suite_preference: String,
     #[serde(default)]
     display_policies: BTreeMap<String, StoredDisplayPolicy>,
+    #[serde(default)]
+    agent_sources: BTreeMap<String, StoredAgentSourceSetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai_provider: Option<StoredAiProviderSetting>,
 }
 
 fn default_retention_days() -> u32 {
@@ -105,6 +124,8 @@ impl Default for StoredUiPreferences {
             quick_search_hotkey: DEFAULT_QUICK_SEARCH_HOTKEY.to_owned(),
             office_suite_preference: DEFAULT_OFFICE_SUITE_PREFERENCE.to_owned(),
             display_policies: BTreeMap::new(),
+            agent_sources: BTreeMap::new(),
+            ai_provider: None,
         }
     }
 }
@@ -178,6 +199,38 @@ impl EncryptedUiSettings {
             display_id.to_owned(),
             StoredDisplayPolicy::from_policy(policy),
         );
+        self.store.put(PREFERENCES_ID, &stored)
+    }
+
+    pub(crate) fn load_agent_sources(
+        &self,
+    ) -> CoreResult<BTreeMap<String, StoredAgentSourceSetting>> {
+        Ok(self
+            .load_stored()?
+            .map(|stored| stored.agent_sources)
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn save_agent_source(
+        &self,
+        source: &str,
+        setting: StoredAgentSourceSetting,
+    ) -> CoreResult<()> {
+        let mut stored = self.load_stored()?.unwrap_or_default();
+        stored.agent_sources.insert(source.to_owned(), setting);
+        self.store.put(PREFERENCES_ID, &stored)
+    }
+
+    pub(crate) fn load_ai_provider(&self) -> CoreResult<Option<StoredAiProviderSetting>> {
+        Ok(self.load_stored()?.and_then(|stored| stored.ai_provider))
+    }
+
+    pub(crate) fn save_ai_provider(
+        &self,
+        setting: Option<StoredAiProviderSetting>,
+    ) -> CoreResult<()> {
+        let mut stored = self.load_stored()?.unwrap_or_default();
+        stored.ai_provider = setting;
         self.store.put(PREFERENCES_ID, &stored)
     }
 }

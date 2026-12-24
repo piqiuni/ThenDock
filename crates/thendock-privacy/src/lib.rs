@@ -31,6 +31,6 @@ pub use lifecycle::{validate_delete_filter, DeleteConfirmation, LifecycleService
 pub use policy::ExclusionPolicy;
 pub use presence::{PresenceVerification, UserPresenceVerifier, WindowsHelloVerifier};
 pub use rules::{
-    default_rules, rule_matches, InputCollectionPolicy, PrivacyWindow, ScreenPrivacyDecision,
-    WindowContext, WindowVisibility,
+    default_rules, recommended_privacy_templates, rule_matches, InputCollectionPolicy,
+    PrivacyRuleTemplate, PrivacyWindow, ScreenPrivacyDecision, WindowContext, WindowVisibility,
 };

@@ -24,8 +24,14 @@ pub fn extract_live_restore_target(
             };
             extract_browser_target(canonical, title, cmdline_args, browser_url, &path_exists)
         }
-        "code" | "code - insiders" | "vscode" | "visual studio code" => {
-            extract_vscode_target(cmdline_args, &path_exists)
+        "code"
+        | "code - insiders"
+        | "code-insiders"
+        | "vscode"
+        | "vscode-insiders"
+        | "visual studio code"
+        | "visual studio code - insiders" => {
+            extract_vscode_target(&app_key, cmdline_args, &path_exists)
         }
         "winword" | "word" | "excel" | "powerpnt" | "powerpoint" | "wps" | "et" | "wpp" => {
             extract_office_target(&app_key, cmdline_args, &path_exists)
@@ -177,6 +183,7 @@ fn extract_browser_target(
 }
 
 fn extract_vscode_target(
+    app_key: &str,
     cmdline_args: &[String],
     path_exists: &impl Fn(&Path) -> bool,
 ) -> Option<RestoreTarget> {
@@ -240,6 +247,9 @@ fn extract_vscode_target(
     let mut metadata = Map::new();
     if let Some(dir) = user_data_dir {
         metadata.insert("user_data_dir".to_owned(), Value::String(dir));
+    }
+    if app_key.contains("insiders") {
+        metadata.insert("channel".to_owned(), Value::String("insiders".to_owned()));
     }
 
     if workspace_files.len() == 1 {
@@ -516,8 +526,11 @@ impl ForegroundContextEnricher {
                 | "microsoft edge"
                 | "code"
                 | "code - insiders"
+                | "code-insiders"
                 | "vscode"
+                | "vscode-insiders"
                 | "visual studio code"
+                | "visual studio code - insiders"
                 | "winword"
                 | "word"
                 | "excel"
@@ -886,6 +899,17 @@ mod tests {
             |_| false,
         )
         .is_none());
+
+        let insiders_target = extract_live_restore_target(
+            "Code - Insiders",
+            Some("main.rs - demo - Visual Studio Code - Insiders"),
+            &args(&["Code - Insiders.exe", r"C:\repo\demo\src\main.rs"]),
+            None,
+            |p| p == Path::new(r"C:\repo\demo\src\main.rs"),
+        )
+        .expect("insiders file target");
+        assert_eq!(insiders_target.app.as_deref(), Some("vscode"));
+        assert_eq!(insiders_target.metadata["channel"], "insiders");
     }
 
     #[test]

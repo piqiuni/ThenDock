@@ -714,7 +714,7 @@ impl SchedulerAgentSync for RuntimeAgentSync {
     fn sync(&self, now: Timestamp) -> Result<AgentSyncSummary, String> {
         let configured_sources = self
             .adapters
-            .agent_configuration
+            .agent_configuration_snapshot()
             .values()
             .filter(|&&configured| configured)
             .count();
