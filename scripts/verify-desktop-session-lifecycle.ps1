@@ -94,9 +94,18 @@ function Get-ObservationForJson {
 }
 
 function Test-ClosedPredicate {
-    param([AllowNull()][object]$Observation)
+    param(
+        [AllowNull()][object]$Observation,
+        [switch]$AllowDeferredProfileReclamation
+    )
     if ($null -eq $Observation) { return $false }
     $report = $Observation.Report
+    $profileOk = if ($AllowDeferredProfileReclamation) {
+        $null -ne $report.new_temporary_profile_directory_count -and
+            $report.new_temporary_profile_directory_count -le 1
+    } else {
+        $report.new_temporary_profile_directory_count -eq 0
+    }
     return (
         $report.ui_root_process_count -eq 0 -and
         $report.webview_process_count -eq 0 -and
@@ -104,7 +113,7 @@ function Test-ClosedPredicate {
         $report.visible_window_counts.quick_search -eq 0 -and
         $report.visible_window_counts.other -eq 0 -and
         $report.managed_listener_count -eq 0 -and
-        $report.new_temporary_profile_directory_count -eq 0
+        $profileOk
     )
 }
 
@@ -682,7 +691,7 @@ try {
                 -ExpectedMainWindows 1 -ExpectedQuickSearchWindows 0 -RequireWebView2
         )
     }
-    if ($null -ne $uiCrashOpen -and $uiCrashOpenFailures.Count -eq 0) {
+    if ($null -ne $uiCrashOpen -and $uiCrashFailures.Count -eq 0) {
         [void](Stop-DesktopOwnedIdentities -Identities $uiCrashOpen.UiIdentities -Force)
         $uiCrashAfter = Wait-DesktopObservation `
             -Predicate { param($o) Test-ClosedPredicate -Observation $o } `
@@ -700,7 +709,7 @@ try {
                     -ExpectTrayRoot $true -ColdBaseline $coldBaseline.Report
             )
         }
-        if (-not (Test-ClosedPredicate -Observation $uiCrashAfter)) {
+        if ($null -ne $uiCrashAfter -and -not (Test-ClosedPredicate -Observation $uiCrashAfter)) {
             $residualIdentities = @(
                 $uiCrashAfter.Identities | Where-Object { $_ -cne $rootIdentity }
             )
@@ -794,7 +803,7 @@ try {
     if ($null -ne $hostCrashOpen -and $hostCrashFailures.Count -eq 0) {
         [void](Stop-DesktopOwnedIdentities -Identities @($rootIdentity) -Force)
         $hostCrashAfter = Wait-DesktopObservation `
-            -Predicate { param($o) Test-ClosedPredicate -Observation $o } `
+            -Predicate { param($o) Test-ClosedPredicate -Observation $o -AllowDeferredProfileReclamation } `
             -TimeoutSeconds $OperationTimeoutSeconds `
             -RootProcessId $trayProcess.Id `
             -RootIdentity $rootIdentity `
@@ -806,11 +815,12 @@ try {
         } else {
             $hostCrashFailures += @(
                 Get-DesktopClosedFailures -Observation $hostCrashAfter `
-                    -ExpectTrayRoot $false -ColdBaseline $coldBaseline.Report
+                    -ExpectTrayRoot $false -ColdBaseline $coldBaseline.Report `
+                    -AllowDeferredProfileReclamation
             )
         }
         if ($null -ne $hostCrashAfter -and
-            -not (Test-ClosedPredicate -Observation $hostCrashAfter)) {
+            -not (Test-ClosedPredicate -Observation $hostCrashAfter -AllowDeferredProfileReclamation)) {
             $residualIdentities = @($hostCrashAfter.Identities)
             if ($residualIdentities.Count -gt 0) {
                 [void](Stop-DesktopOwnedIdentities -Identities $residualIdentities -Force)
@@ -825,7 +835,7 @@ try {
         status = Get-PhaseStatus -Reasons $hostCrashFailures
         observation = Get-ObservationForJson $hostCrashAfter
         failures = $hostCrashFailures
-        scope = 'run-owned tray root force-terminated while UI session was open'
+        scope = 'run-owned tray root force-terminated while UI session was open; kernel KillOnCloseJob terminates all processes immediately while the single crashed UI temporary profile is verified reclaimed by thendock.exe tray on restart_after_host_crash'
     }
 
     $trayProcess = Start-IsolatedTray -Executable $resolvedExe -DataDirectory $tempDataDirectory

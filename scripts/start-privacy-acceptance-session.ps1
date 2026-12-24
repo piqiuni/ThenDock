@@ -228,6 +228,42 @@ function Invoke-PrivacyBinaryRequest {
     }
 }
 
+function ConvertTo-PrivacySearchSummary {
+    param([AllowNull()][object]$Response)
+    $obsList = @()
+    $visList = @()
+    if ($null -ne $Response -and $null -ne $Response.Json) {
+        $obsProp = $Response.Json.PSObject.Properties['observations']
+        if ($null -ne $obsProp -and $null -ne $obsProp.Value) {
+            $obsList = @($obsProp.Value)
+        }
+        $visProp = $Response.Json.PSObject.Properties['visual_evidence']
+        if ($null -ne $visProp -and $null -ne $visProp.Value) {
+            $visList = @($visProp.Value)
+        }
+    }
+    $visIds = [Collections.Generic.List[string]]::new()
+    foreach ($item in $visList) {
+        if ($null -eq $item) { continue }
+        $evProp = $item.PSObject.Properties['evidence']
+        if ($null -eq $evProp -or $null -eq $evProp.Value) { continue }
+        $idProp = $evProp.Value.PSObject.Properties['id']
+        if ($null -ne $idProp -and $null -ne $idProp.Value) {
+            $visIds.Add([string]$idProp.Value)
+        }
+    }
+    $statusCode = if ($null -ne $Response) { [int]$Response.StatusCode } else { 0 }
+    return [ordered]@{
+        event = 'action'
+        action = 'search'
+        ok = ($statusCode -eq 200)
+        http_status = $statusCode
+        observation_count = $obsList.Count
+        visual_evidence_count = $visList.Count
+        visual_evidence_ids = @($visIds.ToArray())
+    }
+}
+
 function Invoke-ThendockCliJson {
     param(
         [Parameter(Mandatory)][string]$Executable,
@@ -963,105 +999,98 @@ try {
             } else {
                 ''
             }
-            switch ($action) {
-                'status' {
-                    $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
-                    $actionsExecuted.Add('status')
-                    Write-Output (@{ event = 'action'; action = 'status'; ok = $true; state = $snap } | ConvertTo-Json -Compress -Depth 8)
-                }
-                'grant' {
-                    $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/consent' -Body @{ decision = 'grant' }
-                    $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
-                    $actionsExecuted.Add('grant')
-                    Write-Output (@{ event = 'action'; action = 'grant'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
-                }
-                'decline' {
-                    $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/consent' -Body @{ decision = 'decline' }
-                    $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
-                    $actionsExecuted.Add('decline')
-                    Write-Output (@{ event = 'action'; action = 'decline'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
-                }
-                'pause' {
-                    $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/tray' -Body @{ paused = $true }
-                    $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
-                    $actionsExecuted.Add('pause')
-                    Write-Output (@{ event = 'action'; action = 'pause'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
-                }
-                'resume' {
-                    $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/tray' -Body @{ paused = $false }
-                    $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
-                    $actionsExecuted.Add('resume')
-                    Write-Output (@{ event = 'action'; action = 'resume'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
-                }
-                'search' {
-                    $queryProp = $command.PSObject.Properties['query']
-                    $limitProp = $command.PSObject.Properties['limit']
-                    $queryText = if ($null -ne $queryProp -and $null -ne $queryProp.Value) { [string]$queryProp.Value } else { '' }
-                    $limit = if ($null -ne $limitProp -and $null -ne $limitProp.Value) { [Math]::Clamp([int]$limitProp.Value, 1, 200) } else { 20 }
-                    $encoded = [Uri]::EscapeDataString($queryText)
-                    $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'GET' -PathAndQuery "/api/quick-search?q=$encoded&limit=$limit"
-                    $obsCount = if ($null -ne $res.Json -and $null -ne $res.Json.PSObject.Properties['observations']) { @($res.Json.observations).Count } else { 0 }
-                    $visList = if ($null -ne $res.Json -and $null -ne $res.Json.PSObject.Properties['visual_evidence']) { @($res.Json.visual_evidence) } else { @() }
-                    $visIds = @($visList | ForEach-Object { [string]$_.evidence.id })
-                    $actionsExecuted.Add('search')
-                    Write-Output (@{
-                        event = 'action'
-                        action = 'search'
-                        ok = ($res.StatusCode -eq 200)
-                        http_status = $res.StatusCode
-                        observation_count = $obsCount
-                        visual_evidence_count = $visList.Count
-                        visual_evidence_ids = $visIds
-                    } | ConvertTo-Json -Compress -Depth 8)
-                }
-                'evidence_image' {
-                    $idProp = $command.PSObject.Properties['evidence_id']
-                    $outProp = $command.PSObject.Properties['output_path']
-                    $evidenceId = if ($null -ne $idProp -and $idProp.Value -is [string]) { $idProp.Value.Trim() } else { '' }
-                    $destRaw = if ($null -ne $outProp -and $outProp.Value -is [string]) { $outProp.Value } else { '' }
-                    if ($evidenceId -notmatch '\A[A-Za-z0-9._-]{1,128}\z' -or [string]::IsNullOrWhiteSpace($destRaw)) {
-                        Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; error = 'invalid_evidence_request' } | ConvertTo-Json -Compress)
-                        continue
+            try {
+                switch ($action) {
+                    'status' {
+                        $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
+                        $actionsExecuted.Add('status')
+                        Write-Output (@{ event = 'action'; action = 'status'; ok = $true; state = $snap } | ConvertTo-Json -Compress -Depth 8)
                     }
-                    try {
-                        $dest = Resolve-SafeOutputPath -Path $destRaw
-                    } catch {
-                        Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; error = 'invalid_output_path' } | ConvertTo-Json -Compress)
-                        continue
+                    'grant' {
+                        $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/consent' -Body @{ decision = 'grant' }
+                        $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
+                        $actionsExecuted.Add('grant')
+                        Write-Output (@{ event = 'action'; action = 'grant'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
                     }
-                    if (Test-Path -LiteralPath $dest) {
-                        Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; error = 'output_already_exists' } | ConvertTo-Json -Compress)
-                        continue
+                    'decline' {
+                        $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/consent' -Body @{ decision = 'decline' }
+                        $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
+                        $actionsExecuted.Add('decline')
+                        Write-Output (@{ event = 'action'; action = 'decline'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
                     }
-                    $encodedId = [Uri]::EscapeDataString($evidenceId)
-                    $bin = Invoke-PrivacyBinaryRequest -Client $client -Origin $endpoint.Origin -PathAndQuery "/api/evidence/$encodedId/content"
-                    if ($bin.StatusCode -ne 200) {
-                        Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; http_status = $bin.StatusCode } | ConvertTo-Json -Compress)
-                        continue
+                    'pause' {
+                        $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/tray' -Body @{ paused = $true }
+                        $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
+                        $actionsExecuted.Add('pause')
+                        Write-Output (@{ event = 'action'; action = 'pause'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
                     }
-                    $destParent = Split-Path -Parent $dest
-                    if (-not (Test-Path -LiteralPath $destParent)) {
-                        [void][IO.Directory]::CreateDirectory($destParent)
+                    'resume' {
+                        $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'POST' -PathAndQuery '/api/tray' -Body @{ paused = $false }
+                        $snap = Get-SanitizedSessionSummary -Client $client -Origin $endpoint.Origin
+                        $actionsExecuted.Add('resume')
+                        Write-Output (@{ event = 'action'; action = 'resume'; ok = ($res.StatusCode -eq 200); http_status = $res.StatusCode; state = $snap } | ConvertTo-Json -Compress -Depth 8)
                     }
-                    [IO.File]::WriteAllBytes($dest, $bin.Bytes)
-                    $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bin.Bytes)).ToLowerInvariant()
-                    $actionsExecuted.Add('evidence_image')
-                    Write-Output (@{
-                        event = 'action'
-                        action = 'evidence_image'
-                        ok = $true
-                        http_status = 200
-                        byte_count = $bin.Bytes.Length
-                        sha256 = $sha
-                    } | ConvertTo-Json -Compress)
+                    'search' {
+                        $queryProp = $command.PSObject.Properties['query']
+                        $limitProp = $command.PSObject.Properties['limit']
+                        $queryText = if ($null -ne $queryProp -and $null -ne $queryProp.Value) { [string]$queryProp.Value } else { '' }
+                        $limit = if ($null -ne $limitProp -and $null -ne $limitProp.Value) { [Math]::Clamp([int]$limitProp.Value, 1, 200) } else { 20 }
+                        $encoded = [Uri]::EscapeDataString($queryText)
+                        $res = Invoke-PrivacyJsonRequest -Client $client -Origin $endpoint.Origin -Method 'GET' -PathAndQuery "/api/quick-search?q=$encoded&limit=$limit"
+                        $actionsExecuted.Add('search')
+                        Write-Output ((ConvertTo-PrivacySearchSummary -Response $res) | ConvertTo-Json -Compress -Depth 8)
+                    }
+                    'evidence_image' {
+                        $idProp = $command.PSObject.Properties['evidence_id']
+                        $outProp = $command.PSObject.Properties['output_path']
+                        $evidenceId = if ($null -ne $idProp -and $idProp.Value -is [string]) { $idProp.Value.Trim() } else { '' }
+                        $destRaw = if ($null -ne $outProp -and $outProp.Value -is [string]) { $outProp.Value } else { '' }
+                        if ($evidenceId -notmatch '\A[A-Za-z0-9._-]{1,128}\z' -or [string]::IsNullOrWhiteSpace($destRaw)) {
+                            Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; error = 'invalid_evidence_request' } | ConvertTo-Json -Compress)
+                            continue
+                        }
+                        try {
+                            $dest = Resolve-SafeOutputPath -Path $destRaw
+                        } catch {
+                            Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; error = 'invalid_output_path' } | ConvertTo-Json -Compress)
+                            continue
+                        }
+                        if (Test-Path -LiteralPath $dest) {
+                            Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; error = 'output_already_exists' } | ConvertTo-Json -Compress)
+                            continue
+                        }
+                        $encodedId = [Uri]::EscapeDataString($evidenceId)
+                        $bin = Invoke-PrivacyBinaryRequest -Client $client -Origin $endpoint.Origin -PathAndQuery "/api/evidence/$encodedId/content"
+                        if ($bin.StatusCode -ne 200) {
+                            Write-Output (@{ event = 'action'; action = 'evidence_image'; ok = $false; http_status = $bin.StatusCode } | ConvertTo-Json -Compress)
+                            continue
+                        }
+                        $destParent = Split-Path -Parent $dest
+                        if (-not (Test-Path -LiteralPath $destParent)) {
+                            [void][IO.Directory]::CreateDirectory($destParent)
+                        }
+                        [IO.File]::WriteAllBytes($dest, $bin.Bytes)
+                        $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bin.Bytes)).ToLowerInvariant()
+                        $actionsExecuted.Add('evidence_image')
+                        Write-Output (@{
+                            event = 'action'
+                            action = 'evidence_image'
+                            ok = $true
+                            http_status = 200
+                            byte_count = $bin.Bytes.Length
+                            sha256 = $sha
+                        } | ConvertTo-Json -Compress)
+                    }
+                    { $_ -in @('close', 'quit') } {
+                        $actionsExecuted.Add('close')
+                        break
+                    }
+                    default {
+                        Write-Output (@{ event = 'action'; ok = $false; error = 'invalid_control_command' } | ConvertTo-Json -Compress)
+                    }
                 }
-                { $_ -in @('close', 'quit') } {
-                    $actionsExecuted.Add('close')
-                    break
-                }
-                default {
-                    Write-Output (@{ event = 'action'; ok = $false; error = 'invalid_control_command' } | ConvertTo-Json -Compress)
-                }
+            } catch {
+                Write-Output (@{ event = 'action'; action = $action; ok = $false; error = 'action_execution_failed' } | ConvertTo-Json -Compress)
             }
             if ($action -in @('close', 'quit')) {
                 break

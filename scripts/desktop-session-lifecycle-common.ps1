@@ -235,9 +235,62 @@ public static class ThenDockDesktopLifecycleNative
         if (process == IntPtr.Zero)
         {
             int error = Marshal.GetLastWin32Error();
-            string outcome = error == 87
-                ? "process_not_found"
-                : (error == 5 ? "access_denied" : "open_failed");
+            if (error == 5)
+            {
+                IntPtr probe = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    false,
+                    unchecked((uint)processId));
+                if (probe != IntPtr.Zero)
+                {
+                    try
+                    {
+                        FILETIME creation;
+                        FILETIME exit;
+                        FILETIME kernel;
+                        FILETIME user;
+                        if (GetProcessTimes(probe, out creation, out exit, out kernel, out user))
+                        {
+                            long actualCreation =
+                                ((long)creation.High << 32) | (long)creation.Low;
+                            if (actualCreation != expectedCreationFileTime)
+                            {
+                                return new ThenDockDesktopLifecycleTermination
+                                {
+                                    Terminated = false,
+                                    Outcome = "identity_mismatch"
+                                };
+                            }
+                            if (WaitForSingleObject(probe, 250) == WAIT_OBJECT_0)
+                            {
+                                return new ThenDockDesktopLifecycleTermination
+                                {
+                                    Terminated = false,
+                                    Outcome = "already_exited"
+                                };
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(probe);
+                    }
+                }
+                else if (Marshal.GetLastWin32Error() == 87)
+                {
+                    return new ThenDockDesktopLifecycleTermination
+                    {
+                        Terminated = false,
+                        Outcome = "process_not_found"
+                    };
+                }
+                return new ThenDockDesktopLifecycleTermination
+                {
+                    Terminated = false,
+                    Outcome = "access_denied"
+                };
+            }
+            string outcome = error == 87 ? "process_not_found" : "open_failed";
             return new ThenDockDesktopLifecycleTermination
             {
                 Terminated = false,
@@ -278,6 +331,14 @@ public static class ThenDockDesktopLifecycleNative
             }
             if (!TerminateProcess(process, 1))
             {
+                if (WaitForSingleObject(process, 250) == WAIT_OBJECT_0)
+                {
+                    return new ThenDockDesktopLifecycleTermination
+                    {
+                        Terminated = false,
+                        Outcome = "already_exited"
+                    };
+                }
                 return new ThenDockDesktopLifecycleTermination
                 {
                     Terminated = false,
@@ -701,75 +762,87 @@ function Get-DesktopSessionObservation {
         [AllowEmptyCollection()][string[]]$InitialProfileNames = @()
     )
 
-    $owned = Get-DesktopOwnedProcessSet `
-        -RootProcessId $RootProcessId `
-        -RootIdentity $RootIdentity `
-        -KnownOwnedIdentities $KnownOwnedIdentities
-    $windows = @(
-        [ThenDockDesktopLifecycleNative]::SnapshotWindows([int[]]$owned.ProcessIds)
-    )
-    $visibleTopLevel = @(
-        $windows |
-            Where-Object {
-                $_.Visible -and -not $_.HasOwner -and -not $_.IsToolWindow
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $owned = Get-DesktopOwnedProcessSet `
+            -RootProcessId $RootProcessId `
+            -RootIdentity $RootIdentity `
+            -KnownOwnedIdentities $KnownOwnedIdentities
+        $windows = @(
+            [ThenDockDesktopLifecycleNative]::SnapshotWindows([int[]]$owned.ProcessIds)
+        )
+        $visibleTopLevel = @(
+            $windows |
+                Where-Object {
+                    $_.Visible -and -not $_.HasOwner -and -not $_.IsToolWindow
+                }
+        )
+        $processRows = @($owned.Rows)
+        $uiRows = @(
+            $processRows |
+                Where-Object { $_.Name -ieq 'thendock-ui.exe' -or $_.Name -ieq 'thendock-ui' }
+        )
+        $uiPidSet = [Collections.Generic.HashSet[int]]::new()
+        $uiIdentityByPid = @{}
+        foreach ($uiRow in $uiRows) {
+            $uiPid = [int]$uiRow.Id
+            [void]$uiPidSet.Add($uiPid)
+            if ($uiRow.CreatedFileTime -gt 0) {
+                $uiIdentityByPid[$uiPid] = Get-DesktopProcessIdentity `
+                    -Id $uiPid `
+                    -CreatedFileTime ([long]$uiRow.CreatedFileTime)
             }
-    )
-    $processRows = @($owned.Rows)
-    $uiRows = @(
-        $processRows |
-            Where-Object { $_.Name -ieq 'thendock-ui.exe' -or $_.Name -ieq 'thendock-ui' }
-    )
-    $uiPidSet = [Collections.Generic.HashSet[int]]::new()
-    $uiIdentityByPid = @{}
-    foreach ($uiRow in $uiRows) {
-        $uiPid = [int]$uiRow.Id
-        [void]$uiPidSet.Add($uiPid)
-        if ($uiRow.CreatedFileTime -gt 0) {
-            $uiIdentityByPid[$uiPid] = Get-DesktopProcessIdentity `
-                -Id $uiPid `
-                -CreatedFileTime ([long]$uiRow.CreatedFileTime)
         }
-    }
-    $mainWindows = @(
-        $visibleTopLevel |
-            Where-Object {
-                $uiPidSet.Contains([int]$_.ProcessId) -and
-                $_.Title -ceq 'ThenDock · 时光坞'
-            }
-    )
-    $quickWindows = @(
-        $visibleTopLevel |
-            Where-Object {
-                $uiPidSet.Contains([int]$_.ProcessId) -and
-                $_.Title -ceq 'ThenDock 快捷搜索'
-            }
-    )
-    $otherWindows = @(
-        $visibleTopLevel |
-            Where-Object {
-                -not $uiPidSet.Contains([int]$_.ProcessId) -or
-                (
-                    $_.Title -cne 'ThenDock · 时光坞' -and
-                    $_.Title -cne 'ThenDock 快捷搜索'
-                )
-            }
-    )
+        $mainWindows = @(
+            $visibleTopLevel |
+                Where-Object {
+                    $uiPidSet.Contains([int]$_.ProcessId) -and
+                    $_.Title -ceq 'ThenDock · 时光坞'
+                }
+        )
+        $quickWindows = @(
+            $visibleTopLevel |
+                Where-Object {
+                    $uiPidSet.Contains([int]$_.ProcessId) -and
+                    $_.Title -ceq 'ThenDock 快捷搜索'
+                }
+        )
+        $otherWindows = @(
+            $visibleTopLevel |
+                Where-Object {
+                    -not $uiPidSet.Contains([int]$_.ProcessId) -or
+                    (
+                        $_.Title -cne 'ThenDock · 时光坞' -and
+                        $_.Title -cne 'ThenDock 快捷搜索'
+                    )
+                }
+        )
 
-    $webviewRows = @($processRows | Where-Object { $_.Name -ieq 'msedgewebview2.exe' })
-    $trayRows = @(
-        $processRows |
-            Where-Object { $_.Name -ieq 'thendock.exe' -or $_.Name -ieq 'thendock' }
-    )
-    $recognizedIds = [Collections.Generic.HashSet[int]]::new()
-    foreach ($row in @($uiRows + $webviewRows + $trayRows)) {
-        [void]$recognizedIds.Add([int]$row.Id)
-    }
-    $otherProcessCount = @(
-        $processRows | Where-Object { -not $recognizedIds.Contains([int]$_.Id) }
-    ).Count
+        $webviewRows = @($processRows | Where-Object { $_.Name -ieq 'msedgewebview2.exe' })
+        $trayRows = @(
+            $processRows |
+                Where-Object { $_.Name -ieq 'thendock.exe' -or $_.Name -ieq 'thendock' }
+        )
+        $recognizedIds = [Collections.Generic.HashSet[int]]::new()
+        foreach ($row in @($uiRows + $webviewRows + $trayRows)) {
+            [void]$recognizedIds.Add([int]$row.Id)
+        }
+        $otherProcessCount = @(
+            $processRows | Where-Object { -not $recognizedIds.Contains([int]$_.Id) }
+        ).Count
 
-    $listeners = Get-DesktopListenerSnapshot -ProcessIds $owned.ProcessIds
-    $resources = Get-DesktopResourceMetrics -ProcessIds $owned.ProcessIds
+        $listeners = Get-DesktopListenerSnapshot -ProcessIds $owned.ProcessIds
+        $resources = Get-DesktopResourceMetrics -ProcessIds $owned.ProcessIds
+        $transientExitRace = (
+            $resources.process_handle_status -eq 'unknown:process_exited_or_unreadable' -or
+            $resources.private_working_set_status -eq 'unknown:private_working_set_unavailable'
+        )
+        if ($transientExitRace -and $attempt -lt $maxAttempts) {
+            Start-Sleep -Milliseconds 150
+            continue
+        }
+        break
+    }
 
     $profileStatus = 'measured'
     $profileClaims = @()
@@ -899,7 +972,8 @@ function Get-DesktopClosedFailures {
     param(
         [Parameter(Mandatory)]$Observation,
         [Parameter(Mandatory)][bool]$ExpectTrayRoot,
-        [AllowNull()][object]$ColdBaseline = $null
+        [AllowNull()][object]$ColdBaseline = $null,
+        [switch]$AllowDeferredProfileReclamation
     )
     $reasons = [Collections.Generic.List[string]]::new()
     foreach ($reason in @(Get-DesktopMetricFailures -Observation $Observation)) {
@@ -928,8 +1002,13 @@ function Get-DesktopClosedFailures {
         $Observation.Report.managed_listener_count -ne 0) {
         $reasons.Add('listener_residue')
     }
-    if ($null -eq $Observation.Report.new_temporary_profile_directory_count -or
-        $Observation.Report.new_temporary_profile_directory_count -ne 0) {
+    if ($null -eq $Observation.Report.new_temporary_profile_directory_count) {
+        $reasons.Add('temporary_profile_residue')
+    } elseif ($AllowDeferredProfileReclamation) {
+        if ($Observation.Report.new_temporary_profile_directory_count -gt 1) {
+            $reasons.Add('temporary_profile_residue')
+        }
+    } elseif ($Observation.Report.new_temporary_profile_directory_count -ne 0) {
         $reasons.Add('temporary_profile_residue')
     }
     if ($null -ne $Observation.Report.private_working_set_mb -and
