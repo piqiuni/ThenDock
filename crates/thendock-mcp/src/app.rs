@@ -236,6 +236,10 @@ impl ApplicationService {
         self.inner.ask.disable()
     }
 
+    pub fn ai_disabled(&self) -> bool {
+        self.inner.ask.is_disabled()
+    }
+
     pub fn enable_ai(&self, provider: Arc<dyn CloudAiProvider>) -> ServiceResult<()> {
         self.ensure_enabled()?;
         self.inner.ask.install_provider(provider)

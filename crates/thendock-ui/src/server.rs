@@ -21,13 +21,17 @@ use thendock_core::{
     DeleteFilter, DeleteReport, PermissionScope, PermissionSet, Principal, SearchQuery,
     SearchResult, SourceKind, StoreStats, SystemClock, Timestamp, VisualEvidence,
 };
-use thendock_mcp::{ApplicationService, DeleteHistoryRequest, EvidenceAccess, ServiceError};
+use thendock_mcp::{
+    evidence_deep_link, observation_deep_link, ApplicationService, AskRequest, AskResult,
+    AskStatus, DeleteHistoryRequest, EvidenceAccess, EvidenceKind, LocalEvidence, ServiceError,
+    DEFAULT_MAX_AI_SNIPPETS, MAX_AI_SNIPPETS, MAX_SNIPPET_CHARS,
+};
 use thiserror::Error;
 
 use crate::{
     assets::{
-        APP_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML, QUICK_SEARCH_JS,
-        RESTORE_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
+        APP_JS, ASK_PANEL_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML,
+        QUICK_SEARCH_JS, RESTORE_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
     },
     demo::{MemoryBlobStore, MemoryContextStore},
     lifecycle::{ThemePreference, TrayStatus, UiLifecycle},
@@ -340,6 +344,104 @@ impl UiService {
         self.context_with_grant(query, &grant)
     }
 
+    pub fn ask_ai_for_current(&self, request: AskRequest) -> CoreResult<AskResult> {
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            return application
+                .ask_ai(principal, request)
+                .map_err(service_to_core);
+        }
+        let grant = self.current_grant()?;
+        let now = self.clock.now();
+        if !grant.allows(PermissionScope::SearchMetadata, now) {
+            return Err(CoreError::PermissionDenied(
+                "search metadata permission is required".to_owned(),
+            ));
+        }
+        let question = request.question.trim();
+        if question.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "question cannot be empty".to_owned(),
+            ));
+        }
+        let max_snippets = request.max_snippets.unwrap_or(DEFAULT_MAX_AI_SNIPPETS);
+        if !(1..=MAX_AI_SNIPPETS).contains(&max_snippets) {
+            return Err(CoreError::InvalidInput(format!(
+                "max_snippets must be between 1 and {MAX_AI_SNIPPETS}"
+            )));
+        }
+        let mut query = request.search;
+        query.text = Some(question.to_owned());
+        query.limit = Some(query.limit.unwrap_or(max_snippets).min(max_snippets));
+        let found = self.search_for_current(&query)?;
+        let mut local_results = Vec::new();
+        for hit in found.observations {
+            if local_results.len() >= max_snippets {
+                break;
+            }
+            let obs = hit.observation;
+            let raw = hit
+                .snippet
+                .or(obs.searchable_text)
+                .or_else(|| obs.title.clone())
+                .unwrap_or_else(|| obs.id.clone());
+            let text: String = raw.chars().take(MAX_SNIPPET_CHARS).collect();
+            let deep_link = observation_deep_link(&obs.id);
+            local_results.push(LocalEvidence {
+                evidence_id: obs.id,
+                evidence_kind: EvidenceKind::Observation,
+                source: obs.source,
+                observed_at: obs.observed_at,
+                title: obs.title,
+                uri: obs.uri,
+                text,
+                deep_link,
+            });
+        }
+        for hit in found.visual_evidence {
+            if local_results.len() >= max_snippets {
+                break;
+            }
+            let ev = hit.evidence;
+            let raw = hit
+                .snippet
+                .or(ev.ocr_text)
+                .unwrap_or_else(|| format!("visual evidence {}", ev.id));
+            let text: String = raw.chars().take(MAX_SNIPPET_CHARS).collect();
+            let deep_link = evidence_deep_link(&ev.id);
+            local_results.push(LocalEvidence {
+                evidence_id: ev.id,
+                evidence_kind: EvidenceKind::VisualEvidence,
+                source: thendock_core::SourceRef::new(SourceKind::Screen, "screen"),
+                observed_at: ev.captured_at,
+                title: None,
+                uri: None,
+                text,
+                deep_link,
+            });
+        }
+        if local_results.is_empty() {
+            Ok(AskResult {
+                status: AskStatus::NoLocalEvidence,
+                answer: None,
+                citations: Vec::new(),
+                unresolved_citations: 0,
+                local_results,
+                error_code: Some("no_authorized_evidence".to_owned()),
+            })
+        } else {
+            Ok(AskResult {
+                status: AskStatus::Offline,
+                answer: None,
+                citations: Vec::new(),
+                unresolved_citations: 0,
+                local_results,
+                error_code: Some("provider_offline".to_owned()),
+            })
+        }
+    }
+
     pub fn delete_for_current(
         &self,
         filter: &DeleteFilter,
@@ -650,6 +752,44 @@ struct ConsentRequest {
     decision: ConsentDecision,
 }
 
+#[derive(Debug, Deserialize)]
+struct UiAskRequest {
+    question: String,
+    #[serde(default)]
+    max_snippets: Option<usize>,
+    #[serde(default)]
+    include_screenshots: bool,
+    #[serde(default)]
+    from: Option<Timestamp>,
+    #[serde(default)]
+    to: Option<Timestamp>,
+    #[serde(default)]
+    source: Option<SourceKind>,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+impl UiAskRequest {
+    fn into_ask_request(self) -> AskRequest {
+        AskRequest {
+            question: self.question,
+            max_snippets: self.max_snippets,
+            include_screenshots: self.include_screenshots,
+            search: SearchQuery {
+                text: None,
+                from: self.from,
+                to: self.to,
+                source: self.source,
+                app: self.app,
+                project: self.project,
+                limit: None,
+            },
+        }
+    }
+}
+
 impl SearchParams {
     fn into_query(self, max_limit: usize) -> SearchQuery {
         SearchQuery {
@@ -670,6 +810,10 @@ async fn index() -> Response {
 
 async fn app_js() -> Response {
     asset_response(APP_JS, "text/javascript; charset=utf-8")
+}
+
+async fn ask_panel_js() -> Response {
+    asset_response(ASK_PANEL_JS, "text/javascript; charset=utf-8")
 }
 
 async fn restore_panel_js() -> Response {
@@ -863,6 +1007,17 @@ async fn consent_control(
         ConsentDecision::Decline => tray.try_decline_consent()?,
     }
     Ok(Json(tray.status()))
+}
+
+async fn ask_ai(
+    State(state): State<AppState>,
+    Json(request): Json<UiAskRequest>,
+) -> ApiResult<Json<AskResult>> {
+    Ok(Json(
+        state
+            .service
+            .ask_ai_for_current(request.into_ask_request())?,
+    ))
 }
 
 async fn close_window(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
@@ -1075,6 +1230,7 @@ fn build_router(
     let public = Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/ask-panel.js", get(ask_panel_js))
         .route("/modules-panel.js", get(modules_panel_js))
         .route("/shell-bridge.js", get(shell_bridge_js))
         .route("/quick-search.html", get(quick_search_html))
@@ -1088,6 +1244,7 @@ fn build_router(
         .route("/api/theme", post(update_theme))
         .route("/api/search", get(management_search))
         .route("/api/quick-search", get(quick_search))
+        .route("/api/ask", post(ask_ai))
         .route("/api/timeline", get(timeline))
         .route("/api/context", get(context))
         .route("/api/evidence/{id}", get(evidence))

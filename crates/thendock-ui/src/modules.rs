@@ -73,6 +73,16 @@ pub struct UiRuntimeResourceStats {
     pub enabled_displays: usize,
     pub open_sessions: usize,
     pub buffered_frame_bytes: usize,
+    #[serde(default)]
+    pub agent_sync_live: bool,
+    #[serde(default)]
+    pub agent_sync_runs: u64,
+    #[serde(default)]
+    pub agent_sync_configured_sources: usize,
+    #[serde(default)]
+    pub agent_sync_observations_inserted: usize,
+    #[serde(default)]
+    pub agent_sync_last_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -156,6 +156,11 @@ impl UiModuleProvider for MemoryModuleProvider {
                 enabled_displays: 1,
                 open_sessions: 0,
                 buffered_frame_bytes: 0,
+                agent_sync_live: false,
+                agent_sync_runs: 0,
+                agent_sync_configured_sources: 0,
+                agent_sync_observations_inserted: 0,
+                agent_sync_last_at: None,
             },
         })
     }

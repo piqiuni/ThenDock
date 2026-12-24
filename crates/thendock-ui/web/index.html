@@ -85,6 +85,9 @@
           <p id="timeline-summary">正在载入合成记录</p>
         </div>
         <div class="timeline-head-actions">
+          <button id="open-ask-panel" class="text-button" type="button" aria-controls="ask-panel" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-bot"></use></svg>AI 问答
+          </button>
           <button id="open-restore-panel" class="text-button restore-entry" type="button" aria-controls="restore-panel" aria-expanded="false">
             <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>恢复计划
           </button>
@@ -240,10 +243,46 @@
     <p>ThenDock 仍在系统托盘运行，记录状态以托盘菜单为准。</p>
     <button id="reopen-window" class="text-button primary" type="button">重新打开界面</button>
   </section>
+  <div id="ask-scrim" class="restore-scrim" hidden></div>
+  <aside id="ask-panel" class="restore-panel ask-panel" role="dialog" aria-modal="true" aria-labelledby="ask-title" aria-describedby="ask-subtitle" hidden>
+    <header class="restore-head">
+      <div>
+        <h2 id="ask-title">按需 AI 问答</h2>
+        <p id="ask-subtitle">仅在点击提交后检索当前授权范围内的最小历史片段；未配置 Provider 时自动回落到本地证据。</p>
+      </div>
+      <button id="ask-close" class="icon-button" type="button" title="关闭 AI 问答" aria-label="关闭 AI 问答">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+      </button>
+    </header>
+    <div class="restore-body ask-body">
+      <form id="ask-form" class="ask-form">
+        <label class="ask-label" for="ask-question">提问内容</label>
+        <textarea id="ask-question" rows="3" maxlength="500" placeholder="例如：刚才报错 E_BUILD_500 相关的记录在哪里？"></textarea>
+        <div class="ask-form-actions">
+          <button id="ask-submit" class="text-button primary" type="submit">提交提问</button>
+        </div>
+      </form>
+      <div id="ask-status" class="restore-alert" role="status" aria-live="polite" hidden></div>
+      <section id="ask-answer-section" class="ask-section" hidden>
+        <h3>回答</h3>
+        <div id="ask-answer" class="ask-answer"></div>
+      </section>
+      <section id="ask-citations-section" class="ask-section" hidden>
+        <h3>引用证据</h3>
+        <ul id="ask-citations" class="ask-list"></ul>
+      </section>
+      <section id="ask-local-section" class="ask-section" hidden>
+        <h3>本地命中片段</h3>
+        <ul id="ask-local-results" class="ask-list"></ul>
+      </section>
+    </div>
+  </aside>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/app.js" defer></script>
   <script src="/shell-bridge.js" defer></script>
   <script src="/modules-panel.js" defer></script>
   <script src="/restore-panel.js" defer></script>
+  <script src="/ask-panel.js" defer></script>
 </body>
 </html>

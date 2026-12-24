@@ -34,7 +34,7 @@ use thendock_ui::{
 
 use crate::adapters::{self, AdapterAssembly};
 use crate::capture;
-use crate::config::{ensure_directory, AppConfig};
+use crate::config::{ensure_directory, AiProviderConfig, AppConfig};
 use crate::diagnostic_browser::{DiagnosticBrowser, DiagnosticBrowserLauncher};
 use crate::doctor::{
     AgentSourceReport, AuditReport, BackendReport, DoctorReport, GrantReport, MetadataReport,
@@ -78,7 +78,7 @@ pub struct AppRuntime {
     ocr: Arc<ProductionOcrService>,
     policy: Arc<RwLock<ExclusionPolicy>>,
     lifecycle: Arc<LifecycleService>,
-    adapters: AdapterAssembly,
+    adapters: Arc<AdapterAssembly>,
     runtime_scheduler: Arc<RuntimeScheduler>,
     ui_preferences: Arc<EncryptedUiSettings>,
 }
@@ -188,17 +188,21 @@ impl AppRuntime {
             .with_retention(RetentionPolicy::default())
             .context("invalid retention policy")?,
         );
-        let adapters = adapters::assemble(modules.clone());
-        let application = Arc::new(
-            ApplicationService::builder(store_trait.clone())
-                .catalog(store.clone())
-                .blob_store(blob_trait.clone())
-                .grant_store(grants.clone())
-                .audit_log(audit.clone() as Arc<dyn McpAuditLog>)
-                .clock(clock.clone())
-                .restore_backend(adapters.restore.clone())
-                .build(),
-        );
+        let adapters = Arc::new(adapters::assemble(modules.clone()));
+        let mut app_builder = ApplicationService::builder(store_trait.clone())
+            .catalog(store.clone())
+            .blob_store(blob_trait.clone())
+            .grant_store(grants.clone())
+            .audit_log(audit.clone() as Arc<dyn McpAuditLog>)
+            .clock(clock.clone())
+            .restore_backend(adapters.restore.clone());
+        if let AiProviderConfig::Command { program, args } = &config.ai_provider {
+            app_builder = app_builder.ai_provider(Arc::new(thendock_mcp::CommandAiProvider::new(
+                program.clone(),
+                args.clone(),
+            )));
+        }
+        let application = Arc::new(app_builder.build());
         let markers = Arc::new(EncryptedRunMarkerStore::new(
             config.markers_dir(),
             loaded_key.provider.clone(),
@@ -216,6 +220,7 @@ impl AppRuntime {
                 policy: policy.clone(),
                 lifecycle: lifecycle.clone(),
                 markers: markers.clone(),
+                adapters: adapters.clone(),
                 #[cfg(test)]
                 signal_probe,
             },
@@ -276,6 +281,19 @@ impl AppRuntime {
 
     pub fn application(&self) -> Arc<ApplicationService> {
         self.application.clone()
+    }
+
+    pub fn install_ai_provider(
+        &self,
+        provider: Arc<dyn thendock_mcp::CloudAiProvider>,
+    ) -> CoreResult<()> {
+        self.application
+            .enable_ai(provider)
+            .map_err(|error| CoreError::Unavailable(error.to_string()))
+    }
+
+    pub fn disable_ai_provider(&self) -> bool {
+        self.application.disable_ai()
     }
 
     pub fn audit(&self) -> Arc<JsonlAuditLog> {
@@ -639,6 +657,8 @@ impl AppRuntime {
                 activity: runtime_status.activity.clone(),
                 capture: runtime_status.capture.clone(),
                 retention: runtime_status.retention.clone(),
+                agent_sync: Some(runtime_status.agent_sync.clone()),
+                last_agent_sync: runtime_status.last_agent_sync.clone(),
                 capture_status: runtime_status.capture_status,
                 module_state: Some(module_state),
                 last_error: runtime_status.last_error.clone(),
@@ -670,10 +690,23 @@ impl AppRuntime {
                 enabled: adapters_allowed,
             },
             agent_sources,
-            ai: BackendReport {
-                backend: "none".to_owned(),
-                status: "not_configured".to_owned(),
-                detail: Some("AI is never called implicitly".to_owned()),
+            ai: if matches!(&self.config.ai_provider, AiProviderConfig::Command { .. })
+                && !self.application.ai_disabled()
+            {
+                BackendReport {
+                    backend: "command-explicit".to_owned(),
+                    status: "configured_on_demand".to_owned(),
+                    detail: Some(
+                        "Explicit opt-in AI provider; called only on explicit ask_ai request"
+                            .to_owned(),
+                    ),
+                }
+            } else {
+                BackendReport {
+                    backend: "none".to_owned(),
+                    status: "not_configured".to_owned(),
+                    detail: Some("AI is never called implicitly".to_owned()),
+                }
             },
             unknown_capabilities: unknown_capabilities(),
         })
@@ -1300,6 +1333,22 @@ impl UiModuleProvider for AppRuntime {
                 enabled_displays: capture.map(|value| value.enabled_displays).unwrap_or(0),
                 open_sessions: capture.map(|value| value.open_sessions).unwrap_or(0),
                 buffered_frame_bytes: capture.map(|value| value.buffered_frame_bytes).unwrap_or(0),
+                agent_sync_live: status.agent_sync.live,
+                agent_sync_runs: status.agent_sync.runs,
+                agent_sync_configured_sources: status
+                    .last_agent_sync
+                    .as_ref()
+                    .map(|summary| summary.configured_sources)
+                    .unwrap_or(0),
+                agent_sync_observations_inserted: status
+                    .last_agent_sync
+                    .as_ref()
+                    .map(|summary| summary.observations_inserted)
+                    .unwrap_or(0),
+                agent_sync_last_at: status
+                    .last_agent_sync
+                    .as_ref()
+                    .and_then(|summary| summary.synced_at),
             },
         })
     }
@@ -1489,6 +1538,7 @@ mod tests {
                 activity_retry_interval: Duration::from_secs(60),
                 supervisor_poll_interval,
                 resource_signal_poll_interval: Duration::from_secs(60),
+                agent_sync_interval: Duration::from_secs(300),
             },
             runtime.clock.clone(),
             runtime.recording.clone(),
@@ -2578,5 +2628,137 @@ mod tests {
         assert!(!runtime.runtime_status().running);
         assert!(!runtime.runtime_status().activity.live);
         assert!(!runtime.runtime_status().capture.live);
+    }
+
+    #[test]
+    fn ai_provider_defaults_off_supports_explicit_opt_in_and_disables_cleanly() {
+        use thendock_core::{Capabilities, Observation, PermissionSet, SourceKind, SourceRef};
+        use thendock_mcp::{
+            AiProviderCitation, AiProviderError, AiProviderResponse, AiRequest, AskRequest,
+            AskStatus, CloudAiProvider, GrantStore,
+        };
+
+        struct StubAiProvider;
+        impl CloudAiProvider for StubAiProvider {
+            fn query(&self, _request: AiRequest) -> Result<AiProviderResponse, AiProviderError> {
+                Ok(AiProviderResponse {
+                    answer: "Synthetic grounded answer".to_owned(),
+                    citations: vec![
+                        AiProviderCitation {
+                            evidence_id: "obs-ai-1".to_owned(),
+                        },
+                        AiProviderCitation {
+                            evidence_id: "obs-hallucinated".to_owned(),
+                        },
+                    ],
+                })
+            }
+        }
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let runtime = AppRuntime::open(
+            AppConfig::isolated(temp.path().join("data"))
+                .with_passphrase("synthetic-ai-optin-passphrase", true),
+        )
+        .expect("open default runtime");
+        assert_eq!(runtime.doctor().unwrap().ai.status, "not_configured");
+        assert_eq!(runtime.doctor().unwrap().ai.backend, "none");
+
+        let mut permissions = PermissionSet::new();
+        permissions.insert(PermissionScope::SearchMetadata);
+        permissions.insert(PermissionScope::ReadFileContent);
+        runtime
+            .grants()
+            .put(thendock_core::AgentGrant {
+                principal_id: "local-user".to_owned(),
+                permissions,
+                ..thendock_core::AgentGrant::default()
+            })
+            .expect("seed grant");
+        let now = runtime.clock.now();
+        runtime
+            .store()
+            .insert_observation(&Observation {
+                id: "obs-ai-1".to_owned(),
+                device_id: "dev-1".to_owned(),
+                source: SourceRef::new(SourceKind::Editor, "synthetic-editor"),
+                object_id: "obj-1".to_owned(),
+                observed_at: now,
+                recorded_at: now,
+                capabilities: Capabilities::view_only(),
+                title: Some("AlphaBuildNote".to_owned()),
+                app: Some("SyntheticCode".to_owned()),
+                project: Some("proj".to_owned()),
+                uri: None,
+                searchable_text: Some("ERROR_AI_TEST_42".to_owned()),
+                version: None,
+                git: None,
+                restore: None,
+                payload: serde_json::json!({}),
+            })
+            .expect("insert obs");
+
+        let principal = Principal {
+            id: "local-user".to_owned(),
+            kind: PrincipalKind::User,
+            display_name: None,
+        };
+        let req = AskRequest {
+            question: "ERROR_AI_TEST_42".to_owned(),
+            max_snippets: Some(3),
+            include_screenshots: false,
+            search: thendock_core::SearchQuery::default(),
+        };
+        let offline = runtime
+            .application()
+            .ask_ai(&principal, req.clone())
+            .expect("offline fallback");
+        assert_eq!(offline.status, AskStatus::Offline);
+        assert_eq!(offline.local_results.len(), 1);
+
+        // Explicit opt-in provider answers with verified citations and drops hallucinated ones.
+        runtime
+            .install_ai_provider(Arc::new(StubAiProvider))
+            .expect("install stub provider");
+        let answered = runtime
+            .application()
+            .ask_ai(&principal, req.clone())
+            .expect("answered");
+        assert_eq!(answered.status, AskStatus::Answered);
+        assert_eq!(
+            answered.answer.as_deref(),
+            Some("Synthetic grounded answer")
+        );
+        assert_eq!(answered.citations.len(), 1);
+        assert_eq!(answered.citations[0].evidence_id, "obs-ai-1");
+        assert_eq!(answered.unresolved_citations, 1);
+
+        // Disabling reverts cleanly to offline fallback.
+        assert!(runtime.disable_ai_provider());
+        let after_disable = runtime
+            .application()
+            .ask_ai(&principal, req)
+            .expect("offline after disable");
+        assert_eq!(after_disable.status, AskStatus::Offline);
+        assert_eq!(after_disable.error_code.as_deref(), Some("ai_disabled"));
+
+        // Audit trail records explicit ai_query entries.
+        let audit_text = std::fs::read_to_string(runtime.config().audit_path()).expect("audit log");
+        assert!(audit_text.contains("ai_query"));
+
+        // Config opt-in reports configured_on_demand without leaking binary path.
+        let opt_in = AppRuntime::open(
+            AppConfig::isolated(temp.path().join("data-optin"))
+                .with_passphrase("synthetic-ai-optin-passphrase-2", true)
+                .with_ai_command(r"C:\secret\local\ai-helper.exe", Vec::new()),
+        )
+        .expect("open opt-in runtime");
+        let ai_report = opt_in.doctor().unwrap().ai;
+        assert_eq!(ai_report.backend, "command-explicit");
+        assert_eq!(ai_report.status, "configured_on_demand");
+        assert!(!ai_report
+            .detail
+            .unwrap_or_default()
+            .contains("ai-helper.exe"));
     }
 }

@@ -24,6 +24,16 @@ pub(crate) enum OcrWorkerMode {
     },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AiProviderConfig {
+    #[default]
+    Disabled,
+    Command {
+        program: PathBuf,
+        args: Vec<String>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub data_dir: PathBuf,
@@ -33,6 +43,8 @@ pub struct AppConfig {
     pub key_source: KeySource,
     pub capture_tick_interval_secs: u64,
     pub retention_purge_interval_secs: u64,
+    pub agent_sync_interval_secs: u64,
+    pub ai_provider: AiProviderConfig,
     pub(crate) ocr_worker_mode: OcrWorkerMode,
 }
 
@@ -96,6 +108,9 @@ impl AppConfig {
             parse_interval("THENDOCK_CAPTURE_TICK_INTERVAL_SECS", 5, 1..=60)?;
         let retention_purge_interval_secs =
             parse_interval("THENDOCK_RETENTION_PURGE_INTERVAL_SECS", 3600, 60..=86_400)?;
+        let agent_sync_interval_secs =
+            parse_interval("THENDOCK_AGENT_SYNC_INTERVAL_SECS", 300, 30..=3600)?;
+        let ai_provider = parse_ai_provider_from_env()?;
         Ok(Self {
             data_dir,
             device_id,
@@ -104,6 +119,8 @@ impl AppConfig {
             key_source,
             capture_tick_interval_secs,
             retention_purge_interval_secs,
+            agent_sync_interval_secs,
+            ai_provider,
             ocr_worker_mode: OcrWorkerMode::ExternalWorker {
                 executable: None,
                 request_timeout: crate::ocr::DEFAULT_OCR_WORKER_TIMEOUT,
@@ -122,8 +139,23 @@ impl AppConfig {
             key_source: KeySource::Auto,
             capture_tick_interval_secs: 5,
             retention_purge_interval_secs: 3600,
+            agent_sync_interval_secs: 300,
+            ai_provider: AiProviderConfig::Disabled,
             ocr_worker_mode: OcrWorkerMode::IsolatedInProcess,
         }
+    }
+
+    pub fn with_ai_command(mut self, program: impl Into<PathBuf>, args: Vec<String>) -> Self {
+        self.ai_provider = AiProviderConfig::Command {
+            program: program.into(),
+            args,
+        };
+        self
+    }
+
+    pub fn with_agent_sync_interval_secs(mut self, seconds: u64) -> Self {
+        self.agent_sync_interval_secs = seconds.clamp(30, 3600);
+        self
     }
 
     pub fn with_passphrase(mut self, passphrase: impl AsRef<str>, fast_kdf: bool) -> Self {
@@ -243,6 +275,40 @@ fn parse_interval(
         ));
     }
     Ok(value)
+}
+
+fn parse_ai_provider_from_env() -> Result<AiProviderConfig, String> {
+    let enabled = env::var("THENDOCK_AI_ENABLED")
+        .ok()
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    if !enabled {
+        return Ok(AiProviderConfig::Disabled);
+    }
+    let command = env::var("THENDOCK_AI_COMMAND")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "THENDOCK_AI_ENABLED requires a non-empty THENDOCK_AI_COMMAND".to_owned())?;
+    if command.chars().any(char::is_control) {
+        return Err("THENDOCK_AI_COMMAND must not contain control characters".to_owned());
+    }
+    let args = match env::var("THENDOCK_AI_ARGS_JSON") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let parsed: Vec<String> = serde_json::from_str(&raw)
+                .map_err(|_| "THENDOCK_AI_ARGS_JSON must be a JSON string array".to_owned())?;
+            if parsed.iter().any(|arg| arg.chars().any(char::is_control)) {
+                return Err(
+                    "THENDOCK_AI_ARGS_JSON entries must not contain control characters".to_owned(),
+                );
+            }
+            parsed
+        }
+        _ => Vec::new(),
+    };
+    Ok(AiProviderConfig::Command {
+        program: PathBuf::from(command),
+        args,
+    })
 }
 
 fn default_data_dir() -> Result<PathBuf, String> {
