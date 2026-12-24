@@ -149,9 +149,9 @@ The focused tests verify:
 | Complete Rust workspace/all targets | `PASS` | Three consecutive clean rounds; one explicit long benchmark remains ignored |
 | Project skill search smoke | `FAIL` | Shared baseline UTC/default-date defect tracked by A01; run reported `cleaned: true` |
 | Real Windows record/search/image/restart, explicit consent, pause and OCR | `PASS` | Authorized Windows 11 isolated virtual-desktop runs (cross-process consent report on candidate `0f4b2d9`; earlier record/OCR reports were not candidate-bound); synthetic target only |
-| Real Windows privacy sentinel and policy masking | `PASS` | Authorized run on candidate `3f40bcd`: stored 1707×1067 evidence masked 100% on the sensitive half, public OCR marker hit once, private marker absent from search and plaintext data/logs |
-| Real Windows lock/unlock gap boundary | `BLOCKED` | No guaranteed remote unlock path; no lock action was attempted |
-| Real thumbnail independent decode | `BLOCKED` | Authorized UI does not expose encrypted thumbnail content; synthetic independent readback now covers the production derivation path, but no candidate-bound real encrypted thumbnail was read from an authorized dedicated environment |
+| Real Windows privacy sentinel and policy masking | `PASS` | Authorized runs: legacy sentinel check on `3f40bcd`, plus full 26/26 controlled-session Path 2B run on unified candidate `8bfec7c4b585890f0902c2188ca432d3b68a5356` (ZIP `ffb346b6f330acb13b950f6e0d8855f019543671aed31daa7c142f1178cfaeef`): `401 session_required`, pre-consent `403` & zero growth, real `Windows.Media.Ocr` public EN/ZH hits (`ocr_text_length=84`), `0` private sentinel hits, `1707x1067` original mask (`sensitive_black_ratio=1.0`, `public_non_black_ratio=0.986729`), encrypted thumbnail blob present (`thumb_blob_count=1`), pause/resume, cross-process decline/restart/grant/manual-pause guard, `11` files / `4` `.tdf` blobs with `0` plaintext leaks and `0` PNG magic headers, clean close & cleanup (`vd` `4 -> 5 -> 4`) |
+| Real Windows lock/unlock gap boundary | `BLOCKED` | No guaranteed remote unlock path; no `Win+L` action was attempted; `#25` remains OPEN |
+| Real thumbnail independent decode | `SKIPPED` | Authorized UI does not expose encrypted thumbnail content; encrypted thumbnail blob existence was verified on `8bfec7c`, and synthetic independent readback covers the production derivation path |
 
 ## Gotchas
 

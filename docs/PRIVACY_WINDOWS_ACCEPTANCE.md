@@ -237,4 +237,29 @@ pwsh -NoProfile -File scripts/verify-privacy-sentinel.ps1
 | 缩略图独立读取 | `SKIPPED` | 授权 UI 不暴露加密缩略图内容；共享生产捕获回归验证遮罩先于缩略图和 OCR 派生 |
 | 真实锁屏/解锁 | `BLOCKED` | 无保证可恢复的远程解锁路径，本轮未执行锁屏，不得以合成锁状态替代 |
 
-上述实测只证明合成目标上的行为；#25 仍因真实锁屏/解锁缺口保持开放。
+### 授权受控会话全流程实测（`8bfec7c`）
+
+候选 `8bfec7c4b585890f0902c2188ca432d3b68a5356`（`ThenDock-Beta-0.1.0-windows-x64.zip`
+SHA-256 `ffb346b6f330acb13b950f6e0d8855f019543671aed31daa7c142f1178cfaeef`，
+`thendock.exe` SHA-256
+`cbf124ebdb40dc0c8d954cd7421ae120bd855462adf832dccddde60c67bfdc1a`），
+在授权 Windows 11 隔离虚拟桌面（`4 → 5 → 4`，`2560x1600`）经由
+`scripts/start-privacy-acceptance-session.ps1 -AuthorizedDedicatedEnvironment`
+（一次性 `stdin` 管道会话、`THENDOCK_KEY_PROVIDER=dpapi`、独立临时数据目录）执行
+Path 2B 完整隐私验收，**26/26 项检查全部 `PASS`**：
+
+| 检查 | 结果 | 脱敏观察 |
+|---|---|---|
+| 启动鉴权与默认未同意 | `PASS` | `doctor=ok`；匿名 `GET /healthz` 返回 `401 session_required`；启动态 `consent=undecided`、`paused=true`、`activity_live=false`、`capture_live=false` |
+| 未同意前拒恢复与零增长 | `PASS` | 恢复请求返回 HTTP `403`；等待后观测、视觉证据与密文 blob 均保持 `0` |
+| 显式同意与实时捕获 | `PASS` | `consent=granted`、`paused=false`、`activity_live=true`、`capture_live=true`；启用 `ocr` 后生成视觉证据 |
+| 真实 OCR 与敏感排除 | `PASS` | 真实 `Windows.Media.Ocr`（`ocr_text_length=84`）命中公开英文 `ALPHA`、`THENDOCK`、`9124`、`synthetic` 与中文 `合成隐私验收测试`（API/CLI 视觉命中 `1/1`）；命中内置 `payment` 规则的受保护合成标记 `OMEGA` 与哨兵在 OCR 布尔核对、API 与 CLI 中均为 `0` 命中 |
+| 落盘原图遮罩与加密缩略图 | `PASS` | `1707×1067` 原图（`28657` 字节）敏感半区纯黑像素比例 `1.0`，公开半区非黑比例 `0.986729`（深色文本像素比例 `0.014259`）；对应加密缩略图 blob（`*2d7468756d62.tdf`）已生成（`blob_count=2`、`thumb_blob_count=1`） |
+| 暂停、恢复与跨进程撤权 | `PASS` | 手动暂停零增长并可恢复；跨进程 `consent --decline` 后监督周期内停采且零增长，历史仍可检索；禁用 `ocr` 并在关闭会话后释放监听 |
+| 重启持久与手动暂停保护 | `PASS` | 换端口重启后匿名 `/healthz` 仍为 `401 session_required`，保持 `denied`/`paused`/`ocr` 禁用且历史可检索；跨进程 `consent --grant` 可重新启动，手动暂停后重复 `grant` 不覆盖暂停（`paused=true`、`runtime_status=paused`、零新增） |
+| 静态密文与输出扫描 | `PASS` | 双会话均 `graceful_window_close` 且监听释放；扫描隔离数据目录 `11` 个文件（含 `4` 个 `.tdf` blob）与全部会话输出，明文哨兵命中 `0`、`.tdf` 内 PNG 文件头命中 `0` |
+| 隔离与清理 | `PASS` | 虚拟桌面恢复 `4 → 5 → 4`，临时数据目录已移除，残留 `thendock`/`thendock-ui` 进程数为 `0` |
+| 缩略图独立 UI 解码 | `SKIPPED` | 授权 UI 不暴露加密缩略图内容；加密缩略图存在性与静态扫描已实测通过，遮罩先于缩略图派生由共享生产捕获回归覆盖 |
+| 真实锁屏/解锁（`Win+L`） | `BLOCKED` | 远端无人值守环境无保证可恢复的解锁路径，本轮未执行锁屏，不得以合成锁状态替代 |
+
+上述实测只证明隔离合成目标上的行为；#25 仍因真实 `Win+L` 锁屏/解锁缺口保持开放。
