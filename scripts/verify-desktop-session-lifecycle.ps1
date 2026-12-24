@@ -136,6 +136,54 @@ function Test-OpenPredicate {
     )
 }
 
+function Initialize-IsolatedTrayGrant {
+    param(
+        [Parameter(Mandatory)][string]$Executable,
+        [Parameter(Mandatory)][string]$DataDirectory,
+        [int]$TimeoutSeconds = 30
+    )
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $Executable
+    $startInfo.WorkingDirectory = Split-Path -Parent $Executable
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    foreach ($argument in @(
+        '--data-dir', $DataDirectory, 'grant',
+        '--bootstrap-admin', '--agent-id', 'verify',
+        '--permission', 'manage,search_metadata', '--json'
+    )) {
+        [void]$startInfo.ArgumentList.Add($argument)
+    }
+    $startInfo.Environment['THENDOCK_DATA_DIR'] = $DataDirectory
+    $startInfo.Environment['THENDOCK_KEY_PROVIDER'] = 'dpapi'
+    [void]$startInfo.Environment.Remove('THENDOCK_ALLOW_FAST_KDF')
+    [void]$startInfo.Environment.Remove('THENDOCK_TEST_FAST_KDF')
+    [void]$startInfo.Environment.Remove('THENDOCK_PASSPHRASE')
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        throw 'tray_grant_process_start_failed'
+    }
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    try {
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill($true) } catch {}
+            [void]$process.WaitForExit(5000)
+            throw 'tray_grant_timeout'
+        }
+        $null = $stdoutTask.GetAwaiter().GetResult()
+        $null = $stderrTask.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) {
+            throw 'tray_grant_bootstrap_failed'
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Start-IsolatedTray {
     param(
         [Parameter(Mandatory)][string]$Executable,
@@ -157,6 +205,8 @@ function Start-IsolatedTray {
     $startInfo.Environment['THENDOCK_DATA_DIR'] = $DataDirectory
     $startInfo.Environment['THENDOCK_KEY_PROVIDER'] = 'dpapi'
     [void]$startInfo.Environment.Remove('THENDOCK_ALLOW_FAST_KDF')
+    [void]$startInfo.Environment.Remove('THENDOCK_TEST_FAST_KDF')
+    [void]$startInfo.Environment.Remove('THENDOCK_PASSPHRASE')
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     if (-not $process.Start()) {
@@ -385,6 +435,11 @@ try {
     $tempToken = [guid]::NewGuid().ToString('N')
     $tempDataPath = Join-Path ([IO.Path]::GetTempPath()) "thendock-desktop-acceptance-$tempToken"
     $tempDataDirectory = Resolve-SafeDirectoryPath -Path $tempDataPath
+
+    Initialize-IsolatedTrayGrant `
+        -Executable $resolvedExe `
+        -DataDirectory $tempDataDirectory `
+        -TimeoutSeconds $OperationTimeoutSeconds
 
     $trayProcess = Start-IsolatedTray -Executable $resolvedExe -DataDirectory $tempDataDirectory
     $rootIdentity = Get-DesktopRootIdentity -ProcessId $trayProcess.Id
