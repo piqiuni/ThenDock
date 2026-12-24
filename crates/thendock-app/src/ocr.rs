@@ -2188,8 +2188,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn runtime_module_observer_enables_persisted_ocr_without_an_http_request() {
+        struct HealthyProbe;
+        impl crate::system_signals::ResourceSignalProbe for HealthyProbe {
+            fn sample(&self, now: thendock_core::Timestamp) -> thendock_resource::ResourceSignals {
+                thendock_resource::ResourceSignals::healthy(now, u64::MAX)
+            }
+        }
+
         let _serial = serial_ocr_test();
-        let (_temp, _config, runtime) = fixture();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-ocr-observer-passphrase", true);
+        let runtime = AppRuntime::open_with_signal_probe_for_test(config, Arc::new(HealthyProbe))
+            .expect("open runtime with deterministic healthy signal probe");
         seed_evidence_bytes(
             &runtime,
             "ocr-observer",

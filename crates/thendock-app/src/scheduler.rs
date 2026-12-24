@@ -34,6 +34,7 @@ pub struct RuntimeSchedulerConfig {
     pub retention_purge_interval: Duration,
     pub activity_retry_interval: Duration,
     pub supervisor_poll_interval: Duration,
+    pub resource_signal_poll_interval: Duration,
 }
 
 impl Default for RuntimeSchedulerConfig {
@@ -43,6 +44,7 @@ impl Default for RuntimeSchedulerConfig {
             retention_purge_interval: Duration::from_secs(3600),
             activity_retry_interval: Duration::from_secs(5),
             supervisor_poll_interval: Duration::from_millis(250),
+            resource_signal_poll_interval: Duration::from_secs(5),
         }
     }
 }
@@ -54,6 +56,10 @@ impl RuntimeSchedulerConfig {
             ("retention_purge_interval", self.retention_purge_interval),
             ("activity_retry_interval", self.activity_retry_interval),
             ("supervisor_poll_interval", self.supervisor_poll_interval),
+            (
+                "resource_signal_poll_interval",
+                self.resource_signal_poll_interval,
+            ),
         ] {
             if value.is_zero() {
                 return Err(RuntimeSchedulerError::InvalidConfig(format!(
@@ -256,6 +262,7 @@ pub type ActivityFactory =
     Arc<dyn Fn() -> Result<Box<dyn SchedulerActivity>, String> + Send + Sync>;
 pub type CaptureFactory = Arc<dyn Fn() -> Result<Box<dyn SchedulerCapture>, String> + Send + Sync>;
 pub type ModuleStateObserver = Arc<dyn Fn(&ModuleStateSnapshot) + Send + Sync>;
+pub type ResourceSignalEvaluator = Arc<dyn Fn(Timestamp) -> ModuleStateSnapshot + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RuntimeSchedulerHooks {
@@ -266,6 +273,7 @@ pub struct RuntimeSchedulerHooks {
     pub consent_source: Option<Arc<dyn ConsentSource>>,
     pub module_source: Option<Arc<dyn ModuleStateSource>>,
     pub module_observer: Option<ModuleStateObserver>,
+    pub resource_signal_evaluator: Option<ResourceSignalEvaluator>,
 }
 
 impl RuntimeSchedulerHooks {
@@ -283,6 +291,7 @@ impl RuntimeSchedulerHooks {
             consent_source: None,
             module_source: None,
             module_observer: None,
+            resource_signal_evaluator: None,
         }
     }
 
@@ -298,6 +307,11 @@ impl RuntimeSchedulerHooks {
 
     pub fn with_module_observer(mut self, observer: ModuleStateObserver) -> Self {
         self.module_observer = Some(observer);
+        self
+    }
+
+    pub fn with_resource_signal_evaluator(mut self, evaluator: ResourceSignalEvaluator) -> Self {
+        self.resource_signal_evaluator = Some(evaluator);
         self
     }
 }
@@ -492,6 +506,7 @@ struct LiveTasks {
     next_capture_attempt: Option<Timestamp>,
     next_capture: Option<Timestamp>,
     next_retention: Option<Timestamp>,
+    next_signal_poll: Option<Timestamp>,
     capture_state: RecordingState,
 }
 
@@ -507,6 +522,7 @@ impl LiveTasks {
             next_capture_attempt: Some(now),
             next_capture: (capture_state == RecordingState::Active).then_some(now),
             next_retention: Some(now),
+            next_signal_poll: Some(now),
             capture_state,
         }
     }
@@ -594,6 +610,15 @@ fn run_worker(
         let controller_ok = refresh_recording_state(&context, &mut last_state);
         let consent_granted =
             sync_capture_consent(&context, &mut live, now, controller_ok, consent_allowed);
+        if let Some(evaluator) = context.hooks.resource_signal_evaluator.as_ref() {
+            if live.next_signal_poll.is_some_and(|due| now >= due) {
+                let _ = evaluator(now);
+                live.next_signal_poll = Some(add_interval(
+                    now,
+                    context.config.resource_signal_poll_interval,
+                ));
+            }
+        }
         let module_state = context
             .hooks
             .module_source
@@ -1263,6 +1288,7 @@ fn cleanup_worker(
         tasks.next_capture_attempt = None;
         tasks.next_capture = None;
         tasks.next_retention = None;
+        tasks.next_signal_poll = None;
     }
     if let Some(id) = subscription_id {
         let _ = context.recording.unsubscribe(id);
@@ -1361,6 +1387,7 @@ mod tests {
             retention_purge_interval: retention,
             activity_retry_interval: Duration::from_secs(60),
             supervisor_poll_interval: Duration::from_millis(5),
+            resource_signal_poll_interval: Duration::from_secs(60),
         }
     }
 
@@ -2351,5 +2378,223 @@ mod tests {
         assert!(deleted.observations.is_empty());
         assert!(deleted.visual_evidence.is_empty());
         drop(restarted);
+    }
+
+    #[test]
+    fn scheduler_signal_evaluator_degrades_and_recovers_without_reenabling_user_disabled_module() {
+        use thendock_privacy::{PassphraseConfig, PassphraseKeyProvider, RecordingController};
+        use thendock_resource::{ResourcePolicy, ResourceSignals};
+
+        struct MutableClock(Mutex<Timestamp>);
+        impl MutableClock {
+            fn set(&self, at: Timestamp) {
+                *self.0.lock().unwrap() = at;
+            }
+        }
+        impl Clock for MutableClock {
+            fn now(&self) -> Timestamp {
+                *self.0.lock().unwrap()
+            }
+        }
+        struct StubActivity;
+        impl SchedulerActivity for StubActivity {
+            fn set_paused(&mut self, _paused: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct StubCapture(Arc<Mutex<Vec<bool>>>);
+        impl SchedulerCapture for StubCapture {
+            fn start(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn tick(&mut self, _context: &CaptureContext) -> Result<CaptureOutcome, String> {
+                Ok(CaptureOutcome {
+                    sampled_at: t0(),
+                    events: Vec::new(),
+                    gap_ids_touched: Vec::new(),
+                })
+            }
+            fn set_compression_enabled(&mut self, enabled: bool) {
+                self.0.lock().unwrap().push(enabled);
+            }
+            fn stop(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct StubRetention;
+        impl SchedulerRetention for StubRetention {
+            fn purge(&self, _now: Timestamp) -> Result<DeleteReport, String> {
+                Ok(DeleteReport::default())
+            }
+        }
+        struct StubContext;
+        impl CaptureContextProvider for StubContext {
+            fn context(&self, state: RecordingState) -> Result<CaptureContext, String> {
+                Ok(CaptureContext {
+                    recording_state: state,
+                    ..CaptureContext::default()
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let keys = PassphraseKeyProvider::create_with_config(
+            "synthetic-scheduler-signal-passphrase",
+            PassphraseConfig::fast_for_tests(),
+        )
+        .expect("create key");
+        keys.unlock("synthetic-scheduler-signal-passphrase")
+            .expect("unlock key");
+        let clock = Arc::new(MutableClock(Mutex::new(t0())));
+        let modules = Arc::new(crate::modules::ModuleController::new(
+            temp.path().join("policy"),
+            Arc::new(keys),
+            clock.clone(),
+            ResourcePolicy::balanced(),
+        ));
+        // User explicitly disables Indexing; Compression stays user-enabled.
+        modules
+            .set_enabled(ResourceModule::Indexing, false)
+            .expect("disable indexing");
+        let next_signal = Arc::new(Mutex::new(ResourceSignals::healthy(t0(), u64::MAX)));
+        let signal_ref = next_signal.clone();
+        let last_eval_at = Arc::new(Mutex::new(None));
+        let last_eval_at_ref = last_eval_at.clone();
+        let modules_ref = modules.clone();
+        let compression_calls = Arc::new(Mutex::new(Vec::new()));
+        let compression_calls_ref = compression_calls.clone();
+        let recording = Arc::new(RecordingController::with_clock_and_capture_consent(
+            clock.clone(),
+            true,
+        ));
+        let scheduler = RuntimeScheduler::new(
+            RuntimeSchedulerConfig {
+                capture_tick_interval: Duration::from_secs(60),
+                retention_purge_interval: Duration::from_secs(3600),
+                activity_retry_interval: Duration::from_millis(50),
+                supervisor_poll_interval: Duration::from_millis(10),
+                resource_signal_poll_interval: Duration::from_millis(10),
+            },
+            clock.clone(),
+            recording,
+            RuntimeSchedulerHooks::new(
+                Arc::new(|| Ok(Box::new(StubActivity) as Box<dyn SchedulerActivity>)),
+                Arc::new(move || {
+                    Ok(Box::new(StubCapture(compression_calls_ref.clone()))
+                        as Box<dyn SchedulerCapture>)
+                }),
+                Arc::new(StubRetention),
+                Arc::new(StubContext),
+            )
+            .with_module_source(modules.clone())
+            .with_resource_signal_evaluator(Arc::new(move |_now| {
+                let sample = signal_ref.lock().unwrap().clone();
+                let snapshot = modules_ref.evaluate_resource_signals(&sample);
+                *last_eval_at_ref.lock().unwrap() = Some(sample.at);
+                snapshot
+            })),
+        )
+        .expect("build scheduler");
+
+        scheduler.start().expect("start scheduler");
+        let wait_until = |pred: &dyn Fn(&ModuleStateSnapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(state) = scheduler.status().module_state.as_ref() {
+                    if pred(state) {
+                        return state.clone();
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for module state"
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        // Initial healthy state: Compression allowed, Indexing user-disabled.
+        let initial = wait_until(&|state| {
+            state
+                .effective_modules
+                .contains(&ResourceModule::Compression)
+                && !state.effective_modules.contains(&ResourceModule::Indexing)
+        });
+        assert_eq!(initial.capture_interval_multiplier(), 1.0);
+
+        // Battery + high load + gaming: Compression deferred, interval scaled up.
+        let t1 = t0() + ChronoDuration::seconds(1);
+        clock.set(t1);
+        let mut degraded_sig = ResourceSignals::healthy(t1, u64::MAX);
+        degraded_sig.on_battery = true;
+        degraded_sig.cpu_load_pct = 90.0;
+        degraded_sig.gaming = true;
+        *next_signal.lock().unwrap() = degraded_sig;
+        let degraded = wait_until(&|state| {
+            !state
+                .effective_modules
+                .contains(&ResourceModule::Compression)
+                && state.capture_interval_multiplier() >= 4.0
+        });
+        assert!(!degraded
+            .effective_modules
+            .contains(&ResourceModule::Indexing));
+
+        // Presentation + low disk: ScreenCapture itself is suspended.
+        let t2 = t0() + ChronoDuration::seconds(2);
+        clock.set(t2);
+        let mut suspended_sig = ResourceSignals::healthy(t2, 1024);
+        suspended_sig.presentation = true;
+        *next_signal.lock().unwrap() = suspended_sig;
+        let suspended = wait_until(&|state| {
+            !state
+                .effective_modules
+                .contains(&ResourceModule::ScreenCapture)
+        });
+        assert!(!suspended
+            .effective_modules
+            .contains(&ResourceModule::Indexing));
+
+        // Full healthy recovery past 60s hold: wait until the evaluator observes
+        // `t_recover_start`, then advance past the 60s hold and confirm
+        // Compression & ScreenCapture recover while user-disabled Indexing stays off.
+        let t_recover_start = t0() + ChronoDuration::seconds(3);
+        clock.set(t_recover_start);
+        *next_signal.lock().unwrap() = ResourceSignals::healthy(t_recover_start, u64::MAX);
+        let recover_deadline = Instant::now() + Duration::from_secs(3);
+        while *last_eval_at.lock().unwrap() != Some(t_recover_start) {
+            assert!(
+                Instant::now() < recover_deadline,
+                "timed out waiting for t_recover_start evaluation"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let t_recovered = t0() + ChronoDuration::seconds(70);
+        clock.set(t_recovered);
+        *next_signal.lock().unwrap() = ResourceSignals::healthy(t_recovered, u64::MAX);
+        let recovered = wait_until(&|state| {
+            state
+                .effective_modules
+                .contains(&ResourceModule::ScreenCapture)
+                && state
+                    .effective_modules
+                    .contains(&ResourceModule::Compression)
+        });
+        assert_eq!(recovered.capture_interval_multiplier(), 1.0);
+        assert!(!recovered
+            .configured_modules
+            .contains(&ResourceModule::Indexing));
+        assert!(!recovered
+            .effective_modules
+            .contains(&ResourceModule::Indexing));
+        assert!(!recovered.availability(ResourceModule::Indexing).allowed);
+
+        scheduler.stop().expect("stop scheduler");
+        let calls = compression_calls.lock().unwrap();
+        assert!(calls.contains(&true));
+        assert!(calls.contains(&false));
     }
 }

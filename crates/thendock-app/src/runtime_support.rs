@@ -32,6 +32,7 @@ use crate::scheduler::{
     SchedulerCapture, SchedulerRetention,
 };
 use crate::storage_budget::StorageBudgetMonitor;
+use crate::system_signals::default_signal_probe;
 
 const MAX_RELATED_OBSERVATIONS: usize = 8;
 const RELATED_OBSERVATION_TTL_SECS: i64 = 60;
@@ -679,6 +680,8 @@ pub(crate) struct ProductionRuntimeDependencies {
     pub policy: Arc<RwLock<ExclusionPolicy>>,
     pub lifecycle: Arc<LifecycleService>,
     pub markers: Arc<EncryptedRunMarkerStore>,
+    #[cfg(test)]
+    pub signal_probe: Option<Arc<dyn crate::system_signals::ResourceSignalProbe>>,
 }
 
 pub(crate) fn build_production_scheduler(
@@ -696,6 +699,8 @@ pub(crate) fn build_production_scheduler(
         policy,
         lifecycle,
         markers,
+        #[cfg(test)]
+        signal_probe,
     } = dependencies;
     let inventory = Arc::new(SharedActivityState::new());
     let idle_threshold = ActivityConfig::default().idle_threshold();
@@ -791,14 +796,42 @@ pub(crate) fn build_production_scheduler(
         idle_threshold,
         storage_budget.clone(),
     ));
+    let store_for_observer = store.clone();
     let retention = Arc::new(
-        StoreLifecycleRetention::new(store, blobs, lifecycle).with_storage_budget(storage_budget),
+        StoreLifecycleRetention::new(store, blobs, lifecycle)
+            .with_storage_budget(storage_budget.clone()),
     );
     let consent_source: Arc<dyn ConsentSource> = consent_store;
+    #[cfg(test)]
+    let signal_probe = signal_probe.unwrap_or_else(|| default_signal_probe(storage_budget));
+    #[cfg(not(test))]
+    let signal_probe = default_signal_probe(storage_budget);
+    let modules_for_signals = modules.clone();
+    let resource_signal_evaluator: crate::scheduler::ResourceSignalEvaluator =
+        Arc::new(move |now| {
+            let signals = signal_probe.sample(now);
+            modules_for_signals.evaluate_resource_signals(&signals)
+        });
     let module_source: Arc<dyn ModuleStateSource> = modules;
     let ocr_for_modules = ocr;
-    let module_observer: crate::scheduler::ModuleStateObserver = Arc::new(move |_state| {
+    let last_indexing_allowed = Mutex::new(None);
+    let module_observer: crate::scheduler::ModuleStateObserver = Arc::new(move |state| {
         let _ = ocr_for_modules.sync_module_availability();
+        let indexing_allowed =
+            !state.fail_closed && state.effective_modules.contains(&ResourceModule::Indexing);
+        let transitioned_to_enabled = {
+            let mut last = last_indexing_allowed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let transitioned = *last != Some(true) && indexing_allowed;
+            *last = Some(indexing_allowed);
+            transitioned
+        };
+        store_for_observer.set_indexing_enabled(indexing_allowed);
+        if indexing_allowed && (transitioned_to_enabled || store_for_observer.search_index_dirty())
+        {
+            let _ = store_for_observer.sync_search_index(64);
+        }
     });
     RuntimeScheduler::new(
         RuntimeSchedulerConfig {
@@ -811,7 +844,8 @@ pub(crate) fn build_production_scheduler(
         RuntimeSchedulerHooks::new(activity_factory, capture_factory, retention, context)
             .with_consent_source(consent_source)
             .with_module_source(module_source)
-            .with_module_observer(module_observer),
+            .with_module_observer(module_observer)
+            .with_resource_signal_evaluator(resource_signal_evaluator),
     )
 }
 

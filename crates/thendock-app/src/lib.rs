@@ -23,6 +23,7 @@ pub mod runtime;
 mod runtime_support;
 pub mod scheduler;
 mod storage_budget;
+mod system_signals;
 mod tray;
 mod ui_host;
 mod ui_preferences;

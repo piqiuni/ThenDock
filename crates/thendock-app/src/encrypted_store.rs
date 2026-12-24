@@ -5,6 +5,7 @@ mod search;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -13,8 +14,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thendock_core::{
     BlobStore, ContextQuery, ContextResult, ContextStore, CoreError, CoreResult, DeleteFilter,
-    DeleteReport, Gap, ImportReport, Observation, SearchQuery, SearchResult, StoreStats,
-    SyntheticScene, TimeRange, VisualEvidence, WorkspaceSnapshot,
+    DeleteReport, Gap, ImportReport, Observation, SearchQuery, SearchResult, SourceKind,
+    StoreStats, SyntheticScene, TimeRange, Timestamp, VisualEvidence, WorkspaceSnapshot,
 };
 use thendock_mcp::{ContextCatalog, ServiceError, ServiceResult};
 use thendock_privacy::{FieldCipher, KeyProvider};
@@ -53,6 +54,14 @@ const OCR_INDEX_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS encrypted_ocr_index
     envelope BLOB NOT NULL
 ) WITHOUT ROWID;"#;
 const OCR_INDEX_AAD_DOMAIN: &[u8] = b"thendock:ocr-index:v1:";
+const SEARCH_INDEX_SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS encrypted_search_index (
+    kind TEXT NOT NULL
+        CHECK(kind IN ('observation', 'visual_evidence')),
+    object_key BLOB NOT NULL CHECK(length(object_key) = 32),
+    envelope BLOB NOT NULL,
+    PRIMARY KEY(kind, object_key)
+) WITHOUT ROWID;"#;
+const SEARCH_INDEX_AAD_DOMAIN: &[u8] = b"thendock:search-index:v1:";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct OcrIndexRecord {
@@ -62,10 +71,31 @@ pub(super) struct OcrIndexRecord {
     pub(super) derived: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct SearchIndexRecord {
+    pub(super) kind: String,
+    pub(super) id: String,
+    pub(super) timestamp: Timestamp,
+    pub(super) source_kind: Option<SourceKind>,
+    pub(super) app_key: Option<String>,
+    pub(super) project_key: Option<String>,
+    pub(super) normalized_text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchIndexStats {
+    pub enabled: bool,
+    pub indexed_records: usize,
+    pub total_indexable_records: usize,
+    pub pending_records: usize,
+}
+
 pub struct EncryptedSqliteContextStore {
     path: PathBuf,
     keys: Arc<dyn KeyProvider>,
     blobs: Option<Arc<dyn BlobStore>>,
+    indexing_enabled: AtomicBool,
+    search_index_dirty: AtomicBool,
     state: Mutex<StoreState>,
 }
 
@@ -97,6 +127,8 @@ impl EncryptedSqliteContextStore {
             path,
             keys,
             blobs,
+            indexing_enabled: AtomicBool::new(true),
+            search_index_dirty: AtomicBool::new(false),
             state: Mutex::new(StoreState { connection }),
         })
     }
@@ -199,6 +231,7 @@ fn initialize_schema(
     )?;
     ensure_table_columns(connection, "encrypted_context_meta", &["name", "value"])?;
     initialize_ocr_index_schema(connection)?;
+    initialize_search_index_schema(connection)?;
     verify_key_check(connection, cipher)?;
     Ok(())
 }
@@ -211,6 +244,17 @@ fn initialize_ocr_index_schema(connection: &Connection) -> CoreResult<()> {
         connection,
         "encrypted_ocr_index",
         &["object_key", "envelope"],
+    )
+}
+
+fn initialize_search_index_schema(connection: &Connection) -> CoreResult<()> {
+    connection
+        .execute_batch(SEARCH_INDEX_SCHEMA)
+        .map_err(db_error)?;
+    ensure_table_columns(
+        connection,
+        "encrypted_search_index",
+        &["kind", "object_key", "envelope"],
     )
 }
 
@@ -369,22 +413,123 @@ fn cipher_for(keys: &dyn KeyProvider) -> CoreResult<FieldCipher> {
 }
 
 impl EncryptedSqliteContextStore {
+    pub fn set_indexing_enabled(&self, enabled: bool) {
+        let was_enabled = self.indexing_enabled.swap(enabled, Ordering::AcqRel);
+        if enabled && !was_enabled {
+            self.search_index_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn indexing_enabled(&self) -> bool {
+        self.indexing_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn search_index_dirty(&self) -> bool {
+        self.search_index_dirty.load(Ordering::Acquire)
+    }
+
+    pub fn search_index_stats(&self) -> CoreResult<SearchIndexStats> {
+        let _ = self.cipher()?;
+        let state = self.lock_state()?;
+        let total_indexable_records = count_records(&state.connection, KIND_OBSERVATION)?
+            .saturating_add(count_records(&state.connection, KIND_VISUAL_EVIDENCE)?);
+        let indexed_records =
+            count_search_index_records(&state.connection, KIND_OBSERVATION)?.saturating_add(
+                count_search_index_records(&state.connection, KIND_VISUAL_EVIDENCE)?,
+            );
+        Ok(SearchIndexStats {
+            enabled: self.indexing_enabled(),
+            indexed_records,
+            total_indexable_records,
+            pending_records: total_indexable_records.saturating_sub(indexed_records),
+        })
+    }
+
+    /// Incrementally populates missing encrypted search-index entries when
+    /// `ResourceModule::Indexing` is active. Returns immediately with `Ok(0)`
+    /// when indexing is disabled.
+    pub fn sync_search_index(&self, max_batch: usize) -> CoreResult<usize> {
+        if !self.indexing_enabled() || max_batch == 0 {
+            return Ok(0);
+        }
+        let cipher = self.cipher()?;
+        let state = self.lock_state()?;
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let limit = i64::try_from(max_batch).unwrap_or(i64::MAX);
+        let pending = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT r.kind, r.object_key, r.envelope
+                     FROM encrypted_context_records r
+                     WHERE r.kind IN ('observation', 'visual_evidence')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM encrypted_search_index i
+                           WHERE i.kind = r.kind AND i.object_key = r.object_key
+                       )
+                     LIMIT ?1",
+                )
+                .map_err(db_error)?;
+            let rows = statement
+                .query_map([limit], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(db_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?
+        };
+        let mut inserted = 0_usize;
+        for (kind, object_key, envelope) in &pending {
+            match kind.as_str() {
+                KIND_OBSERVATION => {
+                    let obs = decrypt_record::<Observation>(&cipher, object_key, envelope)?;
+                    put_search_index_record(
+                        &transaction,
+                        &cipher,
+                        &index_record_for_observation(&obs),
+                    )?;
+                    inserted += 1;
+                }
+                KIND_VISUAL_EVIDENCE => {
+                    let ev = decrypt_record::<VisualEvidence>(&cipher, object_key, envelope)?;
+                    put_search_index_record(&transaction, &cipher, &index_record_for_visual(&ev))?;
+                    inserted += 1;
+                }
+                _ => {}
+            }
+        }
+        transaction.commit().map_err(db_error)?;
+        if pending.len() < max_batch {
+            self.search_index_dirty.store(false, Ordering::Release);
+        }
+        Ok(inserted)
+    }
+
     pub fn insert_captured_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<bool> {
         let cipher = self.cipher()?;
         let state = self.lock_state()?;
         let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
         let inserted = insert_record::<VisualEvidence>(&transaction, &cipher, evidence)?;
-        if inserted && evidence.duplicate_of.is_none() {
-            put_ocr_index_record(
-                &transaction,
-                &cipher,
-                &OcrIndexRecord {
-                    evidence_id: evidence.id.clone(),
-                    content_hash: evidence.content_hash.clone(),
-                    original_ocr_text: evidence.ocr_text.clone(),
-                    derived: false,
-                },
-            )?;
+        if inserted {
+            if self.indexing_enabled() {
+                put_search_index_record(&transaction, &cipher, &index_record_for_visual(evidence))?;
+            } else {
+                self.search_index_dirty.store(true, Ordering::Release);
+            }
+            if evidence.duplicate_of.is_none() {
+                put_ocr_index_record(
+                    &transaction,
+                    &cipher,
+                    &OcrIndexRecord {
+                        evidence_id: evidence.id.clone(),
+                        content_hash: evidence.content_hash.clone(),
+                        original_ocr_text: evidence.ocr_text.clone(),
+                        derived: false,
+                    },
+                )?;
+            }
         }
         transaction.commit().map_err(db_error)?;
         Ok(inserted)
@@ -497,6 +642,11 @@ impl EncryptedSqliteContextStore {
         }
         evidence.ocr_text = Some(text.to_owned());
         upsert_record(&transaction, &cipher, &evidence)?;
+        if self.indexing_enabled() {
+            put_search_index_record(&transaction, &cipher, &index_record_for_visual(&evidence))?;
+        } else {
+            self.search_index_dirty.store(true, Ordering::Release);
+        }
         record.derived = true;
         put_ocr_index_record(&transaction, &cipher, &record)?;
         transaction.commit().map_err(db_error)?;
@@ -517,11 +667,27 @@ impl EncryptedSqliteContextStore {
             if record.content_hash == evidence.content_hash && record.derived {
                 evidence.ocr_text = record.original_ocr_text.clone();
                 upsert_record(&transaction, &cipher, &evidence)?;
+                if self.indexing_enabled() {
+                    put_search_index_record(
+                        &transaction,
+                        &cipher,
+                        &index_record_for_visual(&evidence),
+                    )?;
+                } else {
+                    delete_search_index_record(
+                        &transaction,
+                        &cipher,
+                        KIND_VISUAL_EVIDENCE,
+                        evidence_id,
+                    )?;
+                    self.search_index_dirty.store(true, Ordering::Release);
+                }
             }
             record.derived = false;
             put_ocr_index_record(&transaction, &cipher, &record)?;
         } else {
             delete_ocr_index_record(&transaction, &cipher, evidence_id)?;
+            delete_search_index_record(&transaction, &cipher, KIND_VISUAL_EVIDENCE, evidence_id)?;
         }
         transaction.commit().map_err(db_error)?;
         Ok(cleared)
@@ -543,11 +709,32 @@ impl EncryptedSqliteContextStore {
                 if record.content_hash == evidence.content_hash {
                     evidence.ocr_text = record.original_ocr_text.clone();
                     upsert_record(&transaction, &cipher, &evidence)?;
+                    if self.indexing_enabled() {
+                        put_search_index_record(
+                            &transaction,
+                            &cipher,
+                            &index_record_for_visual(&evidence),
+                        )?;
+                    } else {
+                        delete_search_index_record(
+                            &transaction,
+                            &cipher,
+                            KIND_VISUAL_EVIDENCE,
+                            &evidence_id,
+                        )?;
+                        self.search_index_dirty.store(true, Ordering::Release);
+                    }
                 }
                 record.derived = false;
                 put_ocr_index_record(&transaction, &cipher, &record)?;
             } else {
                 delete_ocr_index_record(&transaction, &cipher, &evidence_id)?;
+                delete_search_index_record(
+                    &transaction,
+                    &cipher,
+                    KIND_VISUAL_EVIDENCE,
+                    &evidence_id,
+                )?;
             }
             cleared += 1;
         }
@@ -599,7 +786,14 @@ impl EncryptedSqliteContextStore {
     pub fn upsert_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<()> {
         let cipher = self.cipher()?;
         let state = self.lock_state()?;
-        upsert_record(&state.connection, &cipher, evidence)
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        upsert_record(&transaction, &cipher, evidence)?;
+        if self.indexing_enabled() {
+            put_search_index_record(&transaction, &cipher, &index_record_for_visual(evidence))?;
+        } else {
+            self.search_index_dirty.store(true, Ordering::Release);
+        }
+        transaction.commit().map_err(db_error)
     }
 
     pub fn delete_visual_evidence_by_id(&self, evidence_id: &str) -> CoreResult<bool> {
@@ -614,6 +808,7 @@ impl EncryptedSqliteContextStore {
             return Ok(false);
         }
         delete_ocr_index_record(&transaction, &cipher, evidence_id)?;
+        delete_search_index_record(&transaction, &cipher, KIND_VISUAL_EVIDENCE, evidence_id)?;
         transaction.commit().map_err(db_error)?;
         delete::cleanup_removed_blobs(
             &state.connection,
@@ -730,6 +925,138 @@ fn load_ocr_index(
         index.insert(record.evidence_id.clone(), record);
     }
     Ok(index)
+}
+
+fn search_index_aad(kind: &str, object_key: &[u8]) -> Vec<u8> {
+    let mut aad =
+        Vec::with_capacity(SEARCH_INDEX_AAD_DOMAIN.len() + kind.len() + object_key.len() + 1);
+    aad.extend_from_slice(SEARCH_INDEX_AAD_DOMAIN);
+    aad.extend_from_slice(kind.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(object_key);
+    aad
+}
+
+fn index_record_for_observation(observation: &Observation) -> SearchIndexRecord {
+    SearchIndexRecord {
+        kind: KIND_OBSERVATION.to_owned(),
+        id: observation.id.clone(),
+        timestamp: observation.observed_at,
+        source_kind: Some(observation.source.kind),
+        app_key: observation
+            .app
+            .as_deref()
+            .and_then(matchutil::normalize_filter_key),
+        project_key: observation
+            .project
+            .as_deref()
+            .and_then(matchutil::normalize_filter_key),
+        normalized_text: matchutil::observation_search_blob(observation),
+    }
+}
+
+fn index_record_for_visual(evidence: &VisualEvidence) -> SearchIndexRecord {
+    SearchIndexRecord {
+        kind: KIND_VISUAL_EVIDENCE.to_owned(),
+        id: evidence.id.clone(),
+        timestamp: evidence.captured_at,
+        source_kind: Some(SourceKind::Screen),
+        app_key: None,
+        project_key: None,
+        normalized_text: evidence
+            .ocr_text
+            .as_deref()
+            .map(matchutil::normalize_text)
+            .unwrap_or_default(),
+    }
+}
+
+fn put_search_index_record(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    record: &SearchIndexRecord,
+) -> CoreResult<()> {
+    let object_key = record_object_key(cipher, &record.kind, &record.id)?;
+    let envelope = cipher.encrypt_json(record, &search_index_aad(&record.kind, &object_key))?;
+    connection
+        .execute(
+            "INSERT INTO encrypted_search_index (kind, object_key, envelope)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(kind, object_key) DO UPDATE SET envelope = excluded.envelope",
+            params![record.kind, object_key.as_slice(), envelope.as_slice()],
+        )
+        .map_err(db_error)?;
+    Ok(())
+}
+
+pub(super) fn delete_search_index_record(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    kind: &str,
+    id: &str,
+) -> CoreResult<usize> {
+    let object_key = record_object_key(cipher, kind, id)?;
+    connection
+        .execute(
+            "DELETE FROM encrypted_search_index WHERE kind = ?1 AND object_key = ?2",
+            params![kind, object_key.as_slice()],
+        )
+        .map_err(db_error)
+}
+
+pub(super) fn count_search_index_records(connection: &Connection, kind: &str) -> CoreResult<usize> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM encrypted_search_index WHERE kind = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    usize::try_from(count)
+        .map_err(|_| CoreError::Storage(format!("invalid index count for {kind}")))
+}
+
+pub(super) fn search_index_covers_kind(connection: &Connection, kind: &str) -> CoreResult<bool> {
+    let primary = count_records(connection, kind)?;
+    let indexed = count_search_index_records(connection, kind)?;
+    Ok(primary > 0 && indexed == primary)
+}
+
+pub(super) fn scan_search_index<F>(
+    connection: &Connection,
+    cipher: &FieldCipher,
+    kind: &str,
+    mut visit: F,
+) -> CoreResult<()>
+where
+    F: FnMut(SearchIndexRecord) -> CoreResult<bool>,
+{
+    let mut statement = connection
+        .prepare(
+            "SELECT object_key, envelope FROM encrypted_search_index
+             WHERE kind = ?1",
+        )
+        .map_err(db_error)?;
+    let mut rows = statement.query([kind]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let object_key: Vec<u8> = row.get(0).map_err(db_error)?;
+        let envelope: Vec<u8> = row.get(1).map_err(db_error)?;
+        if object_key.len() != OBJECT_KEY_LEN {
+            return Err(CoreError::Storage("invalid search index object key".into()));
+        }
+        let record: SearchIndexRecord =
+            cipher.decrypt_json(&envelope, &search_index_aad(kind, &object_key))?;
+        let expected = record_object_key(cipher, &record.kind, &record.id)?;
+        if record.kind != kind || !constant_time_eq(&expected, &object_key) {
+            return Err(CoreError::Storage(
+                "search index record identity mismatch".into(),
+            ));
+        }
+        if !visit(record)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn is_record_kind(kind: &str) -> bool {
@@ -1046,7 +1373,21 @@ impl ContextStore for EncryptedSqliteContextStore {
     fn insert_observation(&self, observation: &Observation) -> CoreResult<bool> {
         let cipher = self.cipher()?;
         let state = self.lock_state()?;
-        insert_record(&state.connection, &cipher, observation)
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let inserted = insert_record(&transaction, &cipher, observation)?;
+        if inserted {
+            if self.indexing_enabled() {
+                put_search_index_record(
+                    &transaction,
+                    &cipher,
+                    &index_record_for_observation(observation),
+                )?;
+            } else {
+                self.search_index_dirty.store(true, Ordering::Release);
+            }
+        }
+        transaction.commit().map_err(db_error)?;
+        Ok(inserted)
     }
 
     fn insert_workspace_snapshot(&self, snapshot: &WorkspaceSnapshot) -> CoreResult<bool> {
@@ -1058,7 +1399,17 @@ impl ContextStore for EncryptedSqliteContextStore {
     fn insert_visual_evidence(&self, evidence: &VisualEvidence) -> CoreResult<bool> {
         let cipher = self.cipher()?;
         let state = self.lock_state()?;
-        insert_record(&state.connection, &cipher, evidence)
+        let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let inserted = insert_record(&transaction, &cipher, evidence)?;
+        if inserted {
+            if self.indexing_enabled() {
+                put_search_index_record(&transaction, &cipher, &index_record_for_visual(evidence))?;
+            } else {
+                self.search_index_dirty.store(true, Ordering::Release);
+            }
+        }
+        transaction.commit().map_err(db_error)?;
+        Ok(inserted)
     }
 
     fn insert_gap(&self, gap: &Gap) -> CoreResult<bool> {
@@ -1077,9 +1428,19 @@ impl ContextStore for EncryptedSqliteContextStore {
         }
         let state = self.lock_state()?;
         let transaction = state.connection.unchecked_transaction().map_err(db_error)?;
+        let indexing_enabled = self.indexing_enabled();
         let mut report = ImportReport::default();
         for observation in &scene.observations {
             if insert_record(&transaction, &cipher, observation)? {
+                if indexing_enabled {
+                    put_search_index_record(
+                        &transaction,
+                        &cipher,
+                        &index_record_for_observation(observation),
+                    )?;
+                } else {
+                    self.search_index_dirty.store(true, Ordering::Release);
+                }
                 report.observations_inserted += 1;
             } else {
                 report.duplicates_skipped += 1;
@@ -1094,6 +1455,15 @@ impl ContextStore for EncryptedSqliteContextStore {
         }
         for evidence in &scene.visual_evidence {
             if insert_record(&transaction, &cipher, evidence)? {
+                if indexing_enabled {
+                    put_search_index_record(
+                        &transaction,
+                        &cipher,
+                        &index_record_for_visual(evidence),
+                    )?;
+                } else {
+                    self.search_index_dirty.store(true, Ordering::Release);
+                }
                 report.visual_evidence_inserted += 1;
             } else {
                 report.duplicates_skipped += 1;
@@ -1173,5 +1543,140 @@ impl ContextCatalog for EncryptedSqliteContextStore {
         let cipher = self.cipher().map_err(ServiceError::from)?;
         let state = self.lock_state().map_err(ServiceError::from)?;
         get_record(&state.connection, &cipher, id).map_err(ServiceError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use thendock_core::{Capabilities, SourceRef};
+    use thendock_privacy::MasterKey;
+
+    struct TestKey(MasterKey);
+    impl KeyProvider for TestKey {
+        fn is_unlocked(&self) -> bool {
+            true
+        }
+        fn current_key(&self) -> CoreResult<MasterKey> {
+            Ok(self.0.clone())
+        }
+        fn lock(&self) {}
+    }
+
+    #[test]
+    fn indexing_toggle_pauses_index_writes_preserves_recall_deletes_safely_and_catches_up() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let db_path = temp.path().join("context.db");
+        let keys: Arc<dyn KeyProvider> = Arc::new(TestKey(MasterKey::from_bytes([7; 32])));
+        let store = EncryptedSqliteContextStore::open(&db_path, keys, None).expect("open store");
+        let now = Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap();
+
+        let obs1 = Observation {
+            id: "obs-1".into(),
+            device_id: "dev-1".into(),
+            source: SourceRef::new(SourceKind::Activity, "win-activity"),
+            object_id: "obj-1".into(),
+            observed_at: now,
+            recorded_at: now,
+            capabilities: Capabilities::view_only(),
+            title: Some("AlphaSecretToken".into()),
+            app: Some("DemoApp".into()),
+            project: Some("ProjOne".into()),
+            uri: None,
+            searchable_text: Some("Synthetic body text".into()),
+            version: None,
+            git: None,
+            restore: None,
+            payload: serde_json::json!({}),
+        };
+        assert!(store.insert_observation(&obs1).unwrap());
+        let stats_on = store.search_index_stats().unwrap();
+        assert!(stats_on.enabled);
+        assert_eq!(stats_on.indexed_records, 1);
+        assert_eq!(stats_on.pending_records, 0);
+
+        // Disable indexing: new records skip encrypted_search_index writes.
+        store.set_indexing_enabled(false);
+        assert!(!store.indexing_enabled());
+        let obs2 = Observation {
+            id: "obs-2".into(),
+            title: Some("BetaPausedToken".into()),
+            ..obs1.clone()
+        };
+        let ev1 = VisualEvidence {
+            id: "ev-1".into(),
+            device_id: "dev-1".into(),
+            display_id: "d1".into(),
+            captured_at: now,
+            recorded_at: now,
+            blob_id: "blob-1".into(),
+            content_hash: "hash-1".into(),
+            width: 100,
+            height: 80,
+            mime_type: "image/jpeg".into(),
+            duplicate_of: None,
+            ocr_text: Some("GammaVisualToken".into()),
+            related_observation_ids: Vec::new(),
+        };
+        assert!(store.insert_observation(&obs2).unwrap());
+        assert!(store.insert_visual_evidence(&ev1).unwrap());
+        let stats_off = store.search_index_stats().unwrap();
+        assert!(!stats_off.enabled);
+        assert_eq!(stats_off.indexed_records, 1);
+        assert_eq!(stats_off.total_indexable_records, 3);
+        assert_eq!(stats_off.pending_records, 2);
+
+        // Fallback search still returns unindexed records with full recall.
+        let found = store
+            .search(&SearchQuery {
+                text: Some("BetaPausedToken".into()),
+                ..SearchQuery::default()
+            })
+            .unwrap();
+        assert_eq!(found.observations.len(), 1);
+        assert_eq!(found.observations[0].observation.id, "obs-2");
+
+        // Privacy delete while indexing is disabled still purges the existing index entry.
+        store
+            .delete(&DeleteFilter {
+                app: Some("DemoApp".into()),
+                from: Some(now - chrono::Duration::seconds(1)),
+                to: Some(now + chrono::Duration::seconds(1)),
+                ..DeleteFilter::default()
+            })
+            .unwrap();
+        let after_delete = store.search_index_stats().unwrap();
+        assert_eq!(after_delete.indexed_records, 0);
+        assert_eq!(after_delete.total_indexable_records, 1); // ev-1 has no app link
+
+        // Re-enable indexing and catch up remaining unindexed visual record.
+        store.set_indexing_enabled(true);
+        assert!(store.search_index_dirty());
+        let synced = store.sync_search_index(64).unwrap();
+        assert_eq!(synced, 1);
+        assert!(!store.search_index_dirty());
+        let stats_caught_up = store.search_index_stats().unwrap();
+        assert_eq!(stats_caught_up.indexed_records, 1);
+        assert_eq!(stats_caught_up.pending_records, 0);
+
+        // Indexed search finds visual OCR record.
+        let visual_hit = store
+            .search(&SearchQuery {
+                text: Some("GammaVisualToken".into()),
+                ..SearchQuery::default()
+            })
+            .unwrap();
+        assert_eq!(visual_hit.visual_evidence.len(), 1);
+        assert_eq!(visual_hit.visual_evidence[0].evidence.id, "ev-1");
+
+        // Zero plaintext tokens appear in raw SQLite bytes.
+        let raw = std::fs::read(&db_path).expect("read sqlite bytes");
+        for needle in ["AlphaSecretToken", "BetaPausedToken", "GammaVisualToken"] {
+            assert!(
+                !raw.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "plaintext `{needle}` leaked in SQLite bytes"
+            );
+        }
     }
 }

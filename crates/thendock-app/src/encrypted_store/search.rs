@@ -11,7 +11,10 @@ use super::matchutil::{
     in_time_range, match_observation, match_visual, normalize_filter_key, normalize_query,
     observation_matches_identity, observation_search_blob, validate_time_range,
 };
-use super::{get_record, scan_records};
+use super::{
+    get_record, scan_records, scan_search_index, search_index_covers_kind, KIND_OBSERVATION,
+    KIND_VISUAL_EVIDENCE,
+};
 
 enum SearchItem {
     Observation {
@@ -73,88 +76,46 @@ pub(super) fn search(
     let project_key = query.project.as_deref().and_then(normalize_filter_key);
     let mut items = Vec::new();
 
-    scan_records::<Observation, _>(connection, cipher, |observation| {
-        if !in_time_range(observation.observed_at, query.from, query.to)
-            || query
-                .source
-                .is_some_and(|source| observation.source.kind != source)
-            || app_key.as_deref().is_some_and(|key| {
-                observation
-                    .app
+    if search_index_covers_kind(connection, KIND_OBSERVATION)? {
+        scan_search_index(connection, cipher, KIND_OBSERVATION, |record| {
+            if !in_time_range(record.timestamp, query.from, query.to)
+                || query
+                    .source
+                    .is_some_and(|source| record.source_kind != Some(source))
+                || app_key
                     .as_deref()
-                    .and_then(normalize_filter_key)
+                    .is_some_and(|key| record.app_key.as_deref() != Some(key))
+                || project_key
                     .as_deref()
-                    != Some(key)
-            })
-            || project_key.as_deref().is_some_and(|key| {
-                observation
-                    .project
+                    .is_some_and(|key| record.project_key.as_deref() != Some(key))
+                || normalized_query
                     .as_deref()
-                    .and_then(normalize_filter_key)
-                    .as_deref()
-                    != Some(key)
-            })
-        {
-            return Ok(true);
-        }
-        let (matched_fields, snippet) = match normalized_query.as_deref() {
-            Some(needle) => {
-                if !observation_search_blob(&observation).contains(needle) {
-                    return Ok(true);
-                }
-                let (fields, snippet) = match_observation(&observation, needle);
-                if fields.is_empty() {
-                    return Ok(true);
-                }
-                (fields, snippet)
-            }
-            None => (Vec::new(), None),
-        };
-        push_limited(
-            &mut items,
-            SearchItem::Observation {
-                time: observation.observed_at,
-                id: observation.id.clone(),
-                hit: Box::new(SearchHit {
-                    observation,
-                    matched_fields,
-                    snippet,
-                }),
-            },
-            query.limit,
-        );
-        Ok(true)
-    })?;
-
-    if matches!(query.source, None | Some(SourceKind::Screen)) {
-        scan_records::<VisualEvidence, _>(connection, cipher, |evidence| {
-            if !in_time_range(evidence.captured_at, query.from, query.to) {
+                    .is_some_and(|needle| !record.normalized_text.contains(needle))
+            {
                 return Ok(true);
             }
-            if !evidence_matches_identity(
-                connection,
-                cipher,
-                &evidence,
-                app_key.as_deref(),
-                project_key.as_deref(),
-            )? {
+            let Some(observation) = get_record::<Observation>(connection, cipher, &record.id)?
+            else {
                 return Ok(true);
-            }
-            let (matched_field, snippet) = match normalized_query.as_deref() {
-                Some(needle) => match match_visual(&evidence, needle) {
-                    Some(snippet) => ("ocr_text".to_owned(), Some(snippet)),
-                    None => return Ok(true),
-                },
-                None => ("captured_at".to_owned(), None),
+            };
+            let (matched_fields, snippet) = match normalized_query.as_deref() {
+                Some(needle) => {
+                    let (fields, snippet) = match_observation(&observation, needle);
+                    if fields.is_empty() {
+                        return Ok(true);
+                    }
+                    (fields, snippet)
+                }
+                None => (Vec::new(), None),
             };
             push_limited(
                 &mut items,
-                SearchItem::Visual {
-                    time: evidence.captured_at,
-                    id: evidence.id.clone(),
-                    hit: Box::new(VisualSearchHit {
-                        evidence,
-                        matched_field,
+                SearchItem::Observation {
+                    time: observation.observed_at,
+                    id: observation.id.clone(),
+                    hit: Box::new(SearchHit {
+                        observation,
+                        matched_fields,
                         snippet,
                     }),
                 },
@@ -162,6 +123,143 @@ pub(super) fn search(
             );
             Ok(true)
         })?;
+    } else {
+        scan_records::<Observation, _>(connection, cipher, |observation| {
+            if !in_time_range(observation.observed_at, query.from, query.to)
+                || query
+                    .source
+                    .is_some_and(|source| observation.source.kind != source)
+                || app_key.as_deref().is_some_and(|key| {
+                    observation
+                        .app
+                        .as_deref()
+                        .and_then(normalize_filter_key)
+                        .as_deref()
+                        != Some(key)
+                })
+                || project_key.as_deref().is_some_and(|key| {
+                    observation
+                        .project
+                        .as_deref()
+                        .and_then(normalize_filter_key)
+                        .as_deref()
+                        != Some(key)
+                })
+            {
+                return Ok(true);
+            }
+            let (matched_fields, snippet) = match normalized_query.as_deref() {
+                Some(needle) => {
+                    if !observation_search_blob(&observation).contains(needle) {
+                        return Ok(true);
+                    }
+                    let (fields, snippet) = match_observation(&observation, needle);
+                    if fields.is_empty() {
+                        return Ok(true);
+                    }
+                    (fields, snippet)
+                }
+                None => (Vec::new(), None),
+            };
+            push_limited(
+                &mut items,
+                SearchItem::Observation {
+                    time: observation.observed_at,
+                    id: observation.id.clone(),
+                    hit: Box::new(SearchHit {
+                        observation,
+                        matched_fields,
+                        snippet,
+                    }),
+                },
+                query.limit,
+            );
+            Ok(true)
+        })?;
+    }
+
+    if matches!(query.source, None | Some(SourceKind::Screen)) {
+        if search_index_covers_kind(connection, KIND_VISUAL_EVIDENCE)? {
+            scan_search_index(connection, cipher, KIND_VISUAL_EVIDENCE, |record| {
+                if !in_time_range(record.timestamp, query.from, query.to)
+                    || normalized_query
+                        .as_deref()
+                        .is_some_and(|needle| !record.normalized_text.contains(needle))
+                {
+                    return Ok(true);
+                }
+                let Some(evidence) = get_record::<VisualEvidence>(connection, cipher, &record.id)?
+                else {
+                    return Ok(true);
+                };
+                if !evidence_matches_identity(
+                    connection,
+                    cipher,
+                    &evidence,
+                    app_key.as_deref(),
+                    project_key.as_deref(),
+                )? {
+                    return Ok(true);
+                }
+                let (matched_field, snippet) = match normalized_query.as_deref() {
+                    Some(needle) => match match_visual(&evidence, needle) {
+                        Some(snippet) => ("ocr_text".to_owned(), Some(snippet)),
+                        None => return Ok(true),
+                    },
+                    None => ("captured_at".to_owned(), None),
+                };
+                push_limited(
+                    &mut items,
+                    SearchItem::Visual {
+                        time: evidence.captured_at,
+                        id: evidence.id.clone(),
+                        hit: Box::new(VisualSearchHit {
+                            evidence,
+                            matched_field,
+                            snippet,
+                        }),
+                    },
+                    query.limit,
+                );
+                Ok(true)
+            })?;
+        } else {
+            scan_records::<VisualEvidence, _>(connection, cipher, |evidence| {
+                if !in_time_range(evidence.captured_at, query.from, query.to) {
+                    return Ok(true);
+                }
+                if !evidence_matches_identity(
+                    connection,
+                    cipher,
+                    &evidence,
+                    app_key.as_deref(),
+                    project_key.as_deref(),
+                )? {
+                    return Ok(true);
+                }
+                let (matched_field, snippet) = match normalized_query.as_deref() {
+                    Some(needle) => match match_visual(&evidence, needle) {
+                        Some(snippet) => ("ocr_text".to_owned(), Some(snippet)),
+                        None => return Ok(true),
+                    },
+                    None => ("captured_at".to_owned(), None),
+                };
+                push_limited(
+                    &mut items,
+                    SearchItem::Visual {
+                        time: evidence.captured_at,
+                        id: evidence.id.clone(),
+                        hit: Box::new(VisualSearchHit {
+                            evidence,
+                            matched_field,
+                            snippet,
+                        }),
+                    },
+                    query.limit,
+                );
+                Ok(true)
+            })?;
+        }
     }
 
     items.sort_by(compare_items);
