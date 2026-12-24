@@ -35,6 +35,7 @@ pub struct RuntimeSchedulerConfig {
     pub activity_retry_interval: Duration,
     pub supervisor_poll_interval: Duration,
     pub resource_signal_poll_interval: Duration,
+    pub agent_sync_interval: Duration,
 }
 
 impl Default for RuntimeSchedulerConfig {
@@ -45,6 +46,7 @@ impl Default for RuntimeSchedulerConfig {
             activity_retry_interval: Duration::from_secs(5),
             supervisor_poll_interval: Duration::from_millis(250),
             resource_signal_poll_interval: Duration::from_secs(5),
+            agent_sync_interval: Duration::from_secs(300),
         }
     }
 }
@@ -60,6 +62,7 @@ impl RuntimeSchedulerConfig {
                 "resource_signal_poll_interval",
                 self.resource_signal_poll_interval,
             ),
+            ("agent_sync_interval", self.agent_sync_interval),
         ] {
             if value.is_zero() {
                 return Err(RuntimeSchedulerError::InvalidConfig(format!(
@@ -95,6 +98,15 @@ pub struct SchedulerCaptureSummary {
     pub buffered_frame_bytes: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentSyncSummary {
+    pub configured_sources: usize,
+    pub synced_sources: usize,
+    pub observations_inserted: usize,
+    pub duplicates_skipped: usize,
+    pub synced_at: Option<Timestamp>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RuntimeSchedulerStatus {
     pub running: bool,
@@ -103,6 +115,10 @@ pub struct RuntimeSchedulerStatus {
     pub activity: RuntimeTaskStatus,
     pub capture: RuntimeTaskStatus,
     pub retention: RuntimeTaskStatus,
+    #[serde(default)]
+    pub agent_sync: RuntimeTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent_sync: Option<AgentSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_state: Option<ModuleStateSnapshot>,
     pub capture_status: Option<SchedulerCaptureSummary>,
@@ -122,6 +138,8 @@ impl Default for RuntimeSchedulerStatus {
             activity: RuntimeTaskStatus::default(),
             capture: RuntimeTaskStatus::default(),
             retention: RuntimeTaskStatus::default(),
+            agent_sync: RuntimeTaskStatus::default(),
+            last_agent_sync: None,
             module_state: None,
             capture_status: None,
             last_purge: None,
@@ -244,6 +262,10 @@ pub trait SchedulerRetention: Send + Sync {
     fn purge(&self, now: Timestamp) -> Result<DeleteReport, String>;
 }
 
+pub trait SchedulerAgentSync: Send + Sync {
+    fn sync(&self, now: Timestamp) -> Result<AgentSyncSummary, String>;
+}
+
 pub trait CaptureContextProvider: Send + Sync {
     fn context(&self, recording_state: RecordingState) -> Result<CaptureContext, String>;
 }
@@ -274,6 +296,7 @@ pub struct RuntimeSchedulerHooks {
     pub module_source: Option<Arc<dyn ModuleStateSource>>,
     pub module_observer: Option<ModuleStateObserver>,
     pub resource_signal_evaluator: Option<ResourceSignalEvaluator>,
+    pub agent_sync: Option<Arc<dyn SchedulerAgentSync>>,
 }
 
 impl RuntimeSchedulerHooks {
@@ -292,6 +315,7 @@ impl RuntimeSchedulerHooks {
             module_source: None,
             module_observer: None,
             resource_signal_evaluator: None,
+            agent_sync: None,
         }
     }
 
@@ -312,6 +336,11 @@ impl RuntimeSchedulerHooks {
 
     pub fn with_resource_signal_evaluator(mut self, evaluator: ResourceSignalEvaluator) -> Self {
         self.resource_signal_evaluator = Some(evaluator);
+        self
+    }
+
+    pub fn with_agent_sync(mut self, agent_sync: Arc<dyn SchedulerAgentSync>) -> Self {
+        self.agent_sync = Some(agent_sync);
         self
     }
 }
@@ -507,6 +536,7 @@ struct LiveTasks {
     next_capture: Option<Timestamp>,
     next_retention: Option<Timestamp>,
     next_signal_poll: Option<Timestamp>,
+    next_agent_sync: Option<Timestamp>,
     capture_state: RecordingState,
 }
 
@@ -523,6 +553,7 @@ impl LiveTasks {
             next_capture: (capture_state == RecordingState::Active).then_some(now),
             next_retention: Some(now),
             next_signal_poll: Some(now),
+            next_agent_sync: Some(now),
             capture_state,
         }
     }
@@ -632,6 +663,8 @@ fn run_worker(
         }
         let activity_enabled = module_enabled(module_state.as_ref(), ResourceModule::Activity);
         let capture_enabled = module_enabled(module_state.as_ref(), ResourceModule::ScreenCapture);
+        let agent_adapters_enabled =
+            module_enabled(module_state.as_ref(), ResourceModule::AgentAdapters);
         let compression_enabled =
             module_enabled(module_state.as_ref(), ResourceModule::Compression);
         let interval_multiplier = module_state
@@ -656,6 +689,12 @@ fn run_worker(
         sync_capture_compression(&mut live, compression_enabled);
         sync_activity_pause(&context, &mut live, last_state, now);
         run_retention_if_due(&context, &mut live, now);
+        run_agent_sync_if_due(
+            &context,
+            &mut live,
+            consent_granted && last_state == RecordingState::Active && agent_adapters_enabled,
+            now,
+        );
         if controller_ok {
             run_capture_if_due(
                 &context,
@@ -760,6 +799,7 @@ enum TaskKind {
     Activity,
     Capture,
     Retention,
+    AgentSync,
 }
 
 fn refresh_recording_state(context: &WorkerContext, last_state: &mut RecordingState) -> bool {
@@ -1076,6 +1116,52 @@ fn run_retention_if_due(context: &WorkerContext, live: &mut LiveTasks, now: Time
     ));
 }
 
+fn run_agent_sync_if_due(
+    context: &WorkerContext,
+    live: &mut LiveTasks,
+    allowed: bool,
+    now: Timestamp,
+) {
+    let Some(agent_sync) = context.hooks.agent_sync.as_ref() else {
+        let mut status = lock_status(&context.status);
+        status.agent_sync.live = false;
+        return;
+    };
+    {
+        let mut status = lock_status(&context.status);
+        status.agent_sync.live = allowed;
+    }
+    if !allowed {
+        return;
+    }
+    if !live.next_agent_sync.is_some_and(|due| now >= due) {
+        return;
+    }
+    {
+        let mut status = lock_status(&context.status);
+        status.agent_sync.runs += 1;
+        status.agent_sync.last_run_at = Some(now);
+    }
+    match agent_sync.sync(now) {
+        Ok(summary) => {
+            let mut status = lock_status(&context.status);
+            status.last_agent_sync = Some(summary);
+            status.agent_sync.last_error = None;
+        }
+        Err(error) => {
+            record_task_error(
+                context,
+                TaskKind::AgentSync,
+                format!("agent sync failed: {error}"),
+            );
+        }
+    }
+    live.next_agent_sync = Some(add_interval(
+        context.clock.now(),
+        context.config.agent_sync_interval,
+    ));
+}
+
 fn run_capture_if_due(
     context: &WorkerContext,
     live: &mut LiveTasks,
@@ -1181,6 +1267,7 @@ fn record_task_error(context: &WorkerContext, task: TaskKind, message: String) {
         TaskKind::Activity => &mut status.activity,
         TaskKind::Capture => &mut status.capture,
         TaskKind::Retention => &mut status.retention,
+        TaskKind::AgentSync => &mut status.agent_sync,
     };
     task_status.failures += 1;
     task_status.last_error = Some(message.clone());
@@ -1236,6 +1323,14 @@ fn publish_worker_status(
         live.next_capture_attempt
     };
     status.retention.next_run_at = live.next_retention;
+    status.agent_sync.next_run_at = if status.agent_sync.live {
+        live.next_agent_sync
+    } else {
+        None
+    };
+    if !running {
+        status.agent_sync.live = false;
+    }
     status.module_state = module_state.cloned();
     if let Some((reason, stopped_at)) = shutdown {
         status.stopped_at = Some(stopped_at);
@@ -1289,6 +1384,7 @@ fn cleanup_worker(
         tasks.next_capture = None;
         tasks.next_retention = None;
         tasks.next_signal_poll = None;
+        tasks.next_agent_sync = None;
     }
     if let Some(id) = subscription_id {
         let _ = context.recording.unsubscribe(id);
@@ -1388,6 +1484,7 @@ mod tests {
             activity_retry_interval: Duration::from_secs(60),
             supervisor_poll_interval: Duration::from_millis(5),
             resource_signal_poll_interval: Duration::from_secs(60),
+            agent_sync_interval: Duration::from_secs(300),
         }
     }
 
@@ -2477,6 +2574,7 @@ mod tests {
                 activity_retry_interval: Duration::from_millis(50),
                 supervisor_poll_interval: Duration::from_millis(10),
                 resource_signal_poll_interval: Duration::from_millis(10),
+                agent_sync_interval: Duration::from_secs(300),
             },
             clock.clone(),
             recording,
@@ -2596,5 +2694,166 @@ mod tests {
         let calls = compression_calls.lock().unwrap();
         assert!(calls.contains(&true));
         assert!(calls.contains(&false));
+    }
+
+    #[test]
+    fn scheduler_agent_sync_imports_incrementally_and_respects_pause_and_module_disable() {
+        use std::sync::atomic::AtomicUsize;
+        use thendock_privacy::{PassphraseConfig, PassphraseKeyProvider, RecordingController};
+        use thendock_resource::ResourcePolicy;
+
+        struct StubActivity;
+        impl SchedulerActivity for StubActivity {
+            fn set_paused(&mut self, _paused: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct StubCapture;
+        impl SchedulerCapture for StubCapture {
+            fn start(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn tick(&mut self, _context: &CaptureContext) -> Result<CaptureOutcome, String> {
+                Ok(CaptureOutcome {
+                    sampled_at: t0(),
+                    events: Vec::new(),
+                    gap_ids_touched: Vec::new(),
+                })
+            }
+            fn stop(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        struct StubRetention;
+        impl SchedulerRetention for StubRetention {
+            fn purge(&self, _now: Timestamp) -> Result<DeleteReport, String> {
+                Ok(DeleteReport::default())
+            }
+        }
+        struct StubContext;
+        impl CaptureContextProvider for StubContext {
+            fn context(&self, state: RecordingState) -> Result<CaptureContext, String> {
+                Ok(CaptureContext {
+                    recording_state: state,
+                    ..CaptureContext::default()
+                })
+            }
+        }
+        struct CountingAgentSync(AtomicUsize);
+        impl SchedulerAgentSync for CountingAgentSync {
+            fn sync(&self, now: Timestamp) -> Result<AgentSyncSummary, String> {
+                let run = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(AgentSyncSummary {
+                    configured_sources: 1,
+                    synced_sources: 1,
+                    observations_inserted: usize::from(run == 0),
+                    duplicates_skipped: usize::from(run > 0),
+                    synced_at: Some(now),
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let keys = PassphraseKeyProvider::create_with_config(
+            "synthetic-agent-sync-passphrase",
+            PassphraseConfig::fast_for_tests(),
+        )
+        .expect("create key");
+        keys.unlock("synthetic-agent-sync-passphrase")
+            .expect("unlock key");
+        let clock = ManualClock::new(t0());
+        let modules = Arc::new(crate::modules::ModuleController::new(
+            temp.path().join("policy"),
+            Arc::new(keys),
+            clock.clone(),
+            ResourcePolicy::balanced(),
+        ));
+        let recording = Arc::new(RecordingController::with_clock_and_capture_consent(
+            clock.clone(),
+            true,
+        ));
+        let sync = Arc::new(CountingAgentSync(AtomicUsize::new(0)));
+        let scheduler = RuntimeScheduler::new(
+            RuntimeSchedulerConfig {
+                capture_tick_interval: Duration::from_secs(60),
+                retention_purge_interval: Duration::from_secs(3600),
+                activity_retry_interval: Duration::from_millis(50),
+                supervisor_poll_interval: Duration::from_millis(10),
+                resource_signal_poll_interval: Duration::from_secs(60),
+                agent_sync_interval: Duration::from_secs(30),
+            },
+            clock.clone(),
+            recording.clone(),
+            RuntimeSchedulerHooks::new(
+                Arc::new(|| Ok(Box::new(StubActivity) as Box<dyn SchedulerActivity>)),
+                Arc::new(|| Ok(Box::new(StubCapture) as Box<dyn SchedulerCapture>)),
+                Arc::new(StubRetention),
+                Arc::new(StubContext),
+            )
+            .with_module_source(modules.clone())
+            .with_agent_sync(sync.clone()),
+        )
+        .expect("build scheduler");
+
+        scheduler.start().expect("start scheduler");
+        wait_until("initial agent sync", || {
+            scheduler.status().agent_sync.runs >= 1
+        });
+        assert_eq!(
+            scheduler
+                .status()
+                .last_agent_sync
+                .as_ref()
+                .map(|s| s.observations_inserted),
+            Some(1)
+        );
+        assert!(scheduler.status().agent_sync.live);
+
+        // Repeat tick after interval skips duplicate cleanly.
+        clock.advance(ChronoDuration::seconds(31));
+        wait_until("second agent sync", || {
+            scheduler.status().agent_sync.runs >= 2
+        });
+        assert_eq!(
+            scheduler
+                .status()
+                .last_agent_sync
+                .as_ref()
+                .map(|s| s.duplicates_skipped),
+            Some(1)
+        );
+
+        // Disabling AgentAdapters halts sync immediately.
+        modules
+            .set_enabled(ResourceModule::AgentAdapters, false)
+            .expect("disable agent adapters");
+        wait_until("agent sync stopped by module", || {
+            !scheduler.status().agent_sync.live
+        });
+        let runs_when_disabled = sync.0.load(std::sync::atomic::Ordering::SeqCst);
+        clock.advance(ChronoDuration::seconds(60));
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            sync.0.load(std::sync::atomic::Ordering::SeqCst),
+            runs_when_disabled
+        );
+
+        // Re-enabling module while paused must still not sync.
+        recording.pause_manual().expect("pause");
+        modules
+            .set_enabled(ResourceModule::AgentAdapters, true)
+            .expect("reenable agent adapters");
+        clock.advance(ChronoDuration::seconds(60));
+        thread::sleep(Duration::from_millis(40));
+        assert!(!scheduler.status().agent_sync.live);
+        assert_eq!(
+            sync.0.load(std::sync::atomic::Ordering::SeqCst),
+            runs_when_disabled
+        );
+
+        scheduler.stop().expect("stop scheduler");
     }
 }

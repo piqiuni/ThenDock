@@ -92,6 +92,7 @@
         ${detailRow("活动任务", `${runtime.activity_live ? "生效" : "未生效"} · ${runtime.activity_runs ?? 0} 次运行`)}
         ${detailRow("捕获任务", `${runtime.capture_live ? "生效" : "未生效"} · ${runtime.capture_runs ?? 0} 次运行`)}
         ${detailRow("保留任务", `${runtime.retention_live ? "生效" : "未生效"} · ${runtime.retention_runs ?? 0} 次运行`)}
+        ${detailRow("Agent 同步", `${runtime.agent_sync_live ? "生效" : "未生效"} · ${runtime.agent_sync_runs ?? 0} 次 · ${runtime.agent_sync_configured_sources ?? 0} 源 · +${runtime.agent_sync_observations_inserted ?? 0}`)}
         ${detailRow("策略延后原因", triggerNames || "无")}
         ${detailRow("资源快照", formatTime(data.observed_at, true))}
       </dl>`;

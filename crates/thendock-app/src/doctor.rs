@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thendock_core::StoreStats;
 use thendock_resource::ModuleStateSnapshot;
 
-use crate::scheduler::{RuntimeTaskStatus, SchedulerCaptureSummary};
+use crate::scheduler::{AgentSyncSummary, RuntimeTaskStatus, SchedulerCaptureSummary};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -73,6 +73,10 @@ pub struct RuntimeReport {
     pub activity: RuntimeTaskStatus,
     pub capture: RuntimeTaskStatus,
     pub retention: RuntimeTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_sync: Option<RuntimeTaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent_sync: Option<AgentSyncSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_status: Option<SchedulerCaptureSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

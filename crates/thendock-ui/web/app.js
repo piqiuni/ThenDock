@@ -1118,5 +1118,54 @@ async function init() {
   }
 }
 
+function focusItemById(kind, id, fallbackMeta) {
+  let target = null;
+  if (state.timeline?.lanes) {
+    for (const lane of state.timeline.lanes) {
+      const hit = (lane.items || []).find((item) => item.id === id && item.kind === kind);
+      if (hit) {
+        target = hit;
+        break;
+      }
+    }
+  }
+  if (!target && state.search) {
+    if (kind === "visual_evidence") {
+      const hit = (state.search.visual_evidence || []).find((entry) => entry.evidence?.id === id);
+      if (hit) target = searchHitToItem(hit, "visual_evidence");
+    } else {
+      const hit = (state.search.observations || []).find((entry) => entry.observation?.id === id);
+      if (hit) target = searchHitToItem(hit, "observation");
+    }
+  }
+  if (!target && fallbackMeta) {
+    target = {
+      id,
+      kind,
+      source: fallbackMeta.source || { kind: kind === "visual_evidence" ? "screen" : "other", adapter: "system" },
+      observed_at: fallbackMeta.observed_at || new Date().toISOString(),
+      recorded_at: fallbackMeta.observed_at || new Date().toISOString(),
+      delta_seconds: 0,
+      validity: "valid",
+      validity_reason: null,
+      title: fallbackMeta.title || (kind === "visual_evidence" ? `屏幕证据 · ${id}` : id),
+      object_id: id,
+      uri: fallbackMeta.uri || null,
+      app: null,
+      project: null,
+      capabilities: null,
+      restore: null,
+      version: null,
+      evidence_id: kind === "visual_evidence" ? id : null,
+      display_id: null,
+      mime_type: null,
+      snippet: fallbackMeta.text || "",
+      matched_fields: [],
+    };
+  }
+  if (target) selectItem(target, true);
+}
+
+window.focusItemById = focusItemById;
 window.addEventListener("DOMContentLoaded", init);
 window.addEventListener("beforeunload", resetEvidenceMedia);

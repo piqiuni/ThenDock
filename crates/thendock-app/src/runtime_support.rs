@@ -21,15 +21,16 @@ use thendock_privacy::{
 };
 use thendock_resource::{ModuleStateSource, ResourceModule, ResourcePolicy};
 
+use crate::adapters::AdapterAssembly;
 use crate::capture;
 use crate::config::AppConfig;
 use crate::encrypted_store::EncryptedSqliteContextStore;
 use crate::grants::EncryptedRunMarkerStore;
 use crate::ocr::ProductionOcrService;
 use crate::scheduler::{
-    ActivityFactory, CaptureContextProvider, CaptureFactory, ConsentSource, RuntimeScheduler,
-    RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks, SchedulerActivity,
-    SchedulerCapture, SchedulerRetention,
+    ActivityFactory, AgentSyncSummary, CaptureContextProvider, CaptureFactory, ConsentSource,
+    RuntimeScheduler, RuntimeSchedulerConfig, RuntimeSchedulerError, RuntimeSchedulerHooks,
+    SchedulerActivity, SchedulerAgentSync, SchedulerCapture, SchedulerRetention,
 };
 use crate::storage_budget::StorageBudgetMonitor;
 use crate::system_signals::default_signal_probe;
@@ -680,8 +681,61 @@ pub(crate) struct ProductionRuntimeDependencies {
     pub policy: Arc<RwLock<ExclusionPolicy>>,
     pub lifecycle: Arc<LifecycleService>,
     pub markers: Arc<EncryptedRunMarkerStore>,
+    pub adapters: Arc<AdapterAssembly>,
     #[cfg(test)]
     pub signal_probe: Option<Arc<dyn crate::system_signals::ResourceSignalProbe>>,
+}
+
+struct RuntimeAgentSync {
+    adapters: Arc<AdapterAssembly>,
+    store: Arc<EncryptedSqliteContextStore>,
+    device_id: String,
+}
+
+impl SchedulerAgentSync for RuntimeAgentSync {
+    fn sync(&self, now: Timestamp) -> Result<AgentSyncSummary, String> {
+        let configured_sources = self
+            .adapters
+            .agent_configuration
+            .values()
+            .filter(|&&configured| configured)
+            .count();
+        if configured_sources == 0 {
+            return Ok(AgentSyncSummary {
+                configured_sources: 0,
+                synced_sources: 0,
+                observations_inserted: 0,
+                duplicates_skipped: 0,
+                synced_at: Some(now),
+            });
+        }
+        let (refresh, observations) = {
+            let mut registry = self
+                .adapters
+                .agent_registry()
+                .map_err(|error| error.to_string())?;
+            let refresh = registry.refresh();
+            let observations = registry.observations(&self.device_id, now);
+            (refresh, observations)
+        };
+        let report = self
+            .store
+            .import_scene(&thendock_core::SyntheticScene {
+                schema_version: 1,
+                observations,
+                snapshots: Vec::new(),
+                visual_evidence: Vec::new(),
+                gaps: Vec::new(),
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(AgentSyncSummary {
+            configured_sources,
+            synced_sources: refresh.entries.len(),
+            observations_inserted: report.observations_inserted,
+            duplicates_skipped: report.duplicates_skipped,
+            synced_at: Some(now),
+        })
+    }
 }
 
 pub(crate) fn build_production_scheduler(
@@ -699,6 +753,7 @@ pub(crate) fn build_production_scheduler(
         policy,
         lifecycle,
         markers,
+        adapters,
         #[cfg(test)]
         signal_probe,
     } = dependencies;
@@ -797,6 +852,11 @@ pub(crate) fn build_production_scheduler(
         storage_budget.clone(),
     ));
     let store_for_observer = store.clone();
+    let agent_sync: Arc<dyn SchedulerAgentSync> = Arc::new(RuntimeAgentSync {
+        adapters,
+        store: store.clone(),
+        device_id: config.device_id.clone(),
+    });
     let retention = Arc::new(
         StoreLifecycleRetention::new(store, blobs, lifecycle)
             .with_storage_budget(storage_budget.clone()),
@@ -837,6 +897,7 @@ pub(crate) fn build_production_scheduler(
         RuntimeSchedulerConfig {
             capture_tick_interval: Duration::from_secs(config.capture_tick_interval_secs),
             retention_purge_interval: Duration::from_secs(config.retention_purge_interval_secs),
+            agent_sync_interval: Duration::from_secs(config.agent_sync_interval_secs),
             ..RuntimeSchedulerConfig::default()
         },
         clock,
@@ -845,7 +906,8 @@ pub(crate) fn build_production_scheduler(
             .with_consent_source(consent_source)
             .with_module_source(module_source)
             .with_module_observer(module_observer)
-            .with_resource_signal_evaluator(resource_signal_evaluator),
+            .with_resource_signal_evaluator(resource_signal_evaluator)
+            .with_agent_sync(agent_sync),
     )
 }
 
