@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use thendock_agent_adapters::{
     AgentSessionOpener, AgentSessionRestoreAdapter, AgentSourceRegistry, ChatGptWebAdapter,
@@ -12,7 +12,8 @@ use thendock_mcp::{RestoreBackend, ServiceError, ServiceResult};
 use thendock_resource::{ModuleStateSource, ResourceModule};
 use thendock_restore::{BrowserAdapter, DisplayTopology, RestoreEngine, VSCodeAdapter};
 use thendock_terminal_office::{
-    ExcelAdapter, PowerPointAdapter, PowerShellAdapter, WindowsTerminalAdapter, WordAdapter,
+    ExcelAdapter, OfficeSuiteSelection, PowerPointAdapter, PowerShellAdapter,
+    WindowsTerminalAdapter, WordAdapter,
 };
 
 #[cfg(test)]
@@ -162,15 +163,27 @@ impl AdapterAssembly {
 }
 
 pub fn assemble(module_source: Arc<dyn ModuleStateSource>) -> AdapterAssembly {
+    assemble_with_office_preference(
+        module_source,
+        Arc::new(RwLock::new(OfficeSuiteSelection::Auto)),
+    )
+}
+
+pub fn assemble_with_office_preference(
+    module_source: Arc<dyn ModuleStateSource>,
+    office_suite_preference: Arc<RwLock<OfficeSuiteSelection>>,
+) -> AdapterAssembly {
     assemble_with_agent_opener_and_modules(
         module_source,
         Arc::new(SupportedAgentSessionOpener::from_env()),
+        office_suite_preference,
     )
 }
 
 fn assemble_with_agent_opener_and_modules(
     module_source: Arc<dyn ModuleStateSource>,
     opener: Arc<dyn AgentSessionOpener>,
+    office_suite_preference: Arc<RwLock<OfficeSuiteSelection>>,
 ) -> AdapterAssembly {
     let registry = Arc::new(Mutex::new(
         AgentSourceRegistry::new()
@@ -179,7 +192,12 @@ fn assemble_with_agent_opener_and_modules(
             .with_adapter(CursorAdapter::from_env())
             .with_adapter(CodexAdapter::from_env()),
     ));
-    assemble_with_agent_components_and_modules(opener, registry, module_source)
+    assemble_with_agent_components_and_modules(
+        opener,
+        registry,
+        module_source,
+        office_suite_preference,
+    )
 }
 
 #[cfg(test)]
@@ -187,28 +205,44 @@ fn assemble_with_agent_components(
     opener: Arc<dyn AgentSessionOpener>,
     registry: Arc<Mutex<AgentSourceRegistry>>,
 ) -> AdapterAssembly {
-    assemble_with_agent_components_and_modules(opener, registry, Arc::new(TestModuleSource))
+    assemble_with_agent_components_and_modules(
+        opener,
+        registry,
+        Arc::new(TestModuleSource),
+        Arc::new(RwLock::new(OfficeSuiteSelection::Auto)),
+    )
 }
 
 fn assemble_with_agent_components_and_modules(
     opener: Arc<dyn AgentSessionOpener>,
     registry: Arc<Mutex<AgentSourceRegistry>>,
     module_source: Arc<dyn ModuleStateSource>,
+    office_suite_preference: Arc<RwLock<OfficeSuiteSelection>>,
 ) -> AdapterAssembly {
     let gate = SessionOpenGate::with_status_source(opener, registry.clone());
     let agent_restore = Arc::new(AgentSessionRestoreAdapter::for_restore_engine_with_gate(
         gate,
     ));
     let display_topology: Arc<dyn DisplayTopology> = Arc::new(WindowsDisplayTopology);
+    let suite_provider: Arc<dyn Fn() -> OfficeSuiteSelection + Send + Sync> = {
+        let pref = office_suite_preference;
+        Arc::new(move || *pref.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    };
     let adapters: Vec<Arc<dyn thendock_core::RestoreAdapter>> = vec![
         Arc::new(BrowserAdapter::chrome_system().with_display_topology(display_topology.clone())),
         Arc::new(BrowserAdapter::edge_system().with_display_topology(display_topology.clone())),
         Arc::new(VSCodeAdapter::system()),
         Arc::new(PowerShellAdapter::system()),
         Arc::new(WindowsTerminalAdapter::system()),
-        Arc::new(WordAdapter::system()),
-        Arc::new(ExcelAdapter::system()),
-        Arc::new(PowerPointAdapter::system()),
+        Arc::new(WordAdapter::system_with_suite_preference(
+            suite_provider.clone(),
+        )),
+        Arc::new(ExcelAdapter::system_with_suite_preference(
+            suite_provider.clone(),
+        )),
+        Arc::new(PowerPointAdapter::system_with_suite_preference(
+            suite_provider,
+        )),
         agent_restore.clone(),
     ];
     let restore_adapter_ids = adapters

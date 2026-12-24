@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use thendock_capture::{DisplayCadence, DisplayPolicy};
 use thendock_core::{CoreError, CoreResult};
 use thendock_privacy::{EncryptedJsonStore, KeyProvider};
 use thendock_ui::{
@@ -9,6 +11,55 @@ use thendock_ui::{
 };
 
 const PREFERENCES_ID: &str = "ui-preferences-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredDisplayPolicy {
+    enabled: bool,
+    cadence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interval_secs: Option<u64>,
+}
+
+impl StoredDisplayPolicy {
+    fn from_policy(policy: DisplayPolicy) -> Self {
+        let (cadence, interval_secs) = match policy.cadence {
+            DisplayCadence::Auto => ("auto".to_owned(), None),
+            DisplayCadence::OnChange => ("on_change".to_owned(), None),
+            DisplayCadence::Interval { seconds } => ("interval".to_owned(), Some(seconds)),
+        };
+        Self {
+            enabled: policy.enabled,
+            cadence,
+            interval_secs,
+        }
+    }
+
+    fn to_policy(&self) -> CoreResult<DisplayPolicy> {
+        let cadence = match self.cadence.as_str() {
+            "auto" => DisplayCadence::Auto,
+            "on_change" => DisplayCadence::OnChange,
+            "interval" => match self.interval_secs {
+                Some(seconds) if (5..=3600).contains(&seconds) => {
+                    DisplayCadence::Interval { seconds }
+                }
+                _ => {
+                    return Err(CoreError::InvalidInput(
+                        "stored display interval_secs must be between 5 and 3600".to_owned(),
+                    ))
+                }
+            },
+            other => {
+                return Err(CoreError::InvalidInput(format!(
+                    "unknown stored display cadence `{other}`"
+                )))
+            }
+        };
+        Ok(DisplayPolicy {
+            enabled: self.enabled,
+            cadence,
+        })
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredUiPreferences {
@@ -24,6 +75,8 @@ struct StoredUiPreferences {
     quick_search_hotkey: String,
     #[serde(default = "default_office_suite_preference")]
     office_suite_preference: String,
+    #[serde(default)]
+    display_policies: BTreeMap<String, StoredDisplayPolicy>,
 }
 
 fn default_retention_days() -> u32 {
@@ -51,6 +104,7 @@ impl Default for StoredUiPreferences {
             autostart_enabled: false,
             quick_search_hotkey: DEFAULT_QUICK_SEARCH_HOTKEY.to_owned(),
             office_suite_preference: DEFAULT_OFFICE_SUITE_PREFERENCE.to_owned(),
+            display_policies: BTreeMap::new(),
         }
     }
 }
@@ -100,6 +154,30 @@ impl EncryptedUiSettings {
         stored.autostart_enabled = prefs.autostart_enabled;
         stored.quick_search_hotkey = prefs.quick_search_hotkey.trim().to_owned();
         stored.office_suite_preference = prefs.office_suite_preference.clone();
+        self.store.put(PREFERENCES_ID, &stored)
+    }
+
+    pub(crate) fn load_display_policies(&self) -> CoreResult<BTreeMap<String, DisplayPolicy>> {
+        let Some(stored) = self.load_stored()? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for (display_id, entry) in stored.display_policies {
+            out.insert(display_id, entry.to_policy()?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn save_display_policy(
+        &self,
+        display_id: &str,
+        policy: DisplayPolicy,
+    ) -> CoreResult<()> {
+        let mut stored = self.load_stored()?.unwrap_or_default();
+        stored.display_policies.insert(
+            display_id.to_owned(),
+            StoredDisplayPolicy::from_policy(policy),
+        );
         self.store.put(PREFERENCES_ID, &stored)
     }
 }

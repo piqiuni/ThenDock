@@ -66,6 +66,7 @@ impl UiUserPreferences {
                 "quick_search_hotkey must be 1..=64 printable characters".to_owned(),
             ));
         }
+        crate::hotkey::GlobalHotkey::parse(hotkey).map_err(CoreError::InvalidInput)?;
         if !matches!(
             self.office_suite_preference.as_str(),
             "auto" | "microsoft" | "wps"
@@ -88,6 +89,55 @@ pub struct UiStorageUsage {
     pub low_disk: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiDisplayCaptureSetting {
+    pub display_id: String,
+    #[serde(default)]
+    pub primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor_pct: Option<u32>,
+    pub enabled: bool,
+    pub cadence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiDisplayPolicyUpdate {
+    pub display_id: String,
+    pub enabled: bool,
+    pub cadence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+}
+
+impl UiDisplayPolicyUpdate {
+    pub fn validate(&self) -> CoreResult<()> {
+        let id = self.display_id.trim();
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            return Err(CoreError::InvalidInput(
+                "display_id must be 1..=128 printable characters".to_owned(),
+            ));
+        }
+        match self.cadence.as_str() {
+            "auto" | "on_change" => Ok(()),
+            "interval" => match self.interval_secs {
+                Some(seconds) if (5..=3600).contains(&seconds) => Ok(()),
+                _ => Err(CoreError::InvalidInput(
+                    "interval_secs must be between 5 and 3600 when cadence is interval".to_owned(),
+                )),
+            },
+            _ => Err(CoreError::InvalidInput(
+                "cadence must be auto, on_change, or interval".to_owned(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiSettingsSnapshot {
     pub preferences: UiUserPreferences,
@@ -95,6 +145,8 @@ pub struct UiSettingsSnapshot {
     pub storage: UiStorageUsage,
     pub grants: Vec<AgentGrant>,
     pub recent_audit: Vec<AuditEvent>,
+    #[serde(default)]
+    pub displays: Vec<UiDisplayCaptureSetting>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +182,14 @@ pub trait UiManagementProvider: Send + Sync {
     fn purge_storage(&self) -> CoreResult<(DeleteReport, UiStorageUsage)>;
     fn revoke_grant(&self, principal_id: &str) -> CoreResult<Vec<AgentGrant>>;
     fn recent_audit(&self, limit: usize) -> CoreResult<Vec<AuditEvent>>;
+    fn update_display_policy(
+        &self,
+        _update: UiDisplayPolicyUpdate,
+    ) -> CoreResult<Vec<UiDisplayCaptureSetting>> {
+        Err(CoreError::Unavailable(
+            "per-display capture policy is unavailable in this session".to_owned(),
+        ))
+    }
 }
 
 struct ManagementApiError(CoreError);
@@ -166,6 +226,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/settings/privacy-rules", post(mutate_privacy_rule))
         .route("/api/settings/storage/purge", post(purge_storage))
         .route("/api/settings/grants/revoke", post(revoke_grant))
+        .route("/api/settings/displays", post(update_display_policy))
         .route("/api/settings/audit", get(recent_audit))
 }
 
@@ -226,6 +287,15 @@ async fn revoke_grant(
         return Err(CoreError::InvalidInput("principal_id must not be empty".to_owned()).into());
     }
     Ok(Json(provider.revoke_grant(request.principal_id.trim())?))
+}
+
+async fn update_display_policy(
+    State(state): State<AppState>,
+    Json(update): Json<UiDisplayPolicyUpdate>,
+) -> Result<Json<Vec<UiDisplayCaptureSetting>>, ManagementApiError> {
+    let provider = require_manage_provider(&state.service)?;
+    update.validate()?;
+    Ok(Json(provider.update_display_policy(update)?))
 }
 
 async fn recent_audit(

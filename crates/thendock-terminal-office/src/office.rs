@@ -8,10 +8,10 @@ use thendock_core::{
     RestoreItemResult, RestorePlanItem, RestoreStatus, SourceKind, VersionDiff, VersionEvidence,
 };
 
-use crate::app_probe::SystemAppProbe;
+use crate::app_probe::{DynamicOfficeSuiteAppProbe, SystemAppProbe};
 use crate::launcher::{LaunchRequest, ProcessLauncher, SystemProcessLauncher};
 use crate::positions::{parse_office_position, OfficePosition};
-use crate::probe::{AppProbe, FileProbe, OfficeSuite};
+use crate::probe::{AppProbe, FileProbe, OfficeSuite, OfficeSuiteSelection};
 use crate::restorer::{
     OfficeDocumentOpenBaseline, OfficePositionRequest, OfficePositionRestorer,
     SystemOfficePositionRestorer,
@@ -1053,6 +1053,17 @@ impl WordAdapter {
         )
     }
 
+    pub fn system_with_suite_preference(
+        preference: Arc<dyn Fn() -> OfficeSuiteSelection + Send + Sync>,
+    ) -> Self {
+        Self::new(
+            Arc::new(SystemProcessLauncher),
+            Arc::new(SystemFileProbe),
+            Arc::new(DynamicOfficeSuiteAppProbe::new(preference)),
+            Arc::new(SystemOfficePositionRestorer::new()),
+        )
+    }
+
     pub fn new(
         launcher: Arc<dyn ProcessLauncher>,
         files: Arc<dyn FileProbe>,
@@ -1105,6 +1116,17 @@ impl ExcelAdapter {
         )
     }
 
+    pub fn system_with_suite_preference(
+        preference: Arc<dyn Fn() -> OfficeSuiteSelection + Send + Sync>,
+    ) -> Self {
+        Self::new(
+            Arc::new(SystemProcessLauncher),
+            Arc::new(SystemFileProbe),
+            Arc::new(DynamicOfficeSuiteAppProbe::new(preference)),
+            Arc::new(SystemOfficePositionRestorer::new()),
+        )
+    }
+
     pub fn new(
         launcher: Arc<dyn ProcessLauncher>,
         files: Arc<dyn FileProbe>,
@@ -1153,6 +1175,17 @@ impl PowerPointAdapter {
             Arc::new(SystemProcessLauncher),
             Arc::new(SystemFileProbe),
             Arc::new(SystemAppProbe),
+            Arc::new(SystemOfficePositionRestorer::new()),
+        )
+    }
+
+    pub fn system_with_suite_preference(
+        preference: Arc<dyn Fn() -> OfficeSuiteSelection + Send + Sync>,
+    ) -> Self {
+        Self::new(
+            Arc::new(SystemProcessLauncher),
+            Arc::new(SystemFileProbe),
+            Arc::new(DynamicOfficeSuiteAppProbe::new(preference)),
             Arc::new(SystemOfficePositionRestorer::new()),
         )
     }

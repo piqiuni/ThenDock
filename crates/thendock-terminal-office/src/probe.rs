@@ -47,9 +47,13 @@ impl OfficeSuiteSelection {
     }
 
     pub fn from_environment() -> Result<Self, ProbeError> {
+        Self::from_environment_or(Self::Auto)
+    }
+
+    pub fn from_environment_or(fallback: Self) -> Result<Self, ProbeError> {
         match std::env::var(OFFICE_SUITE_ENV) {
-            Ok(value) => Self::parse(Some(&value)),
-            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Ok(value) if !value.trim().is_empty() => Self::parse(Some(&value)),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(fallback),
             Err(std::env::VarError::NotUnicode(_)) => Err(ProbeError::new(format!(
                 "invalid {OFFICE_SUITE_ENV}; expected UTF-8 auto, microsoft or wps"
             ))),

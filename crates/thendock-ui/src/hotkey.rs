@@ -15,8 +15,143 @@ pub enum HotkeyModifier {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyKey {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
     K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
     Space,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+impl HotkeyKey {
+    pub fn parse(token: &str) -> Result<Self, String> {
+        let normalized = token.trim().to_ascii_uppercase();
+        let key = match normalized.as_str() {
+            "A" => Self::A,
+            "B" => Self::B,
+            "C" => Self::C,
+            "D" => Self::D,
+            "E" => Self::E,
+            "F" => Self::F,
+            "G" => Self::G,
+            "H" => Self::H,
+            "I" => Self::I,
+            "J" => Self::J,
+            "K" => Self::K,
+            "L" => Self::L,
+            "M" => Self::M,
+            "N" => Self::N,
+            "O" => Self::O,
+            "P" => Self::P,
+            "Q" => Self::Q,
+            "R" => Self::R,
+            "S" => Self::S,
+            "T" => Self::T,
+            "U" => Self::U,
+            "V" => Self::V,
+            "W" => Self::W,
+            "X" => Self::X,
+            "Y" => Self::Y,
+            "Z" => Self::Z,
+            "SPACE" => Self::Space,
+            "F1" => Self::F1,
+            "F2" => Self::F2,
+            "F3" => Self::F3,
+            "F4" => Self::F4,
+            "F5" => Self::F5,
+            "F6" => Self::F6,
+            "F7" => Self::F7,
+            "F8" => Self::F8,
+            "F9" => Self::F9,
+            "F10" => Self::F10,
+            "F11" => Self::F11,
+            "F12" => Self::F12,
+            _ => {
+                return Err(format!(
+                    "unsupported hotkey key `{}`; expected A-Z, Space, or F1-F12",
+                    token.trim()
+                ))
+            }
+        };
+        Ok(key)
+    }
+
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::G => "G",
+            Self::H => "H",
+            Self::I => "I",
+            Self::J => "J",
+            Self::K => "K",
+            Self::L => "L",
+            Self::M => "M",
+            Self::N => "N",
+            Self::O => "O",
+            Self::P => "P",
+            Self::Q => "Q",
+            Self::R => "R",
+            Self::S => "S",
+            Self::T => "T",
+            Self::U => "U",
+            Self::V => "V",
+            Self::W => "W",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::Space => "Space",
+            Self::F1 => "F1",
+            Self::F2 => "F2",
+            Self::F3 => "F3",
+            Self::F4 => "F4",
+            Self::F5 => "F5",
+            Self::F6 => "F6",
+            Self::F7 => "F7",
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+            Self::F10 => "F10",
+            Self::F11 => "F11",
+            Self::F12 => "F12",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -31,6 +166,67 @@ impl GlobalHotkey {
             modifiers: vec![HotkeyModifier::Control, HotkeyModifier::Alt],
             key: HotkeyKey::K,
         }
+    }
+
+    /// Parses a chord string like `Ctrl+Alt+K`, `Ctrl+Shift+Space`, or `Alt+F9`.
+    /// Requires at least one modifier, rejects duplicates, and requires one valid key.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+            return Err("quick_search_hotkey must be 1..=64 printable characters".to_owned());
+        }
+        let mut modifiers = Vec::new();
+        let mut key: Option<HotkeyKey> = None;
+        for raw_part in trimmed.split('+') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return Err("hotkey chord contains an empty segment".to_owned());
+            }
+            let lower = part.to_ascii_lowercase();
+            let modifier = match lower.as_str() {
+                "ctrl" | "control" => Some(HotkeyModifier::Control),
+                "alt" => Some(HotkeyModifier::Alt),
+                "shift" => Some(HotkeyModifier::Shift),
+                "win" | "super" | "meta" => Some(HotkeyModifier::Super),
+                _ => None,
+            };
+            if let Some(m) = modifier {
+                if modifiers.contains(&m) {
+                    return Err(format!("duplicate modifier `{part}` in hotkey chord"));
+                }
+                modifiers.push(m);
+            } else if key.is_some() {
+                return Err(format!(
+                    "hotkey chord must contain exactly one key, got extra `{part}`"
+                ));
+            } else {
+                key = Some(HotkeyKey::parse(part)?);
+            }
+        }
+        if modifiers.is_empty() {
+            return Err(
+                "hotkey chord requires at least one modifier (Ctrl, Alt, Shift, Win)".to_owned(),
+            );
+        }
+        let Some(key) = key else {
+            return Err("hotkey chord requires a key (A-Z, Space, or F1-F12)".to_owned());
+        };
+        Ok(Self { modifiers, key })
+    }
+
+    pub fn to_chord_string(&self) -> String {
+        let mut parts: Vec<&'static str> = self
+            .modifiers
+            .iter()
+            .map(|modifier| match modifier {
+                HotkeyModifier::Control => "Ctrl",
+                HotkeyModifier::Alt => "Alt",
+                HotkeyModifier::Shift => "Shift",
+                HotkeyModifier::Super => "Win",
+            })
+            .collect();
+        parts.push(self.key.as_label());
+        parts.join("+")
     }
 }
 
@@ -177,10 +373,7 @@ mod windows {
         ) -> Result<Box<dyn HotkeyRegistration>, HotkeyError> {
             let id = self.allocate_id();
             let modifiers = hotkey_modifiers(&hotkey.modifiers);
-            let virtual_key = match hotkey.key {
-                HotkeyKey::K => VK_K,
-                HotkeyKey::Space => VK_SPACE,
-            };
+            let virtual_key = virtual_key_code(hotkey.key);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
 
             let handle = thread::Builder::new()
@@ -278,6 +471,50 @@ mod windows {
         }
     }
 
+    fn virtual_key_code(key: HotkeyKey) -> u32 {
+        match key {
+            HotkeyKey::A => 0x41,
+            HotkeyKey::B => 0x42,
+            HotkeyKey::C => 0x43,
+            HotkeyKey::D => 0x44,
+            HotkeyKey::E => 0x45,
+            HotkeyKey::F => 0x46,
+            HotkeyKey::G => 0x47,
+            HotkeyKey::H => 0x48,
+            HotkeyKey::I => 0x49,
+            HotkeyKey::J => 0x4A,
+            HotkeyKey::K => VK_K,
+            HotkeyKey::L => 0x4C,
+            HotkeyKey::M => 0x4D,
+            HotkeyKey::N => 0x4E,
+            HotkeyKey::O => 0x4F,
+            HotkeyKey::P => 0x50,
+            HotkeyKey::Q => 0x51,
+            HotkeyKey::R => 0x52,
+            HotkeyKey::S => 0x53,
+            HotkeyKey::T => 0x54,
+            HotkeyKey::U => 0x55,
+            HotkeyKey::V => 0x56,
+            HotkeyKey::W => 0x57,
+            HotkeyKey::X => 0x58,
+            HotkeyKey::Y => 0x59,
+            HotkeyKey::Z => 0x5A,
+            HotkeyKey::Space => VK_SPACE,
+            HotkeyKey::F1 => 0x70,
+            HotkeyKey::F2 => 0x71,
+            HotkeyKey::F3 => 0x72,
+            HotkeyKey::F4 => 0x73,
+            HotkeyKey::F5 => 0x74,
+            HotkeyKey::F6 => 0x75,
+            HotkeyKey::F7 => 0x76,
+            HotkeyKey::F8 => 0x77,
+            HotkeyKey::F9 => 0x78,
+            HotkeyKey::F10 => 0x79,
+            HotkeyKey::F11 => 0x7A,
+            HotkeyKey::F12 => 0x7B,
+        }
+    }
+
     fn hotkey_modifiers(modifiers: &[HotkeyModifier]) -> u32 {
         let mut result = MOD_NOREPEAT;
         for modifier in modifiers {
@@ -294,3 +531,36 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::WindowsHotkeyRegistrar;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_valid_and_invalid_hotkey_chords() {
+        let default = GlobalHotkey::parse("Ctrl+Alt+K").expect("default chord");
+        assert_eq!(default, GlobalHotkey::quick_search());
+        assert_eq!(default.to_chord_string(), "Ctrl+Alt+K");
+
+        let space = GlobalHotkey::parse(" control + shift + space ").expect("space chord");
+        assert_eq!(space.to_chord_string(), "Ctrl+Shift+Space");
+
+        let fn_key = GlobalHotkey::parse("Alt+F9").expect("function key chord");
+        assert_eq!(fn_key.to_chord_string(), "Alt+F9");
+
+        for invalid in [
+            "",
+            "K",
+            "Ctrl+Ctrl+K",
+            "Ctrl+",
+            "Ctrl+K+J",
+            "Ctrl+UnknownKey",
+            "Ctrl+Alt",
+        ] {
+            assert!(
+                GlobalHotkey::parse(invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
+}

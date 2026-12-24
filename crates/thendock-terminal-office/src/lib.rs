@@ -19,7 +19,7 @@ mod app_probe;
 mod safety;
 mod system_probe;
 
-pub use app_probe::SystemAppProbe;
+pub use app_probe::{DynamicOfficeSuiteAppProbe, SystemAppProbe};
 pub use builders::{
     build_office_observation, build_terminal_observation, OfficeObservationSpec,
     TerminalObservationSpec,

@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use thendock_capture::{
-    CaptureEngine, CapturePolicy, DisplayPrivacy, EvidenceRemovalReason, EvidenceSink, PrivacyGate,
-    PrivacyPolicyGate,
+    CaptureEngine, CapturePolicy, DisplayPolicy, DisplayPrivacy, EvidenceRemovalReason,
+    EvidenceSink, PrivacyGate, PrivacyPolicyGate,
 };
 use thendock_core::{
     BlobStore, Clock, ContextStore, CoreResult, DisplayInfo, Gap, Timestamp, VisualEvidence,
@@ -131,6 +133,53 @@ pub fn capture_backend_name() -> &'static str {
     }
 }
 
+/// Shared runtime per-display capture policy overrides with a monotonic
+/// revision so active `CaptureEngine` instances can hot-apply updates on tick.
+pub(crate) struct DisplayPolicyStore {
+    overrides: RwLock<BTreeMap<String, DisplayPolicy>>,
+    revision: AtomicU64,
+}
+
+impl DisplayPolicyStore {
+    pub(crate) fn new(initial: BTreeMap<String, DisplayPolicy>) -> Self {
+        Self {
+            overrides: RwLock::new(initial),
+            revision: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn snapshot(&self) -> BTreeMap<String, DisplayPolicy> {
+        self.overrides
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set(&self, display_id: String, policy: DisplayPolicy) {
+        let mut guard = self
+            .overrides
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(display_id, policy);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn apply_display_policy_overrides(
+    engine: &mut CaptureEngine,
+    overrides: &BTreeMap<String, DisplayPolicy>,
+) -> CoreResult<()> {
+    for (display_id, policy) in overrides {
+        engine.set_display_cadence(display_id, policy.cadence)?;
+        engine.set_display_enabled(display_id, policy.enabled)?;
+    }
+    Ok(())
+}
+
 pub fn build_capture_engine(
     device_id: String,
     clock: Arc<dyn Clock>,
@@ -211,5 +260,156 @@ mod tests {
             gate.evaluate(&display, &[window]),
             DisplayPrivacy::Mask(vec![MaskRegion::new(100, 50, 300, 200)])
         );
+    }
+
+    #[test]
+    fn display_policy_store_bumps_revision_and_hot_applies_disable_and_cadence() {
+        use std::sync::Mutex;
+        use thendock_capture::{
+            CaptureContext, DisplayCadence, DisplaySession, RawFrame, ScreenSource,
+        };
+        use thendock_core::{GapReason, RecordingState};
+
+        struct FakeSession;
+        impl DisplaySession for FakeSession {
+            fn capture(&mut self) -> CoreResult<RawFrame> {
+                RawFrame::solid(4, 4, [10, 20, 30, 255])
+            }
+        }
+        struct FakeSource(DisplayInfo);
+        impl ScreenSource for FakeSource {
+            fn enumerate_displays(&self) -> CoreResult<Vec<DisplayInfo>> {
+                Ok(vec![self.0.clone()])
+            }
+            fn open_display(&self, _display_id: &str) -> CoreResult<Box<dyn DisplaySession>> {
+                Ok(Box::new(FakeSession))
+            }
+        }
+        struct AllowAllGate;
+        impl PrivacyGate for AllowAllGate {
+            fn evaluate(
+                &self,
+                _display: &DisplayInfo,
+                _windows: &[WindowSnapshot],
+            ) -> DisplayPrivacy {
+                DisplayPrivacy::Allowed
+            }
+        }
+        #[derive(Default)]
+        struct MemBlobs(Mutex<BTreeMap<String, Vec<u8>>>);
+        impl BlobStore for MemBlobs {
+            fn put(&self, id: &str, bytes: &[u8]) -> CoreResult<()> {
+                self.0.lock().unwrap().insert(id.to_owned(), bytes.to_vec());
+                Ok(())
+            }
+            fn get(&self, id: &str) -> CoreResult<Vec<u8>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| thendock_core::CoreError::NotFound(id.to_owned()))
+            }
+            fn exists(&self, id: &str) -> CoreResult<bool> {
+                Ok(self.0.lock().unwrap().contains_key(id))
+            }
+            fn delete(&self, id: &str) -> CoreResult<()> {
+                self.0.lock().unwrap().remove(id);
+                Ok(())
+            }
+        }
+        #[derive(Default)]
+        struct RecordingSink(Mutex<Vec<Gap>>);
+        impl EvidenceSink for RecordingSink {
+            fn save_evidence(&self, _evidence: &VisualEvidence) -> CoreResult<()> {
+                Ok(())
+            }
+            fn update_evidence(&self, _evidence: &VisualEvidence) -> CoreResult<()> {
+                Ok(())
+            }
+            fn delete_evidence_record(
+                &self,
+                _evidence: &VisualEvidence,
+                _reason: EvidenceRemovalReason,
+            ) -> CoreResult<()> {
+                Ok(())
+            }
+            fn save_gap(&self, gap: &Gap) -> CoreResult<()> {
+                self.0.lock().unwrap().push(gap.clone());
+                Ok(())
+            }
+            fn update_gap(&self, _gap: &Gap) -> CoreResult<()> {
+                Ok(())
+            }
+            fn evidence(&self, _evidence_id: &str) -> CoreResult<Option<VisualEvidence>> {
+                Ok(None)
+            }
+            fn evidence_for_blob(&self, _blob_id: &str) -> CoreResult<Vec<VisualEvidence>> {
+                Ok(Vec::new())
+            }
+            fn expired_evidence(&self, _cutoff: Timestamp) -> CoreResult<Vec<VisualEvidence>> {
+                Ok(Vec::new())
+            }
+            fn on_evidence_removed(
+                &self,
+                _evidence: &VisualEvidence,
+                _reason: EvidenceRemovalReason,
+            ) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let display = DisplayInfo {
+            id: "DISPLAY-A".into(),
+            bounds: Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            }),
+            scale_factor: Some(1.0),
+            primary: true,
+        };
+        let sink = Arc::new(RecordingSink::default());
+        let mut engine = CaptureEngine::new(
+            "dev",
+            CapturePolicy::default(),
+            Arc::new(thendock_core::SystemClock),
+            Arc::new(FakeSource(display)),
+            Arc::new(AllowAllGate),
+            Arc::new(MemBlobs::default()),
+            sink.clone(),
+        )
+        .expect("capture engine");
+        engine
+            .tick(&CaptureContext {
+                recording_state: RecordingState::Active,
+                ..CaptureContext::default()
+            })
+            .expect("initial tick");
+        assert_eq!(engine.status().open_sessions, 1);
+
+        let store = DisplayPolicyStore::new(BTreeMap::new());
+        let rev0 = store.revision();
+        store.set(
+            "DISPLAY-A".to_owned(),
+            DisplayPolicy {
+                enabled: false,
+                cadence: DisplayCadence::Interval { seconds: 90 },
+            },
+        );
+        assert!(store.revision() > rev0);
+        apply_display_policy_overrides(&mut engine, &store.snapshot()).expect("apply overrides");
+        assert_eq!(engine.status().open_sessions, 0);
+        assert_eq!(
+            engine.policy().display("DISPLAY-A").cadence,
+            DisplayCadence::Interval { seconds: 90 }
+        );
+        assert!(sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|g| g.reason == GapReason::Disabled));
     }
 }

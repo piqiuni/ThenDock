@@ -11,14 +11,16 @@ use thendock_core::{
 use thendock_mcp::{ApplicationService, GrantStore};
 use thendock_ui::{
     MemoryBlobStore, MemoryContextStore, OcrService, PrivacyRuleMutation, SyntheticOcrEngine,
-    TrayRuntime, UiLifecycle, UiManagementProvider, UiServer, UiServerConfig, UiServerOptions,
-    UiService, UiSettingsSnapshot, UiStorageUsage, UiUserPreferences,
+    TrayRuntime, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiLifecycle, UiManagementProvider,
+    UiServer, UiServerConfig, UiServerOptions, UiService, UiSettingsSnapshot, UiStorageUsage,
+    UiUserPreferences,
 };
 
 struct MemoryManagement {
     prefs: Mutex<UiUserPreferences>,
     rules: Mutex<Vec<ExclusionRule>>,
     grants: Mutex<Vec<AgentGrant>>,
+    displays: Mutex<Vec<UiDisplayCaptureSetting>>,
 }
 
 impl Default for MemoryManagement {
@@ -31,6 +33,7 @@ impl Default for MemoryManagement {
                 permissions: PermissionSet::new(),
                 ..AgentGrant::default()
             }]),
+            displays: Mutex::new(Vec::new()),
         }
     }
 }
@@ -57,6 +60,7 @@ impl UiManagementProvider for MemoryManagement {
             storage: self.usage(),
             grants: self.grants.lock().unwrap().clone(),
             recent_audit: Vec::new(),
+            displays: self.displays.lock().unwrap().clone(),
         })
     }
 
@@ -99,6 +103,32 @@ impl UiManagementProvider for MemoryManagement {
 
     fn recent_audit(&self, _limit: usize) -> CoreResult<Vec<AuditEvent>> {
         Ok(Vec::new())
+    }
+
+    fn update_display_policy(
+        &self,
+        update: UiDisplayPolicyUpdate,
+    ) -> CoreResult<Vec<UiDisplayCaptureSetting>> {
+        let mut displays = self.displays.lock().unwrap();
+        let entry = UiDisplayCaptureSetting {
+            display_id: update.display_id.clone(),
+            primary: false,
+            width: None,
+            height: None,
+            scale_factor_pct: None,
+            enabled: update.enabled,
+            cadence: update.cadence,
+            interval_secs: update.interval_secs,
+        };
+        if let Some(slot) = displays
+            .iter_mut()
+            .find(|d| d.display_id == update.display_id)
+        {
+            *slot = entry;
+        } else {
+            displays.push(entry);
+        }
+        Ok(displays.clone())
     }
 }
 
@@ -447,6 +477,78 @@ async fn settings_endpoints_enforce_auth_csrf_manage_and_crud() {
         .unwrap();
     assert_eq!(prefs["retention_days"], 14);
     assert_eq!(prefs["office_suite_preference"], "wps");
+
+    // Reject invalid hotkey string.
+    let bad_hotkey = client
+        .post(format!("{ep}/api/settings/preferences"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({
+            "retention_days": 14,
+            "monthly_storage_budget_mb": 3000,
+            "autostart_enabled": false,
+            "quick_search_hotkey": "NotAValidChord",
+            "office_suite_preference": "wps"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hotkey.status(), StatusCode::BAD_REQUEST);
+
+    // Per-display policy requires CSRF, validates interval, and updates state.
+    let disp_no_csrf = client
+        .post(format!("{ep}/api/settings/displays"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .json(&json!({
+            "display_id": "DISPLAY2",
+            "enabled": false,
+            "cadence": "auto"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disp_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let disp_bad = client
+        .post(format!("{ep}/api/settings/displays"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({
+            "display_id": "DISPLAY2",
+            "enabled": true,
+            "cadence": "interval",
+            "interval_secs": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disp_bad.status(), StatusCode::BAD_REQUEST);
+
+    let displays: serde_json::Value = client
+        .post(format!("{ep}/api/settings/displays"))
+        .header(ORIGIN, &ep)
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("x-thendock-csrf", &csrf)
+        .json(&json!({
+            "display_id": "DISPLAY2",
+            "enabled": false,
+            "cadence": "interval",
+            "interval_secs": 90
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(displays[0]["display_id"], "DISPLAY2");
+    assert_eq!(displays[0]["enabled"], false);
+    assert_eq!(displays[0]["interval_secs"], 90);
 
     // Revoke grant.
     let grants: serde_json::Value = client
