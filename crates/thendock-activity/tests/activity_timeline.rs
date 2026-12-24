@@ -316,3 +316,47 @@ fn raw_handle_cannot_become_a_stable_window_identity() {
     assert_eq!(segments[0].stable_id, None);
     assert_eq!(segments[0].matching_hints.hwnd, Some(handle));
 }
+
+#[test]
+fn emits_project_version_git_and_local_uri_from_enriched_window() {
+    let (mut engine, _clock, sink, _markers) = test_engine(ActivityConfig::default());
+    let start = t0();
+    let git = thendock_core::GitEvidence {
+        repository: Some(r"C:\Synthetic\repo".into()),
+        branch: Some("feat/demo".into()),
+        worktree: Some(r"C:\Synthetic\wt-demo".into()),
+        commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+    };
+    let version = thendock_core::VersionEvidence {
+        kind: "content_hash".into(),
+        value: "sha256:deadbeef".into(),
+        detail: Some("size=12;mtime_ms=1000".into()),
+        observed_at: Some(start),
+    };
+    let restore = thendock_core::RestoreTarget {
+        kind: "file".into(),
+        value: r"C:\Synthetic\wt-demo\src\lib.rs".into(),
+        app: Some("vscode".into()),
+        workspace_root: Some(r"C:\Synthetic\wt-demo".into()),
+        ..thendock_core::RestoreTarget::default()
+    };
+    let win = window("code", "exe:c:/vscode/code.exe", 55)
+        .with_project("wt-demo")
+        .with_git(git.clone())
+        .with_version(version.clone())
+        .with_restore(restore);
+
+    engine.start(start).unwrap();
+    foreground(&mut engine, start, Some(win));
+    engine.stop(start + Duration::seconds(10)).unwrap();
+
+    let obs = sink.observations();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].project.as_deref(), Some("wt-demo"));
+    assert_eq!(obs[0].git.as_ref(), Some(&git));
+    assert_eq!(obs[0].version.as_ref(), Some(&version));
+    assert_eq!(
+        obs[0].uri.as_deref(),
+        Some(r"C:\Synthetic\wt-demo\src\lib.rs")
+    );
+}

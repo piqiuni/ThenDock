@@ -458,14 +458,24 @@ fn looks_absolute_path(value: &str) -> bool {
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EnrichedForegroundContext {
+    pub(crate) restore: Option<RestoreTarget>,
+    pub(crate) project: Option<String>,
+    pub(crate) version: Option<thendock_core::VersionEvidence>,
+    pub(crate) git: Option<thendock_core::GitEvidence>,
+}
+
+#[cfg(windows)]
 type TargetCacheKey = (u64, u32, Option<String>);
 #[cfg(windows)]
-type TargetCacheEntry = (std::time::Instant, Option<RestoreTarget>);
+type TargetCacheEntry = (std::time::Instant, EnrichedForegroundContext);
 
 #[cfg(windows)]
 pub(crate) struct ForegroundContextEnricher {
     target_cache: std::collections::HashMap<TargetCacheKey, TargetCacheEntry>,
     cmdline_cache: std::collections::HashMap<(u32, i64), Vec<String>>,
+    git_version: crate::git_version::GitVersionEnricher,
 }
 
 #[cfg(windows)]
@@ -478,6 +488,7 @@ impl ForegroundContextEnricher {
         Self {
             target_cache: std::collections::HashMap::new(),
             cmdline_cache: std::collections::HashMap::new(),
+            git_version: crate::git_version::GitVersionEnricher::new(),
         }
     }
 
@@ -487,7 +498,7 @@ impl ForegroundContextEnricher {
         pid: u32,
         app: &str,
         title: Option<&str>,
-    ) -> Option<RestoreTarget> {
+    ) -> EnrichedForegroundContext {
         let key = (hwnd.0 as usize as u64, pid, title.map(str::to_owned));
         let now = std::time::Instant::now();
         if let Some((stored_at, cached)) = self.target_cache.get(&key) {
@@ -521,7 +532,7 @@ impl ForegroundContextEnricher {
                 | "powershell"
         );
         let computed = if !is_supported {
-            None
+            EnrichedForegroundContext::default()
         } else {
             let cmdline_args = self.cached_cmdline_args(pid);
             let browser_url = if matches!(
@@ -533,9 +544,23 @@ impl ForegroundContextEnricher {
             } else {
                 None
             };
-            extract_live_restore_target(app, title, &cmdline_args, browser_url.as_deref(), |path| {
-                path.exists()
-            })
+            let restore = extract_live_restore_target(
+                app,
+                title,
+                &cmdline_args,
+                browser_url.as_deref(),
+                |path| path.exists(),
+            );
+            let (project, version, git) = restore
+                .as_ref()
+                .map(|target| self.git_version.enrich(target, chrono::Utc::now()))
+                .unwrap_or((None, None, None));
+            EnrichedForegroundContext {
+                restore,
+                project,
+                version,
+                git,
+            }
         };
         if self.target_cache.len() >= Self::MAX_TARGET_CACHE {
             self.target_cache.clear();

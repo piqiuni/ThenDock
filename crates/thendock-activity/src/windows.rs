@@ -283,10 +283,12 @@ unsafe fn describe_window(
         .map(format_guid);
     let title = get_window_title(hwnd);
     let is_focused = focused || (!foreground.is_invalid() && foreground.0 == hwnd.0);
-    let restore = if is_focused {
-        enricher.and_then(|state| state.enrich(hwnd, pid, &app, title.as_deref()))
+    let enriched = if is_focused {
+        enricher
+            .map(|state| state.enrich(hwnd, pid, &app, title.as_deref()))
+            .unwrap_or_default()
     } else {
-        None
+        crate::context::EnrichedForegroundContext::default()
     };
     Some(WindowInfo {
         app,
@@ -301,7 +303,10 @@ unsafe fn describe_window(
         visible,
         bounds,
         virtual_desktop,
-        restore,
+        restore: enriched.restore,
+        project: enriched.project,
+        version: enriched.version,
+        git: enriched.git,
     })
 }
 

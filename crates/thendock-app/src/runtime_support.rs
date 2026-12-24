@@ -1332,7 +1332,20 @@ mod tests {
         let blocked = Observation {
             id: "obs-blocked-1".into(),
             title: Some("Dashboard - Microsoft Edge".into()),
+            project: Some("secret-project".into()),
             uri: Some("https://login.example.test/sso".into()),
+            git: Some(thendock_core::GitEvidence {
+                repository: Some(r"C:\Private\secret-repo".into()),
+                branch: Some("secret-branch".into()),
+                worktree: Some(r"C:\Private\secret-wt".into()),
+                commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            }),
+            version: Some(thendock_core::VersionEvidence {
+                kind: "content_hash".into(),
+                value: "sha256:secret".into(),
+                detail: None,
+                observed_at: Some(now),
+            }),
             restore: Some(RestoreTarget {
                 kind: "url".into(),
                 value: "https://login.example.test/sso".into(),
@@ -1350,11 +1363,11 @@ mod tests {
         assert_eq!(observations[0].id, "obs-allowed-1");
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].reason, GapReason::PrivacyExcluded);
-        assert!(!gaps[0]
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("login.example.test"));
+        let detail = gaps[0].detail.as_deref().unwrap_or_default();
+        assert!(!detail.contains("login.example.test"));
+        assert!(!detail.contains("secret-repo"));
+        assert!(!detail.contains("secret-branch"));
+        assert!(!detail.contains("sha256:secret"));
 
         let context = inventory
             .capture_context(RecordingState::Active, ChronoDuration::minutes(5), now)
