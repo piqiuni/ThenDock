@@ -452,6 +452,13 @@ impl ActivityEngine {
                 bounds: window.bounds,
                 virtual_desktop: window.virtual_desktop.clone(),
             };
+            let uri = window
+                .restore
+                .as_ref()
+                .filter(|restore| {
+                    restore.kind.eq_ignore_ascii_case("url") && !restore.value.trim().is_empty()
+                })
+                .map(|restore| restore.value.clone());
             let observation = Observation {
                 id,
                 device_id: self.device_id.clone(),
@@ -463,7 +470,7 @@ impl ActivityEngine {
                 title: window.title.clone(),
                 app: Some(window.app.clone()),
                 project: None,
-                uri: None,
+                uri,
                 searchable_text: None,
                 version: None,
                 git: None,
