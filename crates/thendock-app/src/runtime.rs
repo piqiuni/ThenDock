@@ -26,13 +26,15 @@ use thendock_resource::{
     ModuleAvailability, ModuleStateSnapshot, ModuleStateSource, ResourceModule, ResourcePolicy,
 };
 use thendock_ui::{
-    OcrStatusProvider, QuickSearchController, ThemePreference, TrayControl, UiHealthProvider,
-    UiLifecycle, UiModuleProvider, UiResourceStats, UiRuntimeResourceStats, UiServer,
-    UiServerConfig, UiServerOptions, UiService, UiSessionSecret, UiSettingsStore, UiShellCommand,
-    UiShellHost, WindowClosePolicy,
+    OcrStatusProvider, PrivacyRuleMutation, QuickSearchController, ThemePreference, TrayControl,
+    UiHealthProvider, UiLifecycle, UiManagementProvider, UiModuleProvider, UiResourceStats,
+    UiRuntimeResourceStats, UiServer, UiServerConfig, UiServerOptions, UiService, UiSessionSecret,
+    UiSettingsSnapshot, UiSettingsStore, UiShellCommand, UiShellHost, UiStorageUsage,
+    UiUserPreferences, WindowClosePolicy,
 };
 
 use crate::adapters::{self, AdapterAssembly};
+use crate::autostart::{default_autostart_controller, AutostartController};
 use crate::capture;
 use crate::config::{ensure_directory, AiProviderConfig, AppConfig};
 use crate::diagnostic_browser::{DiagnosticBrowser, DiagnosticBrowserLauncher};
@@ -50,6 +52,7 @@ use crate::runtime_support::{
     build_production_scheduler, purge_expired_and_reconcile_blobs, ProductionRuntimeDependencies,
 };
 use crate::scheduler::{RuntimeScheduler, RuntimeSchedulerError, RuntimeSchedulerStatus};
+use crate::storage_budget::StorageBudgetMonitor;
 use crate::tray::{
     NativeTrayController, NativeTrayDriver, RecordingTrayControl, TrayDriver, TrayInstanceGuard,
     TrayUiEntry, DEFAULT_TIMED_PAUSE,
@@ -81,6 +84,8 @@ pub struct AppRuntime {
     adapters: Arc<AdapterAssembly>,
     runtime_scheduler: Arc<RuntimeScheduler>,
     ui_preferences: Arc<EncryptedUiSettings>,
+    storage_budget: Arc<StorageBudgetMonitor>,
+    autostart: Arc<dyn AutostartController>,
 }
 
 impl AppRuntime {
@@ -179,13 +184,27 @@ impl AppRuntime {
             Duration::from_millis(5),
         ));
         let store_trait: Arc<dyn ContextStore> = store.clone();
+        let initial_prefs = ui_preferences
+            .load_preferences()
+            .context("failed to load encrypted UI preferences")?;
+        let mut initial_budgets = ResourcePolicy::balanced().budgets;
+        initial_budgets.monthly_storage_bytes = initial_prefs
+            .monthly_storage_budget_mb
+            .saturating_mul(1_000_000);
+        let storage_budget = Arc::new(StorageBudgetMonitor::new(
+            &config.data_dir,
+            &initial_budgets,
+        ));
+        let autostart = default_autostart_controller(config.isolated);
         let lifecycle = Arc::new(
             LifecycleService::new(
                 store_trait.clone(),
                 Arc::new(NoopPendingTasks),
                 clock.clone(),
             )
-            .with_retention(RetentionPolicy::default())
+            .with_retention(RetentionPolicy {
+                days: initial_prefs.retention_days,
+            })
             .context("invalid retention policy")?,
         );
         let adapters = Arc::new(adapters::assemble(modules.clone()));
@@ -221,6 +240,7 @@ impl AppRuntime {
                 lifecycle: lifecycle.clone(),
                 markers: markers.clone(),
                 adapters: adapters.clone(),
+                storage_budget: storage_budget.clone(),
                 #[cfg(test)]
                 signal_probe,
             },
@@ -247,6 +267,8 @@ impl AppRuntime {
             adapters,
             runtime_scheduler: Arc::new(runtime_scheduler),
             ui_preferences,
+            storage_budget,
+            autostart,
         })
     }
 
@@ -1084,7 +1106,8 @@ impl AppRuntime {
         .with_settings_store(self.ui_preferences.clone())
         .with_application(self.application.clone(), principal)
         .with_health_provider(self.clone() as Arc<dyn UiHealthProvider>)
-        .with_module_provider(self.clone() as Arc<dyn UiModuleProvider>);
+        .with_module_provider(self.clone() as Arc<dyn UiModuleProvider>)
+        .with_management_provider(self.clone() as Arc<dyn UiManagementProvider>);
         Ok((service, tray_control))
     }
 
@@ -1351,6 +1374,123 @@ impl UiModuleProvider for AppRuntime {
                     .and_then(|summary| summary.synced_at),
             },
         })
+    }
+}
+
+impl AppRuntime {
+    fn storage_usage(&self) -> UiStorageUsage {
+        let sample = self.storage_budget.sample(self.clock.now());
+        UiStorageUsage {
+            used_bytes: sample.used_bytes,
+            disk_free_bytes: sample.disk_free_bytes,
+            monthly_budget_bytes: sample.monthly_budget_bytes,
+            disk_reserve_bytes: sample.disk_reserve_bytes,
+            monthly_budget_exceeded: sample.monthly_budget_exceeded,
+            low_disk: sample.low_disk,
+        }
+    }
+}
+
+impl UiManagementProvider for AppRuntime {
+    fn settings_snapshot(&self) -> CoreResult<UiSettingsSnapshot> {
+        let preferences = self.ui_preferences.load_preferences()?;
+        let privacy_rules = self
+            .policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .rules
+            .clone();
+        let grants = self
+            .grants
+            .list()
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        let recent_audit = self.recent_audit(50)?;
+        Ok(UiSettingsSnapshot {
+            preferences,
+            privacy_rules,
+            storage: self.storage_usage(),
+            grants,
+            recent_audit,
+        })
+    }
+
+    fn update_preferences(&self, prefs: UiUserPreferences) -> CoreResult<UiUserPreferences> {
+        prefs.validate()?;
+        let previous = self.ui_preferences.load_preferences()?;
+        if prefs.autostart_enabled != previous.autostart_enabled {
+            self.autostart.set_enabled(prefs.autostart_enabled)?;
+        }
+        self.ui_preferences.save_preferences(&prefs)?;
+        self.lifecycle.set_retention_days(prefs.retention_days)?;
+        self.storage_budget
+            .set_monthly_budget_bytes(prefs.monthly_storage_budget_mb.saturating_mul(1_000_000));
+        Ok(prefs)
+    }
+
+    fn mutate_privacy_rule(
+        &self,
+        mutation: PrivacyRuleMutation,
+    ) -> CoreResult<Vec<thendock_core::ExclusionRule>> {
+        let mut next = self
+            .policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match mutation {
+            PrivacyRuleMutation::Add { rule } => next.add_rule(rule)?,
+            PrivacyRuleMutation::Update { rule } => next.update_rule(rule)?,
+            PrivacyRuleMutation::Toggle { id, enabled } => next.set_enabled(&id, enabled)?,
+            PrivacyRuleMutation::Remove { id } => {
+                next.remove_rule(&id)?;
+            }
+            PrivacyRuleMutation::ResetDefaults => next.reset_defaults(),
+        }
+        next.validate()?;
+        let policy_store =
+            EncryptedJsonStore::new(self.config.policy_dir(), self.key_provider.clone());
+        policy_store.put("exclusion-policy-v1", &next)?;
+        let rules = next.rules.clone();
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        Ok(rules)
+    }
+
+    fn purge_storage(&self) -> CoreResult<(thendock_core::DeleteReport, UiStorageUsage)> {
+        let report = purge_expired_and_reconcile_blobs(
+            &self.store,
+            &self.blobs,
+            &self.lifecycle,
+            self.clock.now(),
+        )?;
+        self.storage_budget.invalidate();
+        Ok((report, self.storage_usage()))
+    }
+
+    fn revoke_grant(&self, principal_id: &str) -> CoreResult<Vec<thendock_core::AgentGrant>> {
+        let mut grant = self
+            .grants
+            .get(principal_id)
+            .map_err(|error| CoreError::Storage(error.to_string()))?
+            .ok_or_else(|| CoreError::NotFound(format!("grant `{principal_id}` not found")))?;
+        grant.revoked = true;
+        self.grants
+            .put(grant)
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        self.grants
+            .list()
+            .map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
+    fn recent_audit(&self, limit: usize) -> CoreResult<Vec<thendock_core::AuditEvent>> {
+        let mut events = self
+            .audit
+            .list()
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        events.reverse();
+        events.truncate(limit);
+        Ok(events)
     }
 }
 
@@ -2760,5 +2900,121 @@ mod tests {
             .detail
             .unwrap_or_default()
             .contains("ai-helper.exe"));
+    }
+
+    #[test]
+    fn settings_management_persists_encrypted_rules_and_hot_reloads_limits() {
+        use thendock_core::{ExclusionKind, ExclusionRule, PermissionSet};
+        use thendock_mcp::GrantStore;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-settings-passphrase", true);
+        let runtime = AppRuntime::open(config.clone()).expect("open runtime");
+
+        // Add custom privacy rule -> encrypted on disk & hot-reloaded in live policy.
+        let rules = runtime
+            .mutate_privacy_rule(PrivacyRuleMutation::Add {
+                rule: ExclusionRule {
+                    id: "custom-secret".to_owned(),
+                    kind: ExclusionKind::Website,
+                    pattern: "*vault-secret.example.test*".to_owned(),
+                    enabled: true,
+                    builtin: false,
+                },
+            })
+            .expect("add privacy rule");
+        assert!(rules.iter().any(|r| r.id == "custom-secret"));
+        let policy_live = runtime.policy.read().unwrap().clone();
+        assert!(
+            !policy_live
+                .evaluate_window(&thendock_privacy::WindowContext {
+                    process: Some("msedge".to_owned()),
+                    title: Some("Benign".to_owned()),
+                    website: Some("https://vault-secret.example.test/home".to_owned()),
+                })
+                .allowed
+        );
+        // Zero plaintext rule pattern in encrypted policy directory.
+        for entry in std::fs::read_dir(config.policy_dir()).expect("policy dir") {
+            let bytes = std::fs::read(entry.expect("entry").path()).expect("bytes");
+            assert!(
+                !bytes
+                    .windows(b"vault-secret.example.test".len())
+                    .any(|w| w == b"vault-secret.example.test"),
+                "plaintext exclusion pattern leaked on disk"
+            );
+        }
+
+        // Toggle rule off -> live policy allows immediately.
+        runtime
+            .mutate_privacy_rule(PrivacyRuleMutation::Toggle {
+                id: "custom-secret".to_owned(),
+                enabled: false,
+            })
+            .expect("toggle rule");
+        assert!(
+            runtime
+                .policy
+                .read()
+                .unwrap()
+                .evaluate_window(&thendock_privacy::WindowContext {
+                    process: Some("msedge".to_owned()),
+                    title: Some("Benign".to_owned()),
+                    website: Some("https://vault-secret.example.test/home".to_owned()),
+                })
+                .allowed
+        );
+
+        // Update retention days & quota MB -> hot-updates lifecycle & storage monitor.
+        let prefs = UiUserPreferences {
+            retention_days: 14,
+            monthly_storage_budget_mb: 2500,
+            autostart_enabled: true,
+            quick_search_hotkey: "Ctrl+Shift+K".to_owned(),
+            office_suite_preference: "wps".to_owned(),
+        };
+        let saved = runtime
+            .update_preferences(prefs.clone())
+            .expect("update preferences");
+        assert_eq!(saved, prefs);
+        assert_eq!(runtime.lifecycle.retention_policy().unwrap().days, 14);
+        assert_eq!(runtime.storage_usage().monthly_budget_bytes, 2_500_000_000);
+
+        // Revoke grant.
+        let mut perms = PermissionSet::new();
+        perms.insert(PermissionScope::SearchMetadata);
+        runtime
+            .grants()
+            .put(thendock_core::AgentGrant {
+                principal_id: "demo-agent".to_owned(),
+                permissions: perms,
+                ..thendock_core::AgentGrant::default()
+            })
+            .expect("seed demo agent");
+        let grants = runtime.revoke_grant("demo-agent").expect("revoke grant");
+        assert!(
+            grants
+                .iter()
+                .find(|g| g.principal_id == "demo-agent")
+                .unwrap()
+                .revoked
+        );
+
+        // Purge & audit succeed cleanly.
+        let (_deleted, usage) = runtime.purge_storage().expect("purge storage");
+        assert_eq!(usage.monthly_budget_bytes, 2_500_000_000);
+        let _audit = runtime.recent_audit(10).expect("recent audit");
+
+        // Reopen runtime -> rule & preferences persist cleanly across restart.
+        drop(runtime);
+        let reopened = AppRuntime::open(config).expect("reopen runtime");
+        let snap = reopened.settings_snapshot().expect("snapshot after reopen");
+        assert_eq!(snap.preferences, prefs);
+        assert_eq!(reopened.lifecycle.retention_policy().unwrap().days, 14);
+        assert!(snap
+            .privacy_rules
+            .iter()
+            .any(|r| r.id == "custom-secret" && !r.enabled));
     }
 }

@@ -227,6 +227,18 @@ impl ApplicationService {
             .get_evidence_content_at(principal, evidence_id, query_at)
     }
 
+    pub fn read_evidence_thumbnail_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: thendock_core::Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.ensure_enabled()?;
+        self.inner
+            .query
+            .get_evidence_thumbnail_at(principal, evidence_id, query_at)
+    }
+
     pub fn ask_ai(&self, principal: &Principal, request: AskRequest) -> ServiceResult<AskResult> {
         self.ensure_enabled()?;
         self.inner.ask.ask(principal, request)

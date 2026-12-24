@@ -46,6 +46,7 @@
       <kbd>Ctrl Alt K</kbd>
     </form>
     <div class="top-actions">
+      <button id="open-settings" class="icon-button" type="button" title="设置与隐私" aria-label="设置与隐私"><svg class="icon"><use href="#i-check"></use></svg></button>
       <button id="open-modules" class="icon-button" type="button" title="模块与资源" aria-label="模块与资源"><svg class="icon"><use href="#i-sliders"></use></svg></button>
       <div class="segmented" role="group" aria-label="主题">
         <button type="button" data-theme-choice="system" title="跟随系统" aria-label="跟随系统" aria-pressed="true"><svg class="icon"><use href="#i-monitor"></use></svg></button>
@@ -278,11 +279,68 @@
     </div>
   </aside>
 
+  <section id="settings-panel" class="modules-panel" aria-labelledby="settings-panel-title" aria-busy="false" hidden>
+    <div class="modules-dialog settings-dialog" role="dialog" aria-modal="true">
+      <header class="modules-header">
+        <div>
+          <h2 id="settings-panel-title">设置与隐私管理</h2>
+          <p>隐私排除规则、保留天数、磁盘配额、授权与审计日志</p>
+        </div>
+        <div class="modules-header-actions">
+          <button id="refresh-settings" class="icon-button" type="button" title="刷新设置" aria-label="刷新设置"><svg class="icon"><use href="#i-refresh"></use></svg></button>
+          <button id="close-settings" class="icon-button" type="button" title="关闭设置" aria-label="关闭设置"><svg class="icon"><use href="#i-x"></use></svg></button>
+        </div>
+      </header>
+      <div class="settings-body">
+        <section class="settings-section" aria-labelledby="settings-privacy-title">
+          <div class="modules-section-head">
+            <div><h3 id="settings-privacy-title">隐私排除规则</h3><p>保存后立即热更新采集与活动隐私网关</p></div>
+            <button id="settings-privacy-reset" class="text-button" type="button">恢复默认规则</button>
+          </div>
+          <form id="settings-privacy-form" class="settings-inline-form">
+            <select id="settings-rule-kind" aria-label="规则类型">
+              <option value="process">进程</option>
+              <option value="window_title">窗口标题</option>
+              <option value="website">网址</option>
+            </select>
+            <input id="settings-rule-pattern" type="text" maxlength="256" placeholder="匹配模式，例如 *keepass*">
+            <button class="text-button primary" type="submit">添加规则</button>
+          </form>
+          <div id="settings-privacy-list" class="settings-list"></div>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-prefs-title">
+          <div class="modules-section-head">
+            <div><h3 id="settings-prefs-title">保留与存储配额 / 系统偏好</h3><p>可配置保留天数、月度配额、开机自启与 Office 套件偏好</p></div>
+            <button id="settings-purge-storage" class="text-button" type="button">立即执行过期清理</button>
+          </div>
+          <div id="settings-storage-usage" class="settings-storage-usage"></div>
+          <form id="settings-preferences-form" class="settings-prefs-grid">
+            <label>保留天数<input id="settings-retention-days" type="number" min="1" max="3650" required></label>
+            <label>月度配额 (MB)<input id="settings-quota-mb" type="number" min="100" max="100000" required></label>
+            <label>快捷搜索热键<input id="settings-hotkey" type="text" maxlength="64" required></label>
+            <label>Office 套件偏好<select id="settings-office-suite"><option value="auto">自动</option><option value="microsoft">Microsoft Office</option><option value="wps">WPS Office</option></select></label>
+            <label class="settings-checkbox"><input id="settings-autostart" type="checkbox">开机自启托盘</label>
+            <button class="text-button primary" type="submit">保存偏好</button>
+          </form>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-grants-title">
+          <div class="modules-section-head"><div><h3 id="settings-grants-title">授权管理</h3><p>查看与吊销已授权主体</p></div></div>
+          <div id="settings-grants-list" class="settings-list"></div>
+        </section>
+        <section class="settings-section" aria-labelledby="settings-audit-title">
+          <div class="modules-section-head"><div><h3 id="settings-audit-title">审计日志</h3><p>仅展示脱敏后的元数据记录</p></div></div>
+          <ul id="settings-audit-list" class="settings-audit-list"></ul>
+        </section>
+      </div>
+    </div>
+  </section>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/app.js" defer></script>
   <script src="/shell-bridge.js" defer></script>
   <script src="/modules-panel.js" defer></script>
   <script src="/restore-panel.js" defer></script>
   <script src="/ask-panel.js" defer></script>
+  <script src="/settings-panel.js" defer></script>
 </body>
 </html>

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ pub(crate) struct StorageUsageSample {
 /// Cached, bounded disk-usage and free-space probe for ThenDock's `data_dir`.
 pub(crate) struct StorageBudgetMonitor {
     data_dir: PathBuf,
-    monthly_budget_bytes: u64,
+    monthly_budget_bytes: AtomicU64,
     disk_reserve_bytes: u64,
     cache_ttl: ChronoDuration,
     cache: Mutex<Option<(Timestamp, StorageUsageSample)>>,
@@ -51,11 +52,16 @@ impl StorageBudgetMonitor {
         });
         Self {
             data_dir: data_dir.into(),
-            monthly_budget_bytes,
+            monthly_budget_bytes: AtomicU64::new(monthly_budget_bytes),
             disk_reserve_bytes,
             cache_ttl: ttl,
             cache: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_monthly_budget_bytes(&self, bytes: u64) {
+        self.monthly_budget_bytes.store(bytes, Ordering::Release);
+        self.invalidate();
     }
 
     pub(crate) fn sample(&self, now: Timestamp) -> StorageUsageSample {
@@ -73,12 +79,13 @@ impl StorageBudgetMonitor {
 
         let used_bytes = directory_size_bytes(&self.data_dir, 0);
         let disk_free_bytes = query_disk_free_bytes(&self.data_dir);
-        let monthly_budget_exceeded = used_bytes >= self.monthly_budget_bytes;
+        let monthly_budget_bytes = self.monthly_budget_bytes.load(Ordering::Acquire);
+        let monthly_budget_exceeded = used_bytes >= monthly_budget_bytes;
         let low_disk = disk_free_bytes < self.disk_reserve_bytes;
         let sample = StorageUsageSample {
             used_bytes,
             disk_free_bytes,
-            monthly_budget_bytes: self.monthly_budget_bytes,
+            monthly_budget_bytes,
             disk_reserve_bytes: self.disk_reserve_bytes,
             monthly_budget_exceeded,
             low_disk,

@@ -45,6 +45,7 @@ pub struct AppConfig {
     pub retention_purge_interval_secs: u64,
     pub agent_sync_interval_secs: u64,
     pub ai_provider: AiProviderConfig,
+    pub isolated: bool,
     pub(crate) ocr_worker_mode: OcrWorkerMode,
 }
 
@@ -121,6 +122,7 @@ impl AppConfig {
             retention_purge_interval_secs,
             agent_sync_interval_secs,
             ai_provider,
+            isolated: false,
             ocr_worker_mode: OcrWorkerMode::ExternalWorker {
                 executable: None,
                 request_timeout: crate::ocr::DEFAULT_OCR_WORKER_TIMEOUT,
@@ -141,6 +143,7 @@ impl AppConfig {
             retention_purge_interval_secs: 3600,
             agent_sync_interval_secs: 300,
             ai_provider: AiProviderConfig::Disabled,
+            isolated: true,
             ocr_worker_mode: OcrWorkerMode::IsolatedInProcess,
         }
     }

@@ -109,6 +109,8 @@ pub struct TimelineItem {
     pub display_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_observation_ids: Vec<String>,
 }
@@ -196,6 +198,7 @@ pub fn build_timeline(
             evidence_id: None,
             display_id: None,
             mime_type: None,
+            thumbnail_path: None,
             related_observation_ids: Vec::new(),
         };
         add_item(&mut drafts, item, from, to);
@@ -244,6 +247,7 @@ pub fn build_timeline(
             evidence_id: None,
             display_id: None,
             mime_type: None,
+            thumbnail_path: None,
             related_observation_ids: Vec::new(),
         };
         add_item(&mut drafts, item, from, to);
@@ -257,6 +261,9 @@ pub fn build_timeline(
         }
         let delta = (query_at - evidence.captured_at).num_seconds().max(0);
         let (validity, reason) = visual_validity(blobs, evidence, all_visual, delta, stale_after);
+        let thumb_id = format!("{}-thumb", evidence.blob_id);
+        let has_thumbnail =
+            validity != EvidenceValidity::Invalidated && blobs.exists(&thumb_id).unwrap_or(false);
         let item = TimelineItem {
             id: evidence.id.clone(),
             kind: TimelineItemKind::VisualEvidence,
@@ -277,6 +284,8 @@ pub fn build_timeline(
             evidence_id: Some(evidence.id.clone()),
             display_id: Some(evidence.display_id.clone()),
             mime_type: Some(evidence.mime_type.clone()),
+            thumbnail_path: has_thumbnail
+                .then(|| crate::server::canonical_thumbnail_path(&evidence.id)),
             related_observation_ids: evidence.related_observation_ids.clone(),
         };
         add_item(&mut drafts, item, from, to);

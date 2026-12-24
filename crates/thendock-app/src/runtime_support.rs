@@ -19,7 +19,7 @@ use thendock_privacy::{
     EncryptedBlobStore, EncryptedRecordingConsentStore, ExclusionPolicy, LifecycleService,
     RecordingController, WindowContext,
 };
-use thendock_resource::{ModuleStateSource, ResourceModule, ResourcePolicy};
+use thendock_resource::{ModuleStateSource, ResourceModule};
 
 use crate::adapters::AdapterAssembly;
 use crate::capture;
@@ -682,6 +682,7 @@ pub(crate) struct ProductionRuntimeDependencies {
     pub lifecycle: Arc<LifecycleService>,
     pub markers: Arc<EncryptedRunMarkerStore>,
     pub adapters: Arc<AdapterAssembly>,
+    pub storage_budget: Arc<StorageBudgetMonitor>,
     #[cfg(test)]
     pub signal_probe: Option<Arc<dyn crate::system_signals::ResourceSignalProbe>>,
 }
@@ -754,6 +755,7 @@ pub(crate) fn build_production_scheduler(
         lifecycle,
         markers,
         adapters,
+        storage_budget,
         #[cfg(test)]
         signal_probe,
     } = dependencies;
@@ -813,10 +815,6 @@ pub(crate) fn build_production_scheduler(
             Err("Windows activity provider is unavailable on this platform".to_owned())
         }
     });
-    let storage_budget = Arc::new(StorageBudgetMonitor::new(
-        &config.data_dir,
-        &ResourcePolicy::balanced().budgets,
-    ));
     let capture_device_id = config.device_id.clone();
     let capture_clock = clock.clone();
     let capture_store = store.clone();
