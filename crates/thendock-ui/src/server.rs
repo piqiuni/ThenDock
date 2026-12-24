@@ -31,7 +31,7 @@ use thiserror::Error;
 use crate::{
     assets::{
         APP_JS, ASK_PANEL_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML,
-        QUICK_SEARCH_JS, RESTORE_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
+        QUICK_SEARCH_JS, RESTORE_PANEL_JS, SETTINGS_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
     },
     demo::{MemoryBlobStore, MemoryContextStore},
     lifecycle::{ThemePreference, TrayStatus, UiLifecycle},
@@ -110,6 +110,7 @@ pub struct UiService {
     principal: Option<Principal>,
     health: Option<Arc<dyn UiHealthProvider>>,
     pub(crate) modules: Option<Arc<dyn crate::modules::UiModuleProvider>>,
+    pub(crate) management: Option<Arc<dyn crate::management::UiManagementProvider>>,
 }
 
 pub trait UiHealthProvider: Send + Sync {
@@ -136,6 +137,7 @@ impl UiService {
             principal: None,
             health: None,
             modules: None,
+            management: None,
         }
     }
 
@@ -223,6 +225,14 @@ impl UiService {
         provider: Arc<dyn crate::modules::UiModuleProvider>,
     ) -> Self {
         self.modules = Some(provider);
+        self
+    }
+
+    pub fn with_management_provider(
+        mut self,
+        provider: Arc<dyn crate::management::UiManagementProvider>,
+    ) -> Self {
+        self.management = Some(provider);
         self
     }
 
@@ -820,6 +830,10 @@ async fn restore_panel_js() -> Response {
     asset_response(RESTORE_PANEL_JS, "text/javascript; charset=utf-8")
 }
 
+async fn settings_panel_js() -> Response {
+    asset_response(SETTINGS_PANEL_JS, "text/javascript; charset=utf-8")
+}
+
 async fn styles_css() -> Response {
     asset_response(STYLES_CSS, "text/css; charset=utf-8")
 }
@@ -931,7 +945,26 @@ async fn evidence_content(
     let (mime_type, bytes) = state
         .service
         .evidence_content_for_current(&evidence_id, params.at)?;
-    let content_type = if mime_type.starts_with("image/")
+    Ok(image_response(mime_type, bytes)?)
+}
+
+async fn evidence_thumbnail(
+    State(state): State<AppState>,
+    Path(evidence_id): Path<String>,
+    Query(params): Query<EvidenceParams>,
+) -> ApiResult<Response> {
+    let (mime_type, bytes) = state
+        .service
+        .evidence_thumbnail_for_current(&evidence_id, params.at)?;
+    Ok(image_response(mime_type, bytes)?)
+}
+
+fn image_response(mime_type: String, bytes: Vec<u8>) -> CoreResult<Response> {
+    let content_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png".to_owned()
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg".to_owned()
+    } else if mime_type.starts_with("image/")
         && !mime_type.contains('\r')
         && !mime_type.contains('\n')
     {
@@ -945,7 +978,7 @@ async fn evidence_content(
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-content-type-options", "nosniff")
         .body(Body::from(bytes))
-        .map_err(|error| CoreError::Unavailable(error.to_string()).into())
+        .map_err(|error| CoreError::Unavailable(error.to_string()))
 }
 
 async fn ocr_status(State(state): State<AppState>) -> Json<OcrStatus> {
@@ -1237,6 +1270,7 @@ fn build_router(
         .route("/quick-search.js", get(quick_search_js))
         .route("/quick-search.css", get(quick_search_css))
         .route("/restore-panel.js", get(restore_panel_js))
+        .route("/settings-panel.js", get(settings_panel_js))
         .route("/styles.css", get(styles_css));
     let protected = Router::new()
         .route("/healthz", get(health))
@@ -1249,6 +1283,7 @@ fn build_router(
         .route("/api/context", get(context))
         .route("/api/evidence/{id}", get(evidence))
         .route("/api/evidence/{id}/content", get(evidence_content))
+        .route("/api/evidence/{id}/thumbnail", get(evidence_thumbnail))
         .route("/api/ocr", get(ocr_status).post(ocr_control))
         .route("/api/delete", post(delete))
         .route("/api/tray", get(tray).post(tray_control))
@@ -1256,6 +1291,7 @@ fn build_router(
         .route("/api/window/close", post(close_window))
         .merge(crate::restore::router())
         .merge(crate::modules::router())
+        .merge(crate::management::router())
         .route_layer(middleware::from_fn(require_ui_session))
         .layer(Extension(Arc::new(SessionGate::new(
             session_secret,
@@ -1268,6 +1304,17 @@ fn build_router(
 }
 
 pub fn canonical_evidence_path(evidence_id: &str) -> String {
+    format!("/api/evidence/{}/content", encode_path_segment(evidence_id))
+}
+
+pub fn canonical_thumbnail_path(evidence_id: &str) -> String {
+    format!(
+        "/api/evidence/{}/thumbnail",
+        encode_path_segment(evidence_id)
+    )
+}
+
+fn encode_path_segment(evidence_id: &str) -> String {
     let mut encoded = String::new();
     for byte in evidence_id.as_bytes() {
         let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
@@ -1277,7 +1324,7 @@ pub fn canonical_evidence_path(evidence_id: &str) -> String {
             encoded.push_str(&format!("%{byte:02X}"));
         }
     }
-    format!("/api/evidence/{encoded}/content")
+    encoded
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1292,6 +1339,8 @@ pub struct EvidenceDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validity_reason: Option<String>,
     pub content_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1537,6 +1586,8 @@ impl UiService {
         }
         let delta_seconds = (query_at - evidence.captured_at).num_seconds().max(0);
         let available = self.blobs.exists(&evidence.blob_id).unwrap_or(false);
+        let thumb_id = format!("{}-thumb", evidence.blob_id);
+        let has_thumbnail = available && self.blobs.exists(&thumb_id).unwrap_or(false);
         let (validity, validity_reason) = if !available {
             (
                 EvidenceValidity::Invalidated,
@@ -1552,6 +1603,7 @@ impl UiService {
         };
         Ok(EvidenceDetail {
             content_path: canonical_evidence_path(&evidence.id),
+            thumbnail_path: has_thumbnail.then(|| canonical_thumbnail_path(&evidence.id)),
             related_observations: access.related_observations,
             evidence,
             observed_at: query_at - chrono::Duration::seconds(delta_seconds),
@@ -1596,6 +1648,39 @@ impl UiService {
             ));
         }
         let bytes = self.blobs.get(&detail.evidence.blob_id)?;
+        Ok((detail.evidence.mime_type, bytes))
+    }
+
+    pub fn evidence_thumbnail_for_current(
+        &self,
+        evidence_id: &str,
+        at: Option<Timestamp>,
+    ) -> CoreResult<(String, Vec<u8>)> {
+        let query_at = at.unwrap_or_else(|| self.clock.now());
+        if let (Some(application), Some(principal)) =
+            (self.application.as_ref(), self.principal.as_ref())
+        {
+            let access = application
+                .read_evidence_thumbnail_at(principal, evidence_id, query_at)
+                .map_err(service_to_core)?;
+            let bytes = access
+                .bytes
+                .ok_or_else(|| CoreError::Unavailable("evidence content unavailable".to_owned()))?;
+            return Ok((access.evidence.mime_type, bytes));
+        }
+        let grant = self.current_grant()?;
+        let detail = self.evidence_detail(evidence_id, at, &grant)?;
+        if detail.validity == EvidenceValidity::Invalidated {
+            return Err(CoreError::Unavailable(
+                "evidence content unavailable".to_owned(),
+            ));
+        }
+        let thumb_id = format!("{}-thumb", detail.evidence.blob_id);
+        let bytes = if self.blobs.exists(&thumb_id).unwrap_or(false) {
+            self.blobs.get(&thumb_id)?
+        } else {
+            self.blobs.get(&detail.evidence.blob_id)?
+        };
         Ok((detail.evidence.mime_type, bytes))
     }
 

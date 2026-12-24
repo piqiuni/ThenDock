@@ -40,6 +40,7 @@ path = "src/bin/thendock-mcp.rs"
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 png = "0.18"
+winreg = "0.55"
 windows = { version = "0.62", features = [
     "Foundation",
     "Globalization",

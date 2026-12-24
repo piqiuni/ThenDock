@@ -5,6 +5,7 @@
 //! `thendock`, `thendock-cli` and `thendock-mcp` binaries.
 
 pub mod adapters;
+mod autostart;
 mod capture;
 pub mod cli;
 pub mod config;

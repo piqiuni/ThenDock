@@ -54,6 +54,7 @@ struct EvidenceReadOptions {
     tool: &'static str,
     query_at: Option<Timestamp>,
     include_bytes: bool,
+    prefer_thumbnail: bool,
     include_related: bool,
     require_search_metadata: bool,
     map_scope_denial_to_not_found: bool,
@@ -458,6 +459,7 @@ impl QueryService {
                 tool: "get_evidence",
                 query_at: None,
                 include_bytes: true,
+                prefer_thumbnail: false,
                 include_related: false,
                 require_search_metadata: false,
                 map_scope_denial_to_not_found: false,
@@ -486,6 +488,7 @@ impl QueryService {
                 tool: "ui_evidence_detail",
                 query_at: Some(query_at),
                 include_bytes: false,
+                prefer_thumbnail: false,
                 include_related: true,
                 require_search_metadata: true,
                 map_scope_denial_to_not_found: true,
@@ -507,6 +510,29 @@ impl QueryService {
                 tool: "ui_evidence_content",
                 query_at: Some(query_at),
                 include_bytes: true,
+                prefer_thumbnail: false,
+                include_related: false,
+                require_search_metadata: true,
+                map_scope_denial_to_not_found: true,
+                missing_blob_is_unavailable: true,
+            },
+        )
+    }
+
+    pub(crate) fn get_evidence_thumbnail_at(
+        &self,
+        principal: &Principal,
+        evidence_id: &str,
+        query_at: Timestamp,
+    ) -> ServiceResult<EvidenceAccess> {
+        self.access_evidence(
+            principal,
+            evidence_id,
+            EvidenceReadOptions {
+                tool: "ui_evidence_thumbnail",
+                query_at: Some(query_at),
+                include_bytes: true,
+                prefer_thumbnail: true,
                 include_related: false,
                 require_search_metadata: true,
                 map_scope_denial_to_not_found: true,
@@ -602,10 +628,24 @@ impl QueryService {
         let bytes = if options.include_bytes {
             let result = if options.missing_blob_is_unavailable {
                 match self.blobs.as_ref() {
-                    Some(blobs) if blobs.exists(&evidence.blob_id).unwrap_or(false) => {
-                        blobs.get(&evidence.blob_id).map_err(ServiceError::from)
+                    Some(blobs) => {
+                        if !blobs.exists(&evidence.blob_id).unwrap_or(false) {
+                            Err(ServiceError::Unavailable(
+                                "evidence content unavailable".to_owned(),
+                            ))
+                        } else {
+                            let thumb_id = format!("{}-thumb", evidence.blob_id);
+                            let target_id = if options.prefer_thumbnail
+                                && blobs.exists(&thumb_id).unwrap_or(false)
+                            {
+                                thumb_id.as_str()
+                            } else {
+                                evidence.blob_id.as_str()
+                            };
+                            blobs.get(target_id).map_err(ServiceError::from)
+                        }
                     }
-                    _ => Err(ServiceError::Unavailable(
+                    None => Err(ServiceError::Unavailable(
                         "evidence content unavailable".to_owned(),
                     )),
                 }

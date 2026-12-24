@@ -8,6 +8,7 @@ mod assets;
 pub mod demo;
 pub mod hotkey;
 pub mod lifecycle;
+pub mod management;
 pub mod modules;
 pub mod ocr;
 mod restore;
@@ -18,8 +19,8 @@ pub mod shell;
 pub mod timeline;
 
 pub use assets::{
-    APP_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML, QUICK_SEARCH_JS,
-    RESTORE_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
+    APP_JS, ASK_PANEL_JS, INDEX_HTML, MODULES_PANEL_JS, QUICK_SEARCH_CSS, QUICK_SEARCH_HTML,
+    QUICK_SEARCH_JS, RESTORE_PANEL_JS, SETTINGS_PANEL_JS, SHELL_BRIDGE_JS, STYLES_CSS,
 };
 pub use demo::{MemoryBlobStore, MemoryContextStore};
 pub use hotkey::{
@@ -30,6 +31,11 @@ pub use lifecycle::{
     RecordingConsentState, ResolvedTheme, ThemePreference, TrayControl, TrayRuntime, TrayStatus,
     UiLifecycle, WindowClosePolicy,
 };
+pub use management::{
+    GrantRevokeRequest, PrivacyRuleMutation, StoragePurgeResponse, UiManagementProvider,
+    UiSettingsSnapshot, UiStorageUsage, UiUserPreferences, DEFAULT_MONTHLY_STORAGE_BUDGET_MB,
+    DEFAULT_OFFICE_SUITE_PREFERENCE, DEFAULT_QUICK_SEARCH_HOTKEY, DEFAULT_RETENTION_DAYS,
+};
 pub use modules::{
     UiModulePanel, UiModuleProvider, UiModuleToggleRequest, UiResourceStats, UiRuntimeResourceStats,
 };
@@ -38,8 +44,8 @@ pub use ocr::{
     OcrStatusProvider, SyntheticOcrEngine,
 };
 pub use server::{
-    canonical_evidence_path, EvidenceDetail, SessionSnapshot, UiHealthProvider, UiServer,
-    UiServerConfig, UiServerError, UiServerOptions, UiService,
+    canonical_evidence_path, canonical_thumbnail_path, EvidenceDetail, SessionSnapshot,
+    UiHealthProvider, UiServer, UiServerConfig, UiServerError, UiServerOptions, UiService,
 };
 pub use session::{UiPresentation, UiSessionLaunch, UiSessionSecret};
 pub use settings::UiSettingsStore;

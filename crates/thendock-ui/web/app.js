@@ -698,6 +698,9 @@ function changeEvidenceZoom(direction) {
   const index = EVIDENCE_ZOOM_STEPS.indexOf(evidenceZoomPercent);
   const next = Math.max(0, Math.min(EVIDENCE_ZOOM_STEPS.length - 1, index + direction));
   setEvidenceZoom(EVIDENCE_ZOOM_STEPS[next]);
+  if (EVIDENCE_ZOOM_STEPS[next] > 100 && state.evidenceDetail && state.evidenceLoadedFull !== state.evidenceDetail.evidence.id) {
+    void loadEvidenceMedia(state.evidenceDetail, state.selected, true);
+  }
 }
 
 function resetEvidenceMedia() {
@@ -710,6 +713,7 @@ function resetEvidenceMedia() {
     state.evidenceObjectUrl = null;
   }
   state.evidenceMediaKey = null;
+  state.evidenceLoadedFull = null;
   const image = $("evidence-image");
   image.hidden = true;
   image.removeAttribute("src");
@@ -798,15 +802,17 @@ function renderInspector() {
   updateEvidenceZoomControls();
 }
 
-async function loadEvidenceMedia(detail, item) {
+async function loadEvidenceMedia(detail, item, preferFull = false) {
   const at = evidenceQueryAt() || detail.query_at;
   const key = evidenceMediaKey(detail, at);
+  const useFull = preferFull || !detail.thumbnail_path || evidenceZoomPercent > 100;
+  const targetPath = useFull ? detail.content_path : detail.thumbnail_path;
   const controller = new AbortController();
   if (state.evidenceRequest) state.evidenceRequest.abort();
   state.evidenceRequest = controller;
   try {
     const response = await fetchAuthorized(
-      `${detail.content_path}?at=${encodeURIComponent(at)}`,
+      `${targetPath}?at=${encodeURIComponent(at)}`,
       { signal: controller.signal, cache: "no-store" },
     );
     if (!response.ok) throw new Error(`证据内容不可用（${response.status}）`);
@@ -819,6 +825,7 @@ async function loadEvidenceMedia(detail, item) {
     if (state.evidenceObjectUrl) URL.revokeObjectURL(state.evidenceObjectUrl);
     state.evidenceObjectUrl = URL.createObjectURL(blob);
     state.evidenceMediaKey = key;
+    state.evidenceLoadedFull = useFull ? detail.evidence.id : null;
     state.evidenceRequest = null;
     renderInspector();
   } catch (error) {

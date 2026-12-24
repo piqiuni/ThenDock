@@ -6628,6 +6628,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-future 0.3.2",
  "windows-sys 0.59.0",
+ "winreg 0.55.0",
 ]
 
 [[package]]
