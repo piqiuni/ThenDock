@@ -10,6 +10,7 @@ mod version;
 mod vscode;
 #[cfg(windows)]
 mod windows_native;
+mod zed;
 
 pub use browser::{
     BrowserAdapter, BrowserKind, BrowserOsBackend, BrowserOsSnapshot, BrowserOsTab,
@@ -39,3 +40,4 @@ pub use vscode::{
 };
 #[cfg(windows)]
 pub use windows_native::WindowsNativeOsBackend;
+pub use zed::ZedAdapter;

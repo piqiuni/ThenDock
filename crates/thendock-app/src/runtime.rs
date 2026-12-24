@@ -3605,6 +3605,23 @@ mod tests {
         assert_eq!(reopened.doctor().unwrap().ai.status, "not_configured");
     }
 
+    #[test]
+    fn doctor_includes_zed_and_doubao_browser_restore_adapters() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let config = AppConfig::isolated(temp.path().join("data"))
+            .with_passphrase("synthetic-b1-passphrase", true);
+        let runtime = AppRuntime::open(config).expect("open runtime");
+        let adapters = runtime.doctor().expect("doctor").restore.adapters;
+        assert!(
+            adapters.iter().any(|id| id == "zed"),
+            "missing zed adapter: {adapters:?}"
+        );
+        assert!(
+            adapters.iter().any(|id| id == "doubao-browser"),
+            "missing doubao-browser adapter: {adapters:?}"
+        );
+    }
+
     struct NoopShellHost;
     impl UiShellHost for NoopShellHost {
         fn dispatch(&self, _command: UiShellCommand) -> CoreResult<()> {

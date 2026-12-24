@@ -19,6 +19,7 @@ use crate::native::{run_with_timeout, DEFAULT_INSPECTION_TIMEOUT};
 pub enum BrowserKind {
     Chrome,
     Edge,
+    Doubao,
 }
 
 impl BrowserKind {
@@ -26,6 +27,7 @@ impl BrowserKind {
         match self {
             Self::Chrome => AppKind::Chrome,
             Self::Edge => AppKind::Edge,
+            Self::Doubao => AppKind::DoubaoBrowser,
         }
     }
 
@@ -33,6 +35,7 @@ impl BrowserKind {
         match self {
             Self::Chrome => "chrome",
             Self::Edge => "edge",
+            Self::Doubao => "doubao-browser",
         }
     }
 
@@ -40,6 +43,7 @@ impl BrowserKind {
         match self {
             Self::Chrome => "Google Chrome",
             Self::Edge => "Microsoft Edge",
+            Self::Doubao => "Doubao Browser",
         }
     }
 }
@@ -334,6 +338,10 @@ impl BrowserAdapter {
         Self::system(BrowserKind::Edge)
     }
 
+    pub fn doubao_system() -> Self {
+        Self::system(BrowserKind::Doubao)
+    }
+
     pub fn new(
         kind: BrowserKind,
         launcher: Arc<dyn ProcessLauncher>,
@@ -363,6 +371,14 @@ impl BrowserAdapter {
         installation: Arc<dyn InstallationProbe>,
     ) -> Self {
         Self::new(BrowserKind::Edge, launcher, inspector, installation)
+    }
+
+    pub fn doubao(
+        launcher: Arc<dyn ProcessLauncher>,
+        inspector: Arc<dyn BrowserSessionInspector>,
+        installation: Arc<dyn InstallationProbe>,
+    ) -> Self {
+        Self::new(BrowserKind::Doubao, launcher, inspector, installation)
     }
 
     pub fn with_display_topology(mut self, topology: Arc<dyn DisplayTopology>) -> Self {
@@ -556,6 +572,11 @@ fn parse_browser_token(value: &str) -> Option<BrowserKind> {
         "edge" | "msedge" | "microsoft-edge" | "edge-exe" | "msedge-exe" | "microsoft-edge-exe" => {
             Some(BrowserKind::Edge)
         }
+        "doubao-browser"
+        | "doubaobrowser"
+        | "doubaobrowser-exe"
+        | "doubao-browser-exe"
+        | "\u{8c46}\u{5305}\u{6d4f}\u{89c8}\u{5668}" => Some(BrowserKind::Doubao),
         _ => None,
     }
 }
@@ -671,6 +692,7 @@ fn launch_spec(
         PathBuf::from(match kind {
             BrowserKind::Chrome => "chrome.exe",
             BrowserKind::Edge => "msedge.exe",
+            BrowserKind::Doubao => "DoubaoBrowser.exe",
         })
     });
     let mut spec = CommandSpec::new(program);
@@ -1451,5 +1473,25 @@ mod activity_restore_tests {
         let mut no_restore = obs.clone();
         no_restore.restore = None;
         assert_eq!(browser_from_observation(&no_restore), None);
+    }
+
+    #[test]
+    fn doubao_browser_tokens_match_only_browser_not_desktop_app() {
+        assert_eq!(
+            parse_browser_token("DoubaoBrowser"),
+            Some(BrowserKind::Doubao)
+        );
+        assert_eq!(
+            parse_browser_token("doubao_browser"),
+            Some(BrowserKind::Doubao)
+        );
+        assert_eq!(parse_browser_token("豆包浏览器"), Some(BrowserKind::Doubao));
+        assert_eq!(parse_browser_token("doubao"), None);
+        assert_eq!(parse_browser_token("豆包"), None);
+        assert_eq!(
+            BrowserAdapter::doubao_system().adapter_id(),
+            "doubao-browser"
+        );
+        assert_eq!(BrowserKind::Doubao.app_kind(), AppKind::DoubaoBrowser);
     }
 }
