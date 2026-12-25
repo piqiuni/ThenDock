@@ -35,6 +35,8 @@ impl InstallationProbe for FakeInstallation {
             AppKind::VSCode => "C:/synthetic/Code.exe",
             AppKind::VSCodeInsiders => "C:/synthetic/Code - Insiders.exe",
             AppKind::Zed => "C:/synthetic/zed.exe",
+            AppKind::Obsidian => "C:/synthetic/Obsidian.exe",
+            AppKind::Zotero => "C:/synthetic/zotero.exe",
         };
         Ok(InstallationInfo::installed(
             PathBuf::from(executable),

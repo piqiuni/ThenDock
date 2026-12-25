@@ -14,6 +14,8 @@ pub enum AppKind {
     VSCode,
     VSCodeInsiders,
     Zed,
+    Obsidian,
+    Zotero,
 }
 
 impl AppKind {
@@ -25,6 +27,8 @@ impl AppKind {
             Self::VSCode => "vscode",
             Self::VSCodeInsiders => "vscode-insiders",
             Self::Zed => "zed",
+            Self::Obsidian => "obsidian",
+            Self::Zotero => "zotero",
         }
     }
 
@@ -36,6 +40,8 @@ impl AppKind {
             Self::VSCode => "Visual Studio Code",
             Self::VSCodeInsiders => "Visual Studio Code - Insiders",
             Self::Zed => "Zed",
+            Self::Obsidian => "Obsidian",
+            Self::Zotero => "Zotero",
         }
     }
 
@@ -47,6 +53,8 @@ impl AppKind {
             Self::VSCode => "THENDOCK_VSCODE_PATH",
             Self::VSCodeInsiders => "THENDOCK_VSCODE_INSIDERS_PATH",
             Self::Zed => "THENDOCK_ZED_PATH",
+            Self::Obsidian => "THENDOCK_OBSIDIAN_PATH",
+            Self::Zotero => "THENDOCK_ZOTERO_PATH",
         }
     }
 
@@ -63,6 +71,8 @@ impl AppKind {
                 "code-insiders",
             ],
             Self::Zed => &["zed.exe", "Zed.exe", "zed"],
+            Self::Obsidian => &["Obsidian.exe", "obsidian.exe", "obsidian"],
+            Self::Zotero => &["zotero.exe", "Zotero.exe", "zotero"],
         }
     }
 }
@@ -200,6 +210,14 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
                 paths.push((root.join("Programs/Zed/bin/zed.exe"), "common_path"));
                 paths.push((root.join("Zed/Zed.exe"), "common_path"));
             }
+            AppKind::Obsidian => {
+                paths.push((root.join("Obsidian/Obsidian.exe"), "common_path"));
+                paths.push((root.join("Programs/Obsidian/Obsidian.exe"), "common_path"));
+            }
+            AppKind::Zotero => {
+                paths.push((root.join("Zotero/zotero.exe"), "common_path"));
+                paths.push((root.join("Programs/Zotero/zotero.exe"), "common_path"));
+            }
         }
     }
     paths
@@ -209,7 +227,7 @@ fn detect_version(app: AppKind, executable: &Path) -> Option<String> {
     match app {
         AppKind::VSCode | AppKind::VSCodeInsiders => vscode_package_version(executable),
         AppKind::Chrome | AppKind::Edge | AppKind::DoubaoBrowser => version_directory(executable),
-        AppKind::Zed => None,
+        AppKind::Zed | AppKind::Obsidian | AppKind::Zotero => None,
     }
 }
 

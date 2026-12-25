@@ -63,6 +63,8 @@ pub fn extract_live_restore_target(
             };
             extract_terminal_target(canonical, title, cmdline_args, &path_exists)
         }
+        "obsidian" => extract_obsidian_target(title, cmdline_args, &path_exists),
+        "zotero" => extract_zotero_target(title, cmdline_args, &path_exists),
         _ => None,
     }
 }
@@ -562,6 +564,347 @@ fn extract_terminal_target(
     None
 }
 
+fn encode_uri_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn is_safe_obsidian_uri_arg(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+        || trimmed.contains("%2e%2e")
+        || trimmed.contains("%2E%2E")
+    {
+        return false;
+    }
+    if !trimmed
+        .get(.."obsidian://open?".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("obsidian://open?"))
+    {
+        return false;
+    }
+    let query = &trimmed["obsidian://open?".len()..];
+    if query.is_empty() {
+        return false;
+    }
+    let mut has_target = false;
+    for pair in query.split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            return false;
+        };
+        if val.is_empty() || !matches!(key, "vault" | "file" | "path") {
+            return false;
+        }
+        if matches!(key, "file" | "path") {
+            has_target = true;
+        }
+    }
+    has_target
+}
+
+fn discover_obsidian_vault_root(
+    note_path: &Path,
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let mut dir = note_path.parent()?;
+    for _ in 0..8 {
+        if path_exists(&dir.join(".obsidian")) {
+            return Some(dir.to_path_buf());
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+fn extract_obsidian_target(
+    title: Option<&str>,
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    for arg in cmdline_args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if is_safe_obsidian_uri_arg(trimmed) {
+            return Some(RestoreTarget {
+                kind: "obsidian_note".to_owned(),
+                value: trimmed.to_owned(),
+                app: Some("obsidian".to_owned()),
+                metadata: Value::Object(Map::new()),
+                ..RestoreTarget::default()
+            });
+        }
+    }
+
+    let mut note_paths = Vec::<PathBuf>::new();
+    for arg in cmdline_args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || !looks_absolute_path(trimmed) {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let ext_ok = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("canvas")
+            });
+        if ext_ok && path_exists(path) {
+            note_paths.push(path.to_path_buf());
+        }
+    }
+    if note_paths.len() == 1 {
+        let note_path = note_paths.remove(0);
+        let note_str = note_path.to_string_lossy().into_owned();
+        let vault_root = discover_obsidian_vault_root(&note_path, path_exists);
+        let mut metadata = Map::new();
+        metadata.insert("note_path".to_owned(), Value::String(note_str.clone()));
+        let value = if let Some(root) = vault_root.as_deref() {
+            if let (Some(vault_name), Ok(rel)) = (
+                root.file_name().and_then(|n| n.to_str()),
+                note_path.strip_prefix(root),
+            ) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                metadata.insert("vault".to_owned(), Value::String(vault_name.to_owned()));
+                metadata.insert("file".to_owned(), Value::String(rel_str.clone()));
+                format!(
+                    "obsidian://open?vault={}&file={}",
+                    encode_uri_component(vault_name),
+                    encode_uri_component(&rel_str)
+                )
+            } else {
+                note_str
+            }
+        } else {
+            note_str
+        };
+        return Some(RestoreTarget {
+            kind: "obsidian_note".to_owned(),
+            value,
+            app: Some("obsidian".to_owned()),
+            workspace_root: vault_root.map(|root| root.to_string_lossy().into_owned()),
+            metadata: Value::Object(metadata),
+            ..RestoreTarget::default()
+        });
+    }
+
+    if let Some(title_text) = title {
+        let parts: Vec<&str> = title_text.trim().split(" - ").map(str::trim).collect();
+        if parts.len() == 3 && parts[2].eq_ignore_ascii_case("Obsidian") {
+            let note = parts[0];
+            let vault = parts[1];
+            let valid_seg = |s: &str| {
+                !s.is_empty()
+                    && s.chars().count() <= 128
+                    && !s.chars().any(char::is_control)
+                    && !s.contains("..")
+                    && !s.contains("://")
+                    && !s.contains('/')
+                    && !s.contains('\\')
+            };
+            if valid_seg(note) && valid_seg(vault) {
+                let mut metadata = Map::new();
+                metadata.insert("vault".to_owned(), Value::String(vault.to_owned()));
+                metadata.insert("file".to_owned(), Value::String(note.to_owned()));
+                return Some(RestoreTarget {
+                    kind: "obsidian_note".to_owned(),
+                    value: format!(
+                        "obsidian://open?vault={}&file={}",
+                        encode_uri_component(vault),
+                        encode_uri_component(note)
+                    ),
+                    app: Some("obsidian".to_owned()),
+                    metadata: Value::Object(metadata),
+                    ..RestoreTarget::default()
+                });
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_zotero_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn is_safe_zotero_uri_arg(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    if !trimmed
+        .get(.."zotero://".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("zotero://"))
+    {
+        return false;
+    }
+    let body = &trimmed["zotero://".len()..];
+    let (path, query) = match body.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (body, None),
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return false;
+    }
+    let Some(action) = segments.first() else {
+        return false;
+    };
+    let rest = match segments.get(1..) {
+        Some(["library", tail @ ..]) => tail,
+        Some(["groups", gid, tail @ ..])
+            if !gid.is_empty() && gid.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            tail
+        }
+        _ => return false,
+    };
+    if action.eq_ignore_ascii_case("select") {
+        query.is_none()
+            && matches!(rest, ["items" | "collections", key] if is_valid_zotero_key(key))
+    } else if action.eq_ignore_ascii_case("open-pdf") {
+        if !matches!(rest, ["items", key] if is_valid_zotero_key(key)) {
+            return false;
+        }
+        match query {
+            None => true,
+            Some(q) if !q.is_empty() => q.split('&').all(|pair| {
+                let Some((k, v)) = pair.split_once('=') else {
+                    return false;
+                };
+                match k {
+                    "page" => v
+                        .parse::<u32>()
+                        .ok()
+                        .is_some_and(|p| (1..=100_000).contains(&p)),
+                    "annotation" => is_valid_zotero_key(v),
+                    _ => false,
+                }
+            }),
+            Some(_) => false,
+        }
+    } else {
+        false
+    }
+}
+
+fn parse_pdf_page_from_title(title: &str) -> Option<u32> {
+    let parse_leading_digits = |slice: &str| {
+        let digits: String = slice
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits
+            .parse::<u32>()
+            .ok()
+            .filter(|&p| (1..=100_000).contains(&p))
+    };
+    let lower = title.to_ascii_lowercase();
+    for marker in ["page ", "p. ", "p."] {
+        if let Some(idx) = lower.find(marker) {
+            if let Some(page) = parse_leading_digits(&lower[idx + marker.len()..]) {
+                return Some(page);
+            }
+        }
+    }
+    if let Some(start) = title.find('\u{7b2c}') {
+        let rest = &title[start + '\u{7b2c}'.len_utf8()..];
+        let trimmed = rest.trim_start();
+        let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let after = trimmed[digits_len..].trim_start();
+            if after.starts_with('\u{9875}') {
+                return trimmed[..digits_len]
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&p| (1..=100_000).contains(&p));
+            }
+        }
+    }
+    None
+}
+
+fn extract_zotero_target(
+    title: Option<&str>,
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    for arg in cmdline_args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if is_safe_zotero_uri_arg(trimmed) {
+            return Some(RestoreTarget {
+                kind: if trimmed
+                    .to_ascii_lowercase()
+                    .starts_with("zotero://open-pdf/")
+                {
+                    "zotero_pdf"
+                } else {
+                    "zotero_item"
+                }
+                .to_owned(),
+                value: trimmed.to_owned(),
+                app: Some("zotero".to_owned()),
+                metadata: Value::Object(Map::new()),
+                ..RestoreTarget::default()
+            });
+        }
+    }
+
+    let mut pdfs = Vec::<PathBuf>::new();
+    for arg in cmdline_args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') || !looks_absolute_path(trimmed) {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let ext_ok = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+        if ext_ok && path_exists(path) {
+            pdfs.push(path.to_path_buf());
+        }
+    }
+    if pdfs.len() == 1 {
+        let pdf = pdfs.remove(0);
+        let position = title
+            .and_then(parse_pdf_page_from_title)
+            .map(|page| serde_json::json!({ "page": page }));
+        return Some(RestoreTarget {
+            kind: "zotero_pdf".to_owned(),
+            value: pdf.to_string_lossy().into_owned(),
+            app: Some("zotero".to_owned()),
+            workspace_root: pdf.parent().map(|p| p.to_string_lossy().into_owned()),
+            position,
+            metadata: Value::Object(Map::new()),
+            ..RestoreTarget::default()
+        });
+    }
+    None
+}
+
 fn looks_absolute_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     (bytes.len() >= 3
@@ -655,6 +998,8 @@ impl ForegroundContextEnricher {
                 | "wt"
                 | "pwsh"
                 | "powershell"
+                | "obsidian"
+                | "zotero"
         );
         let computed = if !is_supported {
             EnrichedForegroundContext::default()
@@ -1170,6 +1515,74 @@ mod tests {
             &args(&["Doubao.exe"]),
             Some("https://docs.example.test/ignore"),
             |_| true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn obsidian_and_zotero_extract_safe_targets_and_reject_injections() {
+        let obs_uri = extract_live_restore_target(
+            "obsidian",
+            Some("Note - Vault - Obsidian"),
+            &args(&[
+                "Obsidian.exe",
+                "obsidian://open?vault=%E7%9F%A5%E8%AF%86%E5%BA%93&file=design.md",
+            ]),
+            None,
+            |_| false,
+        )
+        .expect("obsidian uri");
+        assert_eq!(obs_uri.app.as_deref(), Some("obsidian"));
+        assert_eq!(obs_uri.kind, "obsidian_note");
+
+        let obs_title = extract_live_restore_target(
+            "Obsidian",
+            Some("架构 - 研究库 - Obsidian"),
+            &args(&["Obsidian.exe"]),
+            None,
+            |_| false,
+        )
+        .expect("obsidian title");
+        assert!(obs_title.value.starts_with("obsidian://open?vault="));
+        assert_eq!(obs_title.metadata["vault"], "研究库");
+        assert_eq!(obs_title.metadata["file"], "架构");
+
+        assert!(extract_live_restore_target(
+            "obsidian",
+            None,
+            &args(&["Obsidian.exe", "obsidian://open?vault=v&file=../../evil.md"]),
+            None,
+            |_| false,
+        )
+        .is_none());
+
+        let z_uri = extract_live_restore_target(
+            "zotero",
+            Some("Zotero"),
+            &args(&["zotero.exe", "zotero://open-pdf/library/items/KEY12?page=8"]),
+            None,
+            |_| false,
+        )
+        .expect("zotero uri");
+        assert_eq!(z_uri.app.as_deref(), Some("zotero"));
+        assert_eq!(z_uri.kind, "zotero_pdf");
+
+        let z_pdf = extract_live_restore_target(
+            "zotero",
+            Some("Paper - 第 12 页 - Zotero"),
+            &args(&["zotero.exe", r"C:\papers\study.pdf"]),
+            None,
+            |p| p == Path::new(r"C:\papers\study.pdf"),
+        )
+        .expect("zotero pdf");
+        assert_eq!(z_pdf.position, Some(serde_json::json!({ "page": 12 })));
+
+        assert!(extract_live_restore_target(
+            "zotero",
+            None,
+            &args(&["zotero.exe", "zotero://open-pdf/library/items/KEY12?page=0"]),
+            None,
+            |_| false,
         )
         .is_none());
     }
