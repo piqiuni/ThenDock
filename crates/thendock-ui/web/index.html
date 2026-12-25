@@ -345,6 +345,24 @@
             <button id="settings-ai-save" class="text-button primary" type="submit">保存 AI 配置</button>
           </form>
         </section>
+        <section class="settings-section" aria-labelledby="settings-export-backup-title">
+          <div class="modules-section-head"><div><h3 id="settings-export-backup-title">脱敏导出与加密备份迁移</h3><p>按需导出脱敏记录或创建/校验/恢复 AEAD 加密数据目录备份，不写入明文临时文件</p></div></div>
+          <form id="settings-export-form" class="settings-prefs-grid">
+            <label>导出格式<select id="settings-export-format"><option value="markdown">Markdown (.md)</option><option value="json">JSON (.json)</option></select></label>
+            <label>项目筛选（可选）<input id="settings-export-project" type="text" maxlength="256" placeholder="留空导出全部授权范围"></label>
+            <button id="settings-export-run" class="text-button primary" type="submit">导出脱敏历史</button>
+          </form>
+          <div id="settings-export-status" class="settings-storage-meta"></div>
+          <form id="settings-backup-form" class="settings-prefs-grid">
+            <label>备份口令（至少 8 位）<input id="settings-backup-passphrase" type="password" autocomplete="new-password" minlength="8" placeholder="仅用于当次加解密"></label>
+            <label>选择备份文件 (.tdb)<input id="settings-backup-file" type="file" accept=".tdb"></label>
+            <label>恢复目标目录（迁移用）<input id="settings-backup-target-dir" type="text" maxlength="512" placeholder="须为新的本地目录"></label>
+            <button id="settings-backup-create" class="text-button primary" type="button">创建并下载加密备份</button>
+            <button id="settings-backup-verify" class="text-button" type="button">校验加密备份</button>
+            <button id="settings-backup-restore" class="text-button" type="button">恢复到新目录</button>
+          </form>
+          <div id="settings-backup-status" class="settings-storage-meta"></div>
+        </section>
         <section class="settings-section" aria-labelledby="settings-grants-title">
           <div class="modules-section-head"><div><h3 id="settings-grants-title">授权管理</h3><p>查看与吊销已授权主体</p></div></div>
           <div id="settings-grants-list" class="settings-list"></div>

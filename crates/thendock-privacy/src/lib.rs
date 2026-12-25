@@ -21,8 +21,9 @@ pub use consent::{
 };
 pub use control::{PauseMode, RecordingController, RecordingStatus, SubscriptionId};
 pub use crypto::{
-    FieldCipher, KeyProtector, KeyProvider, MasterKey, PassphraseConfig, PassphraseKeyProvider,
-    ProtectedKeyProvider, SecretBytes, MASTER_KEY_LEN,
+    decrypt_with_passphrase, encrypt_with_passphrase, sha256_hex, FieldCipher, KeyProtector,
+    KeyProvider, MasterKey, PassphraseConfig, PassphraseKeyProvider, ProtectedKeyProvider,
+    SecretBytes, MASTER_KEY_LEN,
 };
 #[cfg(windows)]
 pub use dpapi::DpapiKeyProtector;

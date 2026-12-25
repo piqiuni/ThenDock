@@ -29,6 +29,17 @@
   let aiSaveButton;
   let grantsList;
   let auditList;
+  let exportForm;
+  let exportFormatSelect;
+  let exportProjectInput;
+  let exportStatus;
+  let backupPassphraseInput;
+  let backupFileInput;
+  let backupTargetDirInput;
+  let backupCreateButton;
+  let backupVerifyButton;
+  let backupRestoreButton;
+  let backupStatus;
   let snapshot = null;
   let busy = false;
 
@@ -439,6 +450,141 @@
     }
   }
 
+  function downloadText(content, filename, mimeType) {
+    const blob = new Blob([content], { type: mimeType || "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  function downloadBase64(b64, filename) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  async function readFileAsBase64(file) {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  async function runExport(event) {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    try {
+      const project = exportProjectInput.value.trim();
+      const result = await api("/api/settings/export", {
+        method: "POST",
+        body: {
+          format: exportFormatSelect.value,
+          project: project || null,
+          include_content: false,
+        },
+      });
+      downloadText(result.content, result.filename, result.mime_type);
+      exportStatus.textContent = `已导出 ${result.observation_count} 条记录、${result.visual_evidence_count} 条视觉元数据、${result.gap_count} 条缺口（过滤排除 ${result.excluded_filtered} 条）`;
+      toast("脱敏导出已完成");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runBackupCreate() {
+    if (busy) return;
+    const passphrase = backupPassphraseInput.value;
+    if (passphrase.length < 8) {
+      toast("备份口令至少需要 8 个字符", true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api("/api/settings/backup/create", {
+        method: "POST",
+        body: { passphrase },
+      });
+      downloadBase64(result.archive_base64, result.filename);
+      backupStatus.textContent = `已生成加密备份：${result.entry_count} 个文件，${formatBytes(result.archive_bytes)}，SHA-256 ${result.archive_sha256.slice(0, 12)}…`;
+      toast("加密备份已下载");
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      backupPassphraseInput.value = "";
+      setBusy(false);
+    }
+  }
+
+  async function runBackupVerify() {
+    if (busy) return;
+    const passphrase = backupPassphraseInput.value;
+    const file = backupFileInput.files && backupFileInput.files[0];
+    if (passphrase.length < 8 || !file) {
+      toast("请填写至少 8 位口令并选择 .tdb 备份文件", true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const archive_base64 = await readFileAsBase64(file);
+      const result = await api("/api/settings/backup/verify", {
+        method: "POST",
+        body: { passphrase, archive_base64 },
+      });
+      backupStatus.textContent = `校验通过：${result.entry_count} 个文件，${formatBytes(result.total_entry_bytes)}，SHA-256 ${result.archive_sha256.slice(0, 12)}…`;
+      toast("加密备份校验通过");
+    } catch (error) {
+      backupStatus.textContent = `校验失败：${error.message}`;
+      toast(error.message, true);
+    } finally {
+      backupPassphraseInput.value = "";
+      setBusy(false);
+    }
+  }
+
+  async function runBackupRestore() {
+    if (busy) return;
+    const passphrase = backupPassphraseInput.value;
+    const file = backupFileInput.files && backupFileInput.files[0];
+    const target_dir = backupTargetDirInput.value.trim();
+    if (passphrase.length < 8 || !file || !target_dir) {
+      toast("请填写口令、选择备份文件并指定新的目标目录", true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const archive_base64 = await readFileAsBase64(file);
+      const result = await api("/api/settings/backup/restore", {
+        method: "POST",
+        body: { passphrase, archive_base64, target_dir, overwrite_existing: false },
+      });
+      backupStatus.textContent = `恢复成功：${result.entry_count} 个文件，${result.observations} 条记录，目标 ${result.target_dir}`;
+      toast("加密备份已恢复到目标目录");
+    } catch (error) {
+      backupStatus.textContent = `恢复失败：${error.message}`;
+      toast(error.message, true);
+    } finally {
+      backupPassphraseInput.value = "";
+      setBusy(false);
+    }
+  }
+
   function openPanel() {
     panel.hidden = false;
     document.body.classList.add("modules-open");
@@ -482,6 +628,17 @@
     aiSaveButton = $("settings-ai-save");
     grantsList = $("settings-grants-list");
     auditList = $("settings-audit-list");
+    exportForm = $("settings-export-form");
+    exportFormatSelect = $("settings-export-format");
+    exportProjectInput = $("settings-export-project");
+    exportStatus = $("settings-export-status");
+    backupPassphraseInput = $("settings-backup-passphrase");
+    backupFileInput = $("settings-backup-file");
+    backupTargetDirInput = $("settings-backup-target-dir");
+    backupCreateButton = $("settings-backup-create");
+    backupVerifyButton = $("settings-backup-verify");
+    backupRestoreButton = $("settings-backup-restore");
+    backupStatus = $("settings-backup-status");
 
     trigger.addEventListener("click", openPanel);
     closeButton.addEventListener("click", closePanel);
@@ -490,6 +647,10 @@
     purgeButton.addEventListener("click", () => void purgeStorage());
     prefsForm.addEventListener("submit", (event) => void savePreferences(event));
     if (aiForm) aiForm.addEventListener("submit", (event) => void saveAiProvider(event));
+    if (exportForm) exportForm.addEventListener("submit", (event) => void runExport(event));
+    if (backupCreateButton) backupCreateButton.addEventListener("click", () => void runBackupCreate());
+    if (backupVerifyButton) backupVerifyButton.addEventListener("click", () => void runBackupVerify());
+    if (backupRestoreButton) backupRestoreButton.addEventListener("click", () => void runBackupRestore());
     privacyForm.addEventListener("submit", (event) => {
       event.preventDefault();
       const pattern = rulePattern.value.trim();

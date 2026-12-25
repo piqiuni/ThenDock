@@ -38,6 +38,10 @@ impl MasterKey {
         Self(bytes)
     }
 
+    pub fn to_secret_bytes(&self) -> SecretBytes {
+        SecretBytes::new(self.0.to_vec())
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8; MASTER_KEY_LEN] {
         &self.0
     }
@@ -268,6 +272,56 @@ fn parse_key_header(envelope: &[u8]) -> CoreResult<(PassphraseConfig, [u8; SALT_
     Ok((config, salt))
 }
 
+/// Returns the lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+
+    let digest = Sha256::digest(data);
+    hex::encode(digest)
+}
+
+/// Encrypts `plaintext` with an Argon2id-derived key and XChaCha20-Poly1305,
+/// binding both the KDF header and caller-supplied `aad` into authentication.
+pub fn encrypt_with_passphrase(
+    plaintext: &[u8],
+    passphrase: &str,
+    aad: &[u8],
+    config: PassphraseConfig,
+) -> CoreResult<Vec<u8>> {
+    validate_passphrase(passphrase)?;
+    config.validate()?;
+    let mut salt = [0_u8; SALT_LEN];
+    getrandom::getrandom(&mut salt)
+        .map_err(|_| CoreError::Unavailable("random_source_unavailable".into()))?;
+    let derivation_key = derive_key(passphrase, &salt, config)?;
+    let header = key_header(config, &salt);
+    let mut full_aad = Vec::with_capacity(header.len() + aad.len());
+    full_aad.extend_from_slice(&header);
+    full_aad.extend_from_slice(aad);
+    let encrypted = FieldCipher::new(&derivation_key).encrypt(plaintext, &full_aad)?;
+    let mut envelope = Vec::with_capacity(header.len() + encrypted.len());
+    envelope.extend_from_slice(&header);
+    envelope.extend_from_slice(&encrypted);
+    Ok(envelope)
+}
+
+/// Decrypts an envelope created by [`encrypt_with_passphrase`], rejecting wrong
+/// passphrases, tampered headers/KDF params, wrong AAD, or modified ciphertext.
+pub fn decrypt_with_passphrase(
+    envelope: &[u8],
+    passphrase: &str,
+    aad: &[u8],
+) -> CoreResult<SecretBytes> {
+    let (config, salt) = parse_key_header(envelope)?;
+    let derivation_key = derive_key(passphrase, &salt, config)?;
+    let mut full_aad = Vec::with_capacity(KEY_HEADER_LEN + aad.len());
+    full_aad.extend_from_slice(&envelope[..KEY_HEADER_LEN]);
+    full_aad.extend_from_slice(aad);
+    FieldCipher::new(&derivation_key)
+        .decrypt(&envelope[KEY_HEADER_LEN..], &full_aad)
+        .map_err(|_| CoreError::PermissionDenied("invalid_passphrase_or_corrupt_archive".into()))
+}
+
 fn wrap_master_key(
     key: &MasterKey,
     passphrase: &str,
@@ -314,7 +368,15 @@ impl PassphraseKeyProvider {
 
     pub fn create_with_config(passphrase: &str, config: PassphraseConfig) -> CoreResult<Self> {
         let key = MasterKey::generate()?;
-        let wrapped_key = wrap_master_key(&key, passphrase, config)?;
+        Self::create_from_master_key(&key, passphrase, config)
+    }
+
+    pub fn create_from_master_key(
+        key: &MasterKey,
+        passphrase: &str,
+        config: PassphraseConfig,
+    ) -> CoreResult<Self> {
+        let wrapped_key = wrap_master_key(key, passphrase, config)?;
         Self::from_wrapped(wrapped_key)
     }
 
@@ -398,6 +460,10 @@ pub struct ProtectedKeyProvider {
 impl ProtectedKeyProvider {
     pub fn create(protector: Arc<dyn KeyProtector>) -> CoreResult<Self> {
         let key = MasterKey::generate()?;
+        Self::from_master_key(protector, &key)
+    }
+
+    pub fn from_master_key(protector: Arc<dyn KeyProtector>, key: &MasterKey) -> CoreResult<Self> {
         let protected_key = protector.protect(key.as_bytes())?;
         Ok(Self {
             protector,
@@ -470,5 +536,62 @@ impl KeyProvider for ProtectedKeyProvider {
 
     fn lock(&self) {
         ProtectedKeyProvider::lock(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passphrase_envelope_roundtrips_and_rejects_tamper_wrong_passphrase_and_aad() {
+        let plaintext = b"synthetic-backup-payload";
+        let aad = b"thendock:backup:v1";
+        let envelope = encrypt_with_passphrase(
+            plaintext,
+            "strong-synthetic-pass",
+            aad,
+            PassphraseConfig::fast_for_tests(),
+        )
+        .expect("encrypt");
+        let recovered =
+            decrypt_with_passphrase(&envelope, "strong-synthetic-pass", aad).expect("decrypt");
+        assert_eq!(recovered.as_slice(), plaintext);
+
+        assert!(decrypt_with_passphrase(&envelope, "wrong-synthetic-pass", aad).is_err());
+        assert!(decrypt_with_passphrase(&envelope, "strong-synthetic-pass", b"wrong-aad").is_err());
+
+        let mut tampered_body = envelope.clone();
+        let last = tampered_body.len() - 1;
+        tampered_body[last] ^= 0x01;
+        assert!(decrypt_with_passphrase(&tampered_body, "strong-synthetic-pass", aad).is_err());
+
+        let mut tampered_header = envelope;
+        tampered_header[18] ^= 0x01; // flip salt byte
+        assert!(decrypt_with_passphrase(&tampered_header, "strong-synthetic-pass", aad).is_err());
+
+        let digest = sha256_hex(b"abc");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn create_from_master_key_re_wraps_same_key_under_new_passphrase() {
+        let key = MasterKey::from_bytes([42; MASTER_KEY_LEN]);
+        let provider = PassphraseKeyProvider::create_from_master_key(
+            &key,
+            "migrated-passphrase",
+            PassphraseConfig::fast_for_tests(),
+        )
+        .expect("wrap");
+        assert!(!provider.is_unlocked());
+        assert!(provider.unlock("wrong-passphrase").is_err());
+        provider.unlock("migrated-passphrase").expect("unlock");
+        assert_eq!(
+            provider.current_key().unwrap().to_secret_bytes().as_slice(),
+            &[42; MASTER_KEY_LEN]
+        );
     }
 }
