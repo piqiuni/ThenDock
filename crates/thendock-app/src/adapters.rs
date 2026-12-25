@@ -17,12 +17,12 @@ use thendock_core::{
 use thendock_mcp::{RestoreBackend, ServiceError, ServiceResult};
 use thendock_resource::{ModuleStateSource, ResourceModule};
 use thendock_restore::{
-    BrowserAdapter, DisplayTopology, ObsidianAdapter, RestoreEngine, VSCodeAdapter, ZedAdapter,
-    ZoteroAdapter,
+    BrowserAdapter, DisplayTopology, FileExplorerAdapter, ObsidianAdapter, RestoreEngine,
+    VSCodeAdapter, ZedAdapter, ZoteroAdapter,
 };
 use thendock_terminal_office::{
-    ExcelAdapter, OfficeSuiteSelection, PowerPointAdapter, PowerShellAdapter,
-    WindowsTerminalAdapter, WordAdapter,
+    ExcelAdapter, OfficeSuiteSelection, PebrelAdapter, PowerPointAdapter, PowerShellAdapter,
+    TabbyAdapter, WindowsTerminalAdapter, WordAdapter, WslAdapter,
 };
 
 #[cfg(test)]
@@ -313,6 +313,10 @@ fn assemble_with_agent_components_and_modules(
         Arc::new(ZoteroAdapter::system()),
         Arc::new(PowerShellAdapter::system()),
         Arc::new(WindowsTerminalAdapter::system()),
+        Arc::new(WslAdapter::system()),
+        Arc::new(TabbyAdapter::system()),
+        Arc::new(PebrelAdapter::system()),
+        Arc::new(FileExplorerAdapter::system()),
         Arc::new(WordAdapter::system_with_suite_preference(
             suite_provider.clone(),
         )),

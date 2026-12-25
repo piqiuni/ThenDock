@@ -3631,6 +3631,12 @@ mod tests {
             adapters.iter().any(|id| id == "zotero"),
             "missing zotero adapter: {adapters:?}"
         );
+        for id in ["wsl", "tabby", "pebrel", "file-explorer"] {
+            assert!(
+                adapters.iter().any(|entry| entry == id),
+                "missing {id} adapter: {adapters:?}"
+            );
+        }
     }
 
     #[test]

@@ -55,14 +55,17 @@ pub fn extract_live_restore_target(
         "winword" | "word" | "excel" | "powerpnt" | "powerpoint" | "wps" | "et" | "wpp" => {
             extract_office_target(&app_key, cmdline_args, &path_exists)
         }
-        "windowsterminal" | "wt" | "pwsh" | "powershell" => {
-            let canonical = if matches!(app_key.as_str(), "windowsterminal" | "wt") {
-                "windows-terminal"
-            } else {
-                "powershell"
+        "windowsterminal" | "wt" | "pwsh" | "powershell" | "tabby" | "pebrel" => {
+            let canonical = match app_key.as_str() {
+                "windowsterminal" | "wt" => "windows-terminal",
+                "tabby" => "tabby",
+                "pebrel" => "pebrel",
+                _ => "powershell",
             };
             extract_terminal_target(canonical, title, cmdline_args, &path_exists)
         }
+        "wsl" | "wslhost" => extract_wsl_target(cmdline_args, &path_exists),
+        "explorer" => extract_explorer_target(cmdline_args, browser_url, &path_exists),
         "obsidian" => extract_obsidian_target(title, cmdline_args, &path_exists),
         "zotero" => extract_zotero_target(title, cmdline_args, &path_exists),
         _ => None,
@@ -511,7 +514,9 @@ fn extract_terminal_target(
     let mut index = 1_usize;
     while index < cmdline_args.len() {
         let arg = cmdline_args[index].as_str();
-        if matches!(arg, "-d" | "--startingDirectory") {
+        if matches!(arg, "-d" | "--startingDirectory" | "--cwd" | "--dir")
+            || (canonical_app == "tabby" && arg.eq_ignore_ascii_case("open"))
+        {
             index += 1;
             if let Some(value) = cmdline_args.get(index) {
                 let trimmed = value.trim();
@@ -525,7 +530,10 @@ fn extract_terminal_target(
                     });
                 }
             }
-        } else if let Some(Some(value)) = split_option(arg, "--startingDirectory") {
+        } else if let Some(Some(value)) = split_option(arg, "--startingDirectory")
+            .or_else(|| split_option(arg, "--cwd"))
+            .or_else(|| split_option(arg, "--dir"))
+        {
             let trimmed = value.trim();
             if looks_absolute_path(trimmed) && path_exists(Path::new(trimmed)) {
                 return Some(RestoreTarget {
@@ -538,9 +546,9 @@ fn extract_terminal_target(
             }
         } else if matches!(
             arg.to_ascii_lowercase().as_str(),
-            "-command" | "-c" | "-encodedcommand" | "-enc" | "-e"
+            "-command" | "-c" | "-encodedcommand" | "-enc" | "-e" | "--exec" | "ssh" | "--"
         ) {
-            // Stop scanning past shell command payloads so secrets never leak.
+            // Stop scanning past shell command payloads or ssh targets so secrets never leak.
             break;
         }
         index += 1;
@@ -560,6 +568,212 @@ fn extract_terminal_target(
                 ..RestoreTarget::default()
             });
         }
+    }
+    None
+}
+
+fn is_valid_wsl_distro(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_wsl_posix_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        && raw.len() <= 512
+        && !raw.chars().any(char::is_control)
+        && !raw.split('/').any(|segment| segment == "..")
+}
+
+fn extract_wsl_target(
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    let mut distro: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut index = 1_usize;
+    while index < cmdline_args.len() {
+        let arg = cmdline_args[index].as_str();
+        if matches!(
+            arg.to_ascii_lowercase().as_str(),
+            "-e" | "--exec" | "--" | "-u" | "--user" | "-c" | "--command"
+        ) {
+            break;
+        }
+        if matches!(arg, "-d" | "--distribution") {
+            index += 1;
+            if let Some(value) = cmdline_args.get(index) {
+                let trimmed = value.trim();
+                if is_valid_wsl_distro(trimmed) {
+                    distro = Some(trimmed.to_owned());
+                }
+            }
+        } else if let Some(Some(value)) = split_option(arg, "--distribution") {
+            let trimmed = value.trim();
+            if is_valid_wsl_distro(trimmed) {
+                distro = Some(trimmed.to_owned());
+            }
+        } else if arg == "--cd" {
+            index += 1;
+            if let Some(value) = cmdline_args.get(index) {
+                let trimmed = value.trim();
+                if is_safe_wsl_posix_path(trimmed)
+                    || (looks_absolute_path(trimmed)
+                        && !trimmed.starts_with("\\\\")
+                        && !trimmed.chars().any(char::is_control)
+                        && path_exists(Path::new(trimmed)))
+                {
+                    cwd = Some(trimmed.to_owned());
+                }
+            }
+        } else if let Some(Some(value)) = split_option(arg, "--cd") {
+            let trimmed = value.trim();
+            if is_safe_wsl_posix_path(trimmed)
+                || (looks_absolute_path(trimmed)
+                    && !trimmed.starts_with("\\\\")
+                    && !trimmed.chars().any(char::is_control)
+                    && path_exists(Path::new(trimmed)))
+            {
+                cwd = Some(trimmed.to_owned());
+            }
+        }
+        index += 1;
+    }
+    let cwd = cwd?;
+    let mut metadata = Map::new();
+    if let Some(name) = distro {
+        metadata.insert("distro".to_owned(), Value::String(name));
+    }
+    Some(RestoreTarget {
+        kind: "directory".to_owned(),
+        value: cwd,
+        app: Some("wsl".to_owned()),
+        metadata: Value::Object(metadata),
+        ..RestoreTarget::default()
+    })
+}
+
+fn decode_file_url_bytes(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub(crate) fn parse_file_url_to_local_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.to_ascii_lowercase().starts_with("shell:::")
+    {
+        return None;
+    }
+    let prefix = trimmed.get(.."file:///".len())?;
+    if !prefix.eq_ignore_ascii_case("file:///") {
+        return None;
+    }
+    let rest = &trimmed["file:///".len()..];
+    // Reject UNC-style file:////server/share paths and query/fragment suffixes.
+    if rest.starts_with('/') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let decoded = decode_file_url_bytes(rest)?;
+    if decoded.chars().any(char::is_control) || decoded.starts_with("\\\\") {
+        return None;
+    }
+    let win_path = decoded.replace('/', "\\");
+    let bytes = win_path.as_bytes();
+    let is_windows_abs =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if !is_windows_abs || win_path.split('\\').any(|seg| seg == "..") {
+        return None;
+    }
+    Some(win_path)
+}
+
+fn safe_local_explorer_folder(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 512
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.to_ascii_lowercase().starts_with("shell:::")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_windows_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if !is_windows_abs || trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_explorer_target(
+    cmdline_args: &[String],
+    explorer_folder: Option<&str>,
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    if let Some(folder) = explorer_folder.and_then(safe_local_explorer_folder) {
+        if path_exists(Path::new(&folder)) {
+            return Some(RestoreTarget {
+                kind: "directory".to_owned(),
+                value: folder.clone(),
+                app: Some("file-explorer".to_owned()),
+                workspace_root: Some(folder),
+                metadata: Value::Object(Map::new()),
+                ..RestoreTarget::default()
+            });
+        }
+    }
+    let mut folders = Vec::<String>::new();
+    for arg in cmdline_args.iter().skip(1) {
+        let mut candidate = arg.trim();
+        let lower = candidate.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("/root,") {
+            candidate = &candidate[candidate.len() - rest.len()..];
+        } else if let Some(rest) = lower.strip_prefix("/e,") {
+            candidate = &candidate[candidate.len() - rest.len()..];
+        } else if candidate.starts_with('/') {
+            continue;
+        }
+        if let Some(folder) = safe_local_explorer_folder(candidate) {
+            if path_exists(Path::new(&folder)) {
+                folders.push(folder);
+            }
+        }
+    }
+    if folders.len() == 1 {
+        let folder = folders.remove(0);
+        return Some(RestoreTarget {
+            kind: "directory".to_owned(),
+            value: folder.clone(),
+            app: Some("file-explorer".to_owned()),
+            workspace_root: Some(folder),
+            metadata: Value::Object(Map::new()),
+            ..RestoreTarget::default()
+        });
     }
     None
 }
@@ -998,6 +1212,11 @@ impl ForegroundContextEnricher {
                 | "wt"
                 | "pwsh"
                 | "powershell"
+                | "wsl"
+                | "wslhost"
+                | "tabby"
+                | "pebrel"
+                | "explorer"
                 | "obsidian"
                 | "zotero"
         );
@@ -1020,6 +1239,8 @@ impl ForegroundContextEnricher {
             ) && !title.is_some_and(contains_private_browser_marker)
             {
                 unsafe { windows_uia::active_browser_url(hwnd) }
+            } else if app_key == "explorer" {
+                unsafe { windows_uia::active_explorer_folder(hwnd) }
             } else {
                 None
             };
@@ -1219,6 +1440,39 @@ mod windows_uia {
             || authority.starts_with("[::1]:");
         let scheme = if loopback { "http://" } else { "https://" };
         valid_http_url(&format!("{scheme}{value}"))
+    }
+
+    pub(super) unsafe fn active_explorer_folder(hwnd: HWND) -> Option<String> {
+        use windows::core::Interface;
+        use windows::Win32::System::Com::CLSCTX_ALL;
+        use windows::Win32::UI::Shell::{IShellWindows, IWebBrowserApp, ShellWindows};
+
+        let shell_windows: IShellWindows =
+            CoCreateInstance(&ShellWindows, None::<&IUnknown>, CLSCTX_ALL).ok()?;
+        let count = shell_windows.Count().ok()?;
+        if count <= 0 || count > 64 {
+            return None;
+        }
+        for index in 0..count {
+            let Ok(dispatch) = shell_windows.Item(&VARIANT::from(index)) else {
+                continue;
+            };
+            let Ok(browser) = dispatch.cast::<IWebBrowserApp>() else {
+                continue;
+            };
+            let Ok(browser_hwnd) = browser.HWND() else {
+                continue;
+            };
+            if browser_hwnd.0 as usize != hwnd.0 as usize {
+                continue;
+            }
+            let Ok(url) = browser.LocationURL() else {
+                return None;
+            };
+            let local = super::parse_file_url_to_local_path(&url.to_string())?;
+            return std::path::Path::new(&local).is_dir().then_some(local);
+        }
+        None
     }
 
     pub(super) unsafe fn active_browser_url(hwnd: HWND) -> Option<String> {
@@ -1583,6 +1837,108 @@ mod tests {
             &args(&["zotero.exe", "zotero://open-pdf/library/items/KEY12?page=0"]),
             None,
             |_| false,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn wsl_tabby_pebrel_and_explorer_enforce_privacy_and_path_safety() {
+        let wsl = extract_live_restore_target(
+            "wsl",
+            Some("Ubuntu"),
+            &args(&[
+                "wsl.exe",
+                "-d",
+                "Ubuntu-24.04",
+                "--cd",
+                "/home/dev/project",
+                "-e",
+                "sh",
+                "-c",
+                "curl https://secret.invalid",
+            ]),
+            None,
+            |_| false,
+        )
+        .expect("wsl target");
+        assert_eq!(wsl.app.as_deref(), Some("wsl"));
+        assert_eq!(wsl.value, "/home/dev/project");
+        assert_eq!(wsl.metadata["distro"], "Ubuntu-24.04");
+
+        // Secret after -u / --exec must never be parsed as --cd.
+        assert!(extract_live_restore_target(
+            "wsl",
+            Some("WSL"),
+            &args(&["wsl.exe", "-u", "root", "--cd", "/root/secret"]),
+            None,
+            |_| false,
+        )
+        .is_none());
+
+        let tabby = extract_live_restore_target(
+            "tabby",
+            Some("Tabby"),
+            &args(&["Tabby.exe", "open", r"C:\work\tabby"]),
+            None,
+            |p| p == Path::new(r"C:\work\tabby"),
+        )
+        .expect("tabby target");
+        assert_eq!(tabby.app.as_deref(), Some("tabby"));
+        assert_eq!(tabby.value, r"C:\work\tabby");
+
+        assert!(extract_live_restore_target(
+            "tabby",
+            Some("Tabby"),
+            &args(&["Tabby.exe", "ssh", "user@host", "--cwd", r"C:\work\ignore"]),
+            None,
+            |_| true,
+        )
+        .is_none());
+
+        let pebrel = extract_live_restore_target(
+            "pebrel",
+            Some("Pebrel"),
+            &args(&["pebrel.exe", "--cwd", r"C:\work\pebrel"]),
+            None,
+            |p| p == Path::new(r"C:\work\pebrel"),
+        )
+        .expect("pebrel target");
+        assert_eq!(pebrel.app.as_deref(), Some("pebrel"));
+        assert_eq!(pebrel.value, r"C:\work\pebrel");
+
+        assert_eq!(
+            super::parse_file_url_to_local_path("file:///C:/Projects/%E6%96%87%E6%A1%A3"),
+            Some(r"C:\Projects\文档".to_owned())
+        );
+        for bad_url in [
+            "file:////server/share/secret",
+            "file:///C:/work/../secret",
+            "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}",
+            "https://example.test/dir",
+        ] {
+            assert!(
+                super::parse_file_url_to_local_path(bad_url).is_none(),
+                "should reject: {bad_url}"
+            );
+        }
+
+        let explorer = extract_live_restore_target(
+            "explorer",
+            Some("Demo"),
+            &args(&["explorer.exe"]),
+            Some(r"C:\Projects\Demo"),
+            |p| p == Path::new(r"C:\Projects\Demo"),
+        )
+        .expect("explorer target");
+        assert_eq!(explorer.app.as_deref(), Some("file-explorer"));
+        assert_eq!(explorer.value, r"C:\Projects\Demo");
+
+        assert!(extract_live_restore_target(
+            "explorer",
+            Some("Program Manager"),
+            &args(&["explorer.exe"]),
+            None,
+            |_| true,
         )
         .is_none());
     }

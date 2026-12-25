@@ -42,5 +42,7 @@ pub use restorer::{
     SystemOfficePositionRestorer,
 };
 pub use system_probe::SystemFileProbe;
-pub use terminal::{PowerShellAdapter, TerminalApp, WindowsTerminalAdapter};
+pub use terminal::{
+    PebrelAdapter, PowerShellAdapter, TabbyAdapter, TerminalApp, WindowsTerminalAdapter, WslAdapter,
+};
 pub use version::{compare_file_version, file_metadata_version_evidence, metadata_version_value};

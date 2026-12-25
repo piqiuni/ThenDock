@@ -3,6 +3,7 @@
 mod browser;
 mod display;
 mod engine;
+mod explorer;
 mod installation;
 mod launcher;
 mod native;
@@ -27,6 +28,7 @@ pub use engine::{
     attach_bounds_to_state, CancelToken, IdGenerator, RestoreAuthorizer, RestoreEngine,
     RestoreEngineConfig, RestoreReport, RestoreReportCounts, SequentialIdGenerator,
 };
+pub use explorer::{validate_local_folder, FileExplorerAdapter};
 pub use installation::{AppKind, InstallationInfo, InstallationProbe, SystemInstallationProbe};
 pub use launcher::{CommandSpec, LaunchOutcome, ProcessLauncher, SystemProcessLauncher};
 pub use obsidian::{build_obsidian_open_uri, validate_obsidian_uri, ObsidianAdapter};

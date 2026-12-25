@@ -78,6 +78,9 @@ pub(crate) fn canonical_app_id(app_id: &str) -> Option<&'static str> {
         "windows-terminal" | "windows_terminal" | "windowsterminal" | "wt" => {
             Some("windows-terminal")
         }
+        "wsl" | "wslhost" => Some("wsl"),
+        "tabby" => Some("tabby"),
+        "pebrel" => Some("pebrel"),
         "word" | "winword" | "microsoft word" => Some("word"),
         "excel" | "microsoft excel" => Some("excel"),
         "powerpoint" | "powerpnt" | "microsoft powerpoint" => Some("powerpoint"),
@@ -91,6 +94,9 @@ pub(crate) fn executable_name(canonical: &str) -> &'static str {
         match canonical {
             "powershell" => "pwsh.exe",
             "windows-terminal" => "wt.exe",
+            "wsl" => "wsl.exe",
+            "tabby" => "Tabby.exe",
+            "pebrel" => "pebrel.exe",
             _ => "",
         }
     }
@@ -99,6 +105,9 @@ pub(crate) fn executable_name(canonical: &str) -> &'static str {
         match canonical {
             "powershell" => "pwsh",
             "windows-terminal" => "wt",
+            "wsl" => "wsl",
+            "tabby" => "tabby",
+            "pebrel" => "pebrel",
             _ => "",
         }
     }
@@ -172,6 +181,24 @@ fn known_generic_candidates(canonical: &str, executable_name: &str) -> Vec<PathB
                         .join("WindowsApps")
                         .join(executable_name),
                 );
+            }
+        }
+        "wsl" => {
+            if let Some(root) = env::var_os("SystemRoot").map(PathBuf::from) {
+                candidates.push(root.join("System32").join(executable_name));
+            }
+            candidates.push(PathBuf::from(r"C:\Windows\System32").join(executable_name));
+        }
+        "tabby" => {
+            for base in [&program_files, &local_app_data].into_iter().flatten() {
+                candidates.push(base.join("Programs").join("Tabby").join(executable_name));
+                candidates.push(base.join("Tabby").join(executable_name));
+            }
+        }
+        "pebrel" => {
+            for base in [&program_files, &local_app_data].into_iter().flatten() {
+                candidates.push(base.join("Programs").join("Pebrel").join(executable_name));
+                candidates.push(base.join("Pebrel").join(executable_name));
             }
         }
         _ => {}
