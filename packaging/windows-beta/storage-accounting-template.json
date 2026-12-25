@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "kind": "thendock.windows_beta_storage_accounting",
+  "data_origin": "UNMEASURED",
+  "authorized_dedicated_environment": false,
+  "campaign": {
+    "authorization_campaign_id": "UNMEASURED",
+    "candidate_sha256": "UNMEASURED",
+    "candidate_revision": "UNMEASURED",
+    "device_alias": "UNMEASURED",
+    "module_configuration_sha256": "UNMEASURED"
+  },
+  "office_scenario_name": "UNMEASURED",
+  "measurement_start_utc": null,
+  "measurement_end_utc": null,
+  "measured_seconds": null,
+  "categories": {
+    "images_bytes": null,
+    "index_bytes": null,
+    "metadata_bytes": null,
+    "backup_bytes": null,
+    "other_bytes": null
+  },
+  "extrapolation": {
+    "office_hours_per_day": 8.0,
+    "workdays_per_month": 22.0,
+    "method": "linear_projection_from_measured_office_span"
+  },
+  "notes": "Template only. Replace only from an authorized isolated measurement of the same campaign office run; never fill synthetic values into a real report."
+}

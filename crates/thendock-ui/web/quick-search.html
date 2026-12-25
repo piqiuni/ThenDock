@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ThenDock 快捷搜索</title>
+  <link rel="stylesheet" href="/quick-search.css">
+</head>
+<body>
+  <main class="quick-shell" aria-label="快捷搜索">
+    <header class="quick-input-row">
+      <svg class="quick-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
+      <input id="quick-input" type="search" autocomplete="off" autofocus
+        aria-label="搜索历史" aria-controls="quick-results" aria-autocomplete="list"
+        placeholder="搜索中文短词、文件名、网址或报错">
+      <kbd>Esc</kbd>
+    </header>
+    <p id="quick-status" class="quick-status" role="status" aria-live="polite">输入内容开始检索</p>
+    <ol id="quick-results" class="quick-results" role="listbox" aria-label="搜索结果"></ol>
+    <footer class="quick-footer"><span>↑ ↓ 选择</span><span>Enter 打开</span><span>Esc 关闭</span></footer>
+  </main>
+  <script src="/quick-search.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "quick": [
+      "search"
+    ],
+    "ci": [
+      "search",
+      "local-date",
+      "timeline-search",
+      "evidence-inspector",
+      "settings",
+      "settings-empty",
+      "native-shell",
+      "modules-quick-search",
+      "restore-panel"
+    ]
+  },
+  "required_features": [
+    "search",
+    "local-date",
+    "timeline-search",
+    "evidence-inspector",
+    "settings",
+    "settings-empty",
+    "native-shell",
+    "modules-quick-search",
+    "restore-panel"
+  ],
+  "features": {
+    "search": {
+      "runner": "features/search.cjs",
+      "synthetic": true
+    },
+    "local-date": {
+      "runner": "features/local-date.cjs",
+      "synthetic": true
+    },
+    "timeline-search": {
+      "runner": "features/timeline-search.cjs",
+      "synthetic": true
+    },
+    "evidence-inspector": {
+      "runner": "features/evidence-inspector.cjs",
+      "synthetic": true
+    },
+    "settings": {
+      "runner": "features/settings.cjs",
+      "synthetic": true
+    },
+    "settings-empty": {
+      "runner": "features/settings-empty.cjs",
+      "synthetic": true
+    },
+    "native-shell": {
+      "runner": "features/native-shell.cjs",
+      "synthetic": true
+    },
+    "modules-quick-search": {
+      "runner": "features/modules-quick-search.cjs",
+      "synthetic": true
+    },
+    "restore-panel": {
+      "runner": "features/restore-panel.cjs",
+      "synthetic": true
+    }
+  }
+}

@@ -1,0 +1,150 @@
+name: Windows Beta CI
+
+on:
+  push:
+    branches:
+      - epic/beta
+      - integration/beta
+      - main
+  pull_request:
+    branches:
+      - epic/beta
+      - integration/beta
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-beta-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-beta:
+    name: Windows Beta build and verification
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Node 22 for verification tooling
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-stable-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-stable-
+
+      - name: Check Rust formatting
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: |
+          cargo test --workspace --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Clippy
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run required isolated UI verification
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/verify.ps1 -Mode CI
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run isolated Edge verification and harness negative tests
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-verify.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate module lifecycle measurement guard
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-module-lifecycle.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate controlled privacy acceptance procedure with synthetic fixtures
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-privacy-acceptance-procedure.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate release gates with synthetic fixtures
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-windows-beta-release-gates.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate desktop session lifecycle with synthetic fixtures
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/test-desktop-session-lifecycle.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows Beta package
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/build-windows-beta.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify generated Windows Beta zip
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath dist -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) {
+            throw "Expected exactly one generated zip in dist, found $($archives.Count)."
+          }
+          pwsh -NoProfile -File scripts/verify-windows-beta-package.ps1 `
+            -ZipPath $archives[0].FullName -ExpectedConfiguration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run package verifier smoke tests
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath dist -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) {
+            throw "Expected exactly one generated zip in dist, found $($archives.Count)."
+          }
+          pwsh -NoProfile -File scripts/test-windows-beta-package-verifier.ps1 `
+            -PackageZipPath $archives[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Windows installer delivery tooling
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath dist -Filter 'ThenDock-Beta-*.zip' -File)
+          if ($archives.Count -ne 1) {
+            throw "Expected exactly one generated Beta package in dist, found $($archives.Count)."
+          }
+          $commit = (git rev-parse HEAD).Trim()
+          pwsh -NoProfile -File scripts/test-windows-installer.ps1 `
+            -PackageZipPath $archives[0].FullName `
+            -ExpectedGitCommit $commit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,18 @@
+[package]
+name = "thendock-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ThenDock MCP server, agent CLI and on-demand AI query application service"
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thendock-core = { path = "../thendock-core" }
+thiserror.workspace = true
+
+[[bin]]
+name = "thendock-mcp-fixture"
+path = "src/bin/thendock-mcp.rs"
