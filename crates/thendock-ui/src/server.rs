@@ -291,6 +291,18 @@ impl UiService {
         Ok((Arc::clone(application), principal.clone()))
     }
 
+    pub(crate) fn current_principal(&self) -> CoreResult<Principal> {
+        if let Some(principal) = self.principal.as_ref() {
+            return Ok(principal.clone());
+        }
+        let grant = self.current_grant()?;
+        Ok(Principal {
+            id: grant.principal_id,
+            kind: thendock_core::PrincipalKind::User,
+            display_name: None,
+        })
+    }
+
     pub fn lifecycle(&self) -> Arc<UiLifecycle> {
         Arc::clone(&self.lifecycle)
     }

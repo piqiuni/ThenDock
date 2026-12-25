@@ -141,6 +141,15 @@ impl EncryptedSqliteContextStore {
         SCHEMA_VERSION
     }
 
+    /// Reads the raw on-disk encrypted SQLite database bytes while holding the
+    /// store mutex so concurrent writes cannot tear the snapshot. Never writes
+    /// plaintext or temporary files to disk.
+    pub fn snapshot_encrypted_bytes(&self) -> CoreResult<Vec<u8>> {
+        let _ = self.cipher()?;
+        let _state = self.lock_state()?;
+        std::fs::read(&self.path).map_err(CoreError::Io)
+    }
+
     fn lock_state(&self) -> CoreResult<MutexGuard<'_, StoreState>> {
         self.state
             .lock()

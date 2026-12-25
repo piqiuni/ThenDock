@@ -39,11 +39,13 @@ pub use lifecycle::{
 };
 pub use management::{
     GrantRevokeRequest, PrivacyRuleMutation, StoragePurgeResponse, UiAgentSourceSetting,
-    UiAgentSourceUpdate, UiAiProviderSetting, UiAiProviderUpdate, UiDisplayCaptureSetting,
-    UiDisplayPolicyUpdate, UiManagementProvider, UiPrivacyTemplate, UiSettingsSnapshot,
-    UiStorageUsage, UiUserPreferences, DEFAULT_MONTHLY_STORAGE_BUDGET_MB,
-    DEFAULT_OFFICE_SUITE_PREFERENCE, DEFAULT_QUICK_SEARCH_HOTKEY, DEFAULT_RETENTION_DAYS,
-    KNOWN_AGENT_SOURCES,
+    UiAgentSourceUpdate, UiAiProviderSetting, UiAiProviderUpdate, UiBackupCreateRequest,
+    UiBackupCreateResponse, UiBackupRestoreRequest, UiBackupRestoreResponse, UiBackupVerifyRequest,
+    UiBackupVerifyResponse, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiExportRequest,
+    UiExportResponse, UiManagementProvider, UiPrivacyTemplate, UiSettingsSnapshot, UiStorageUsage,
+    UiUserPreferences, DEFAULT_MONTHLY_STORAGE_BUDGET_MB, DEFAULT_OFFICE_SUITE_PREFERENCE,
+    DEFAULT_QUICK_SEARCH_HOTKEY, DEFAULT_RETENTION_DAYS, KNOWN_AGENT_SOURCES,
+    MAX_UI_BACKUP_ARCHIVE_BYTES,
 };
 pub use modules::{
     UiModulePanel, UiModuleProvider, UiModuleToggleRequest, UiResourceStats, UiRuntimeResourceStats,

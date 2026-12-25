@@ -30,11 +30,13 @@ use thendock_terminal_office::OfficeSuiteSelection;
 use thendock_ui::{
     GlobalHotkey, OcrStatusProvider, PrivacyRuleMutation, QuickSearchController, ThemePreference,
     TrayControl, UiAgentSourceSetting, UiAgentSourceUpdate, UiAiProviderSetting,
-    UiAiProviderUpdate, UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiHealthProvider,
-    UiLifecycle, UiManagementProvider, UiModuleProvider, UiPrivacyTemplate, UiResourceStats,
-    UiRuntimeResourceStats, UiServer, UiServerConfig, UiServerOptions, UiService, UiSessionSecret,
-    UiSettingsSnapshot, UiSettingsStore, UiShellCommand, UiShellHost, UiStorageUsage,
-    UiUserPreferences, WindowClosePolicy, KNOWN_AGENT_SOURCES,
+    UiAiProviderUpdate, UiBackupCreateRequest, UiBackupCreateResponse, UiBackupRestoreRequest,
+    UiBackupRestoreResponse, UiBackupVerifyRequest, UiBackupVerifyResponse,
+    UiDisplayCaptureSetting, UiDisplayPolicyUpdate, UiExportRequest, UiExportResponse,
+    UiHealthProvider, UiLifecycle, UiManagementProvider, UiModuleProvider, UiPrivacyTemplate,
+    UiResourceStats, UiRuntimeResourceStats, UiServer, UiServerConfig, UiServerOptions, UiService,
+    UiSessionSecret, UiSettingsSnapshot, UiSettingsStore, UiShellCommand, UiShellHost,
+    UiStorageUsage, UiUserPreferences, WindowClosePolicy, KNOWN_AGENT_SOURCES,
 };
 
 use crate::adapters::{self, AdapterAssembly};
@@ -338,6 +340,21 @@ impl AppRuntime {
 
     pub fn key_file(&self) -> &Path {
         &self.key_path
+    }
+
+    pub fn key_provider_kind(&self) -> &str {
+        &self.key_provider_name
+    }
+
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+
+    pub fn current_policy_snapshot(&self) -> ExclusionPolicy {
+        self.policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn store(&self) -> Arc<EncryptedSqliteContextStore> {
@@ -1862,6 +1879,174 @@ impl UiManagementProvider for AppRuntime {
         events.truncate(limit);
         Ok(events)
     }
+
+    fn export_history(
+        &self,
+        principal: &Principal,
+        request: UiExportRequest,
+    ) -> CoreResult<UiExportResponse> {
+        let format = crate::export::ExportFormat::parse(&request.format)?;
+        let parse_ts =
+            |raw: Option<&str>, field: &str| -> CoreResult<Option<chrono::DateTime<chrono::Utc>>> {
+                match raw.map(str::trim).filter(|v| !v.is_empty()) {
+                    None => Ok(None),
+                    Some(text) => chrono::DateTime::parse_from_rfc3339(text)
+                        .map(|dt| Some(dt.with_timezone(&chrono::Utc)))
+                        .map_err(|_| {
+                            CoreError::InvalidInput(format!("invalid `{field}` RFC3339 timestamp"))
+                        }),
+                }
+            };
+        let options = crate::export::ExportOptions {
+            format,
+            from: parse_ts(request.from.as_deref(), "from")?,
+            to: parse_ts(request.to.as_deref(), "to")?,
+            project: request.project.filter(|s| !s.trim().is_empty()),
+            app: request.app.filter(|s| !s.trim().is_empty()),
+            source: None,
+            include_content: request.include_content,
+            limit: request.limit.unwrap_or(crate::export::DEFAULT_EXPORT_LIMIT),
+        };
+        let bundle = AppRuntime::export_history(self, principal, &options)?;
+        Ok(UiExportResponse {
+            format: match bundle.format {
+                crate::export::ExportFormat::Markdown => "markdown".to_owned(),
+                crate::export::ExportFormat::Json => "json".to_owned(),
+            },
+            filename: bundle.filename,
+            mime_type: bundle.mime_type,
+            content: bundle.content,
+            observation_count: bundle.observation_count,
+            visual_evidence_count: bundle.visual_evidence_count,
+            gap_count: bundle.gap_count,
+            excluded_filtered: bundle.excluded_filtered,
+            redacted: bundle.redacted,
+        })
+    }
+
+    fn create_backup(&self, request: UiBackupCreateRequest) -> CoreResult<UiBackupCreateResponse> {
+        request.validate()?;
+        let fast_kdf = self.config.isolated
+            || matches!(
+                self.config.key_source,
+                crate::config::KeySource::Passphrase { fast_kdf: true, .. }
+            );
+        let (archive, summary) = self
+            .create_backup_bytes(&request.passphrase, fast_kdf)
+            .map_err(|error| CoreError::Unavailable(error.to_string()))?;
+        if archive.len() > crate::backup::MAX_UI_BACKUP_BYTES {
+            return Err(CoreError::InvalidInput(
+                "backup archive exceeds maximum UI download size; use the CLI".to_owned(),
+            ));
+        }
+        let stamp = summary.created_at.format("%Y%m%dT%H%M%SZ");
+        Ok(UiBackupCreateResponse {
+            schema_version: summary.schema_version,
+            entry_count: summary.entry_count,
+            archive_bytes: summary.archive_bytes,
+            archive_sha256: summary.archive_sha256,
+            archive_base64: thendock_mcp::base64_encode(&archive),
+            filename: format!("thendock-backup-{stamp}.tdb"),
+        })
+    }
+
+    fn verify_backup(&self, request: UiBackupVerifyRequest) -> CoreResult<UiBackupVerifyResponse> {
+        request.validate()?;
+        let bytes = thendock_mcp::base64_decode(request.archive_base64.trim())
+            .map_err(|_| CoreError::InvalidInput("invalid base64 backup archive".to_owned()))?;
+        if bytes.len() > crate::backup::MAX_UI_BACKUP_BYTES {
+            return Err(CoreError::InvalidInput(
+                "backup archive exceeds maximum UI upload size".to_owned(),
+            ));
+        }
+        let verification = crate::backup::verify_backup_bytes(&bytes, &request.passphrase)
+            .map_err(|error| CoreError::PermissionDenied(error.to_string()))?;
+        Ok(UiBackupVerifyResponse {
+            valid: verification.valid,
+            schema_version: verification.schema_version,
+            source_key_kind: verification.source_key_kind,
+            entry_count: verification.entry_count,
+            total_entry_bytes: verification.total_entry_bytes,
+            archive_sha256: verification.archive_sha256,
+        })
+    }
+
+    fn restore_backup(
+        &self,
+        request: UiBackupRestoreRequest,
+    ) -> CoreResult<UiBackupRestoreResponse> {
+        request.validate()?;
+        let target_dir = PathBuf::from(request.target_dir.trim());
+        crate::backup::validate_target_dir(&target_dir)
+            .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
+        if paths_overlap_active_data_dir(&self.config.data_dir, &target_dir) {
+            return Err(CoreError::InvalidInput(
+                "cannot restore backup directly over the active data directory".to_owned(),
+            ));
+        }
+        let bytes = thendock_mcp::base64_decode(request.archive_base64.trim())
+            .map_err(|_| CoreError::InvalidInput("invalid base64 backup archive".to_owned()))?;
+        if bytes.len() > crate::backup::MAX_UI_BACKUP_BYTES {
+            return Err(CoreError::InvalidInput(
+                "backup archive exceeds maximum UI upload size".to_owned(),
+            ));
+        }
+        let fast_kdf = self.config.isolated
+            || matches!(
+                self.config.key_source,
+                crate::config::KeySource::Passphrase { fast_kdf: true, .. }
+            );
+        let report = crate::backup::restore_backup_bytes(
+            &bytes,
+            &request.passphrase,
+            &request.passphrase,
+            &target_dir,
+            crate::backup::RestoreKeyMode::Passphrase,
+            request.overwrite_existing,
+            fast_kdf,
+        )
+        .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
+        Ok(UiBackupRestoreResponse {
+            target_dir: report.target_dir,
+            key_provider: report.key_provider,
+            entry_count: report.entry_count,
+            observations: report.observations,
+            snapshots: report.snapshots,
+            visual_evidence: report.visual_evidence,
+            gaps: report.gaps,
+            archive_sha256: report.archive_sha256,
+        })
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(exact) = fs::canonicalize(path) {
+        return exact;
+    }
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            missing.push(name.to_owned());
+        }
+        match cursor.parent() {
+            Some(parent) if parent != cursor => cursor = parent,
+            _ => return path.to_path_buf(),
+        }
+    }
+    let mut base = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in missing.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+fn paths_overlap_active_data_dir(active: &Path, target: &Path) -> bool {
+    let active_norm = canonicalize_best_effort(active);
+    let target_norm = canonicalize_best_effort(target);
+    target_norm == active_norm
+        || target_norm.starts_with(&active_norm)
+        || active_norm.starts_with(&target_norm)
 }
 
 fn path_basename(raw: &str) -> Option<String> {

@@ -6,6 +6,7 @@
 
 pub mod adapters;
 mod autostart;
+pub mod backup;
 mod capture;
 pub mod cli;
 pub mod config;
@@ -13,6 +14,7 @@ mod diagnostic_browser;
 pub mod doctor;
 mod dpi;
 pub mod encrypted_store;
+pub mod export;
 pub mod grants;
 mod keyring;
 pub mod modules;

@@ -28,6 +28,10 @@ Usage:
   thendock [--data-dir DIR] modules [--enable A,B] [--disable A,B] [--reset-defaults] [--json]
   thendock [--data-dir DIR] agents status [--json]
   thendock [--data-dir DIR] agents sync [--device-id ID] [--json]
+  thendock [--data-dir DIR] export --agent-id ID [--format markdown|json] [--output FILE] [--force] [--from RFC3339] [--to RFC3339] [--project NAME] [--app NAME] [--source KIND] [--include-content] [--limit N] [--json]
+  thendock [--data-dir DIR] backup create --output FILE [--passphrase-stdin] [--force] [--json]
+  thendock backup verify --input FILE [--passphrase-stdin] [--json]
+  thendock [--data-dir DIR] backup restore --input FILE --target-dir DIR [--passphrase-stdin] [--target-key-provider passphrase|dpapi] [--force] [--json]
   thendock [--data-dir DIR] run --session-stdin [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--diagnostic-browser] [--json]
   thendock [--data-dir DIR] ui --session-stdin [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--ready-file FILE] [--no-runtime] [--diagnostic-browser] [--json]
   thendock [--data-dir DIR] tray [--duration SECONDS] [--bind ADDR] [--agent-id ID] [--theme system|light|dark] [--diagnostic-browser] [--json]
@@ -41,6 +45,8 @@ Environment:
   THENDOCK_DATA_DIR                isolated data directory (default: user local app data)
   THENDOCK_KEY_PROVIDER            auto | dpapi | passphrase
   THENDOCK_PASSPHRASE              passphrase for non-DPAPI or isolated key mode
+  THENDOCK_BACKUP_PASSPHRASE       passphrase for encrypted backup create/verify/restore
+  THENDOCK_RESTORE_TARGET_PASSPHRASE optional target passphrase during backup restore
   THENDOCK_UI_BIND                 loopback bind address (default: 127.0.0.1:0)
   THENDOCK_UI_AGENT_ID             UI grant principal (default: local-user)
   THENDOCK_DEVICE_ID               device id stored with new observations
@@ -126,6 +132,8 @@ fn run_app(raw: Vec<String>, executable: &str) -> Result<()> {
         "consent" => run_consent(data_dir, &args[1..]),
         "modules" => run_modules(data_dir, &args[1..]),
         "agents" => run_agents(data_dir, &args[1..]),
+        "export" => run_export(data_dir, &args[1..]),
+        "backup" => run_backup(data_dir, &args[1..]),
         "run" | "ui" => run_ui_command(data_dir, args[1..].to_vec(), false),
         "tray" => run_ui_command(data_dir, args[1..].to_vec(), true),
         "mcp" | "serve" => run_mcp_command(data_dir, &args[1..]),
@@ -310,6 +318,327 @@ fn run_maintenance(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
             report.observations, report.snapshots, report.visual_evidence, report.gaps
         );
         Ok(())
+    }
+}
+
+fn run_export(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
+    let mut agent_id: Option<String> = None;
+    let mut format = crate::export::ExportFormat::Markdown;
+    let mut output_path: Option<PathBuf> = None;
+    let mut force = false;
+    let mut from = None;
+    let mut to = None;
+    let mut project = None;
+    let mut app = None;
+    let mut source = None;
+    let mut include_content = false;
+    let mut limit = crate::export::DEFAULT_EXPORT_LIMIT;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (name, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_owned())),
+            _ => (arg, None),
+        };
+        let next_value = |idx: &mut usize, inline: Option<String>, flag: &str| -> Result<String> {
+            match inline {
+                Some(v) => Ok(v),
+                None => {
+                    *idx += 1;
+                    args.get(*idx)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("{flag} requires a value"))
+                }
+            }
+        };
+        match name {
+            "--json" if inline.is_none() => json = true,
+            "--force" if inline.is_none() => force = true,
+            "--include-content" if inline.is_none() => include_content = true,
+            "--agent-id" => agent_id = Some(next_value(&mut index, inline, "--agent-id")?),
+            "--format" => {
+                let raw = next_value(&mut index, inline, "--format")?;
+                format = crate::export::ExportFormat::parse(&raw)?;
+            }
+            "--output" => {
+                output_path = Some(PathBuf::from(next_value(&mut index, inline, "--output")?))
+            }
+            "--from" => {
+                let raw = next_value(&mut index, inline, "--from")?;
+                from = Some(
+                    chrono::DateTime::parse_from_rfc3339(raw.trim())
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .map_err(|_| anyhow!("invalid --from RFC3339 timestamp `{raw}`"))?,
+                );
+            }
+            "--to" => {
+                let raw = next_value(&mut index, inline, "--to")?;
+                to = Some(
+                    chrono::DateTime::parse_from_rfc3339(raw.trim())
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .map_err(|_| anyhow!("invalid --to RFC3339 timestamp `{raw}`"))?,
+                );
+            }
+            "--project" => project = Some(next_value(&mut index, inline, "--project")?),
+            "--app" => app = Some(next_value(&mut index, inline, "--app")?),
+            "--source" => {
+                let raw = next_value(&mut index, inline, "--source")?;
+                source = Some(parse_export_source(&raw)?);
+            }
+            "--limit" => {
+                let raw = next_value(&mut index, inline, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| anyhow!("invalid --limit `{raw}`"))?;
+            }
+            other => bail!("unknown option `{other}` for export"),
+        }
+        index += 1;
+    }
+    let principal_id = agent_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow!("export requires --agent-id"))?;
+    let runtime = AppRuntime::open(build_config(data_dir)?)?;
+    let principal = thendock_core::Principal {
+        id: principal_id,
+        kind: thendock_core::PrincipalKind::User,
+        display_name: None,
+    };
+    let options = crate::export::ExportOptions {
+        format,
+        from,
+        to,
+        project,
+        app,
+        source,
+        include_content,
+        limit,
+    };
+    let bundle = runtime.export_history(&principal, &options)?;
+    if let Some(path) = output_path {
+        if path.exists() && !force {
+            bail!(
+                "refusing to overwrite existing file {} without --force",
+                path.display()
+            );
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, bundle.content.as_bytes())
+            .with_context(|| format!("failed to write export to {}", path.display()))?;
+        if json {
+            print_json(&json!({
+                "output": path.display().to_string(),
+                "format": bundle.format,
+                "filename": bundle.filename,
+                "observation_count": bundle.observation_count,
+                "visual_evidence_count": bundle.visual_evidence_count,
+                "gap_count": bundle.gap_count,
+                "excluded_filtered": bundle.excluded_filtered,
+                "redacted": bundle.redacted,
+            }))
+        } else {
+            println!(
+                "exported {} observations, {} visual metadata, {} gaps (filtered {}) to {}",
+                bundle.observation_count,
+                bundle.visual_evidence_count,
+                bundle.gap_count,
+                bundle.excluded_filtered,
+                path.display()
+            );
+            Ok(())
+        }
+    } else if json {
+        print_json(&bundle)
+    } else {
+        print!("{}", bundle.content);
+        Ok(())
+    }
+}
+
+fn parse_export_source(raw: &str) -> Result<thendock_core::SourceKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "activity" => Ok(thendock_core::SourceKind::Activity),
+        "workspace" => Ok(thendock_core::SourceKind::Workspace),
+        "screen" => Ok(thendock_core::SourceKind::Screen),
+        "browser" => Ok(thendock_core::SourceKind::Browser),
+        "editor" => Ok(thendock_core::SourceKind::Editor),
+        "terminal" => Ok(thendock_core::SourceKind::Terminal),
+        "office" => Ok(thendock_core::SourceKind::Office),
+        "agent" => Ok(thendock_core::SourceKind::Agent),
+        "file" => Ok(thendock_core::SourceKind::File),
+        "other" => Ok(thendock_core::SourceKind::Other),
+        other => bail!("unknown source kind `{other}`"),
+    }
+}
+
+fn read_backup_passphrase(passphrase_stdin: bool) -> Result<String> {
+    let raw = if passphrase_stdin {
+        let mut line = String::new();
+        io::stdin()
+            .read_line(&mut line)
+            .context("failed to read backup passphrase from stdin")?;
+        line.trim_end_matches(&['\r', '\n'][..]).to_owned()
+    } else {
+        std::env::var("THENDOCK_BACKUP_PASSPHRASE").map_err(|_| {
+            anyhow!("backup passphrase required; pass --passphrase-stdin or set THENDOCK_BACKUP_PASSPHRASE")
+        })?
+    };
+    if raw.len() < 8 {
+        bail!("backup passphrase must contain at least 8 characters");
+    }
+    Ok(raw)
+}
+
+fn run_backup(data_dir: Option<PathBuf>, args: &[String]) -> Result<()> {
+    let action = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!("backup requires create, verify, or restore"))?;
+    if !matches!(action, "create" | "verify" | "restore") {
+        bail!("unknown backup action `{action}`; expected create, verify, or restore");
+    }
+    let mut output_path: Option<PathBuf> = None;
+    let mut input_path: Option<PathBuf> = None;
+    let mut target_dir: Option<PathBuf> = None;
+    let mut target_key_mode = crate::backup::RestoreKeyMode::Passphrase;
+    let mut passphrase_stdin = false;
+    let mut force = false;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let (name, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_owned())),
+            _ => (arg, None),
+        };
+        if name == "--passphrase" {
+            bail!(
+                "--passphrase CLI argument is forbidden; use --passphrase-stdin or THENDOCK_BACKUP_PASSPHRASE"
+            );
+        }
+        let next_value = |idx: &mut usize, inline: Option<String>, flag: &str| -> Result<String> {
+            match inline {
+                Some(v) => Ok(v),
+                None => {
+                    *idx += 1;
+                    args.get(*idx)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("{flag} requires a value"))
+                }
+            }
+        };
+        match name {
+            "--json" if inline.is_none() => json = true,
+            "--force" if inline.is_none() => force = true,
+            "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+            "--output" if action == "create" => {
+                output_path = Some(PathBuf::from(next_value(&mut index, inline, "--output")?));
+            }
+            "--input" if matches!(action, "verify" | "restore") => {
+                input_path = Some(PathBuf::from(next_value(&mut index, inline, "--input")?));
+            }
+            "--target-dir" if action == "restore" => {
+                target_dir = Some(PathBuf::from(next_value(
+                    &mut index,
+                    inline,
+                    "--target-dir",
+                )?));
+            }
+            "--target-key-provider" if action == "restore" => {
+                let raw = next_value(&mut index, inline, "--target-key-provider")?;
+                target_key_mode = crate::backup::RestoreKeyMode::parse(&raw)?;
+            }
+            other => bail!("unknown option `{other}` for backup {action}"),
+        }
+        index += 1;
+    }
+    let fast_kdf = std::env::var("THENDOCK_TEST_FAST_KDF").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "fast"
+        )
+    });
+    match action {
+        "create" => {
+            let output_path =
+                output_path.ok_or_else(|| anyhow!("backup create requires --output FILE"))?;
+            let passphrase = read_backup_passphrase(passphrase_stdin)?;
+            let runtime = AppRuntime::open(build_config(data_dir)?)?;
+            let (archive, summary) = runtime.create_backup_bytes(&passphrase, fast_kdf)?;
+            crate::backup::write_backup_file(&output_path, &archive, force)?;
+            if json {
+                print_json(&json!({
+                    "output": output_path.display().to_string(),
+                    "schema_version": summary.schema_version,
+                    "created_at": summary.created_at,
+                    "entry_count": summary.entry_count,
+                    "archive_bytes": summary.archive_bytes,
+                    "archive_sha256": summary.archive_sha256,
+                    "plaintext_temp_files_written": summary.plaintext_temp_files_written,
+                }))
+            } else {
+                println!(
+                    "created encrypted backup {} ({} entries, {} bytes, sha256={})",
+                    output_path.display(),
+                    summary.entry_count,
+                    summary.archive_bytes,
+                    summary.archive_sha256
+                );
+                Ok(())
+            }
+        }
+        "verify" => {
+            let input_path =
+                input_path.ok_or_else(|| anyhow!("backup verify requires --input FILE"))?;
+            let passphrase = read_backup_passphrase(passphrase_stdin)?;
+            let bytes = std::fs::read(&input_path)
+                .with_context(|| format!("failed to read backup {}", input_path.display()))?;
+            let result = crate::backup::verify_backup_bytes(&bytes, &passphrase)?;
+            if json {
+                print_json(&result)
+            } else {
+                println!(
+                    "backup valid: {} entries, {} bytes, sha256={}",
+                    result.entry_count, result.total_entry_bytes, result.archive_sha256
+                );
+                Ok(())
+            }
+        }
+        "restore" => {
+            let input_path =
+                input_path.ok_or_else(|| anyhow!("backup restore requires --input FILE"))?;
+            let target_dir =
+                target_dir.ok_or_else(|| anyhow!("backup restore requires --target-dir DIR"))?;
+            let backup_passphrase = read_backup_passphrase(passphrase_stdin)?;
+            let target_passphrase = std::env::var("THENDOCK_RESTORE_TARGET_PASSPHRASE")
+                .ok()
+                .filter(|v| v.len() >= 8)
+                .unwrap_or_else(|| backup_passphrase.clone());
+            let bytes = std::fs::read(&input_path)
+                .with_context(|| format!("failed to read backup {}", input_path.display()))?;
+            let report = crate::backup::restore_backup_bytes(
+                &bytes,
+                &backup_passphrase,
+                &target_passphrase,
+                &target_dir,
+                target_key_mode,
+                force,
+                fast_kdf,
+            )?;
+            if json {
+                print_json(&report)
+            } else {
+                println!(
+                    "restored {} entries ({} observations) to {} (key={})",
+                    report.entry_count, report.observations, report.target_dir, report.key_provider
+                );
+                Ok(())
+            }
+        }
+        _ => unreachable!(),
     }
 }
 

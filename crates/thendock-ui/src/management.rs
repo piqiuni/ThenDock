@@ -1,6 +1,6 @@
 use axum::{
-    extract::{Query, State},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Query, State},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thendock_core::{
     AgentGrant, AuditEvent, CoreError, CoreResult, DeleteReport, ExclusionRule, PermissionScope,
+    Principal,
 };
 
 use crate::{server::AppState, UiService};
@@ -290,6 +291,181 @@ struct AuditParams {
     limit: Option<usize>,
 }
 
+pub const MAX_UI_BACKUP_ARCHIVE_BYTES: usize = 12 * 1024 * 1024;
+const MAX_UI_BACKUP_BODY_BYTES: usize = 17 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiExportRequest {
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub include_content: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl UiExportRequest {
+    pub fn validate(&self) -> CoreResult<()> {
+        if !matches!(
+            self.format.trim().to_ascii_lowercase().as_str(),
+            "markdown" | "md" | "json"
+        ) {
+            return Err(CoreError::InvalidInput(
+                "format must be markdown or json".to_owned(),
+            ));
+        }
+        if let Some(limit) = self.limit {
+            if limit == 0 || limit > 5_000 {
+                return Err(CoreError::InvalidInput(
+                    "limit must be between 1 and 5000".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiExportResponse {
+    pub format: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub content: String,
+    pub observation_count: usize,
+    pub visual_evidence_count: usize,
+    pub gap_count: usize,
+    pub excluded_filtered: usize,
+    pub redacted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiBackupCreateRequest {
+    pub passphrase: String,
+}
+
+impl UiBackupCreateRequest {
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.passphrase.len() < 8 {
+            return Err(CoreError::InvalidInput(
+                "passphrase must contain at least 8 characters".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiBackupCreateResponse {
+    pub schema_version: u32,
+    pub entry_count: usize,
+    pub archive_bytes: usize,
+    pub archive_sha256: String,
+    pub archive_base64: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiBackupVerifyRequest {
+    pub passphrase: String,
+    pub archive_base64: String,
+}
+
+impl UiBackupVerifyRequest {
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.passphrase.len() < 8 {
+            return Err(CoreError::InvalidInput(
+                "passphrase must contain at least 8 characters".to_owned(),
+            ));
+        }
+        if self.archive_base64.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "archive_base64 must not be empty".to_owned(),
+            ));
+        }
+        if self.archive_base64.len() > MAX_UI_BACKUP_BODY_BYTES {
+            return Err(CoreError::InvalidInput(
+                "backup archive exceeds maximum UI upload size".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiBackupVerifyResponse {
+    pub valid: bool,
+    pub schema_version: u32,
+    pub source_key_kind: String,
+    pub entry_count: usize,
+    pub total_entry_bytes: u64,
+    pub archive_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiBackupRestoreRequest {
+    pub passphrase: String,
+    pub archive_base64: String,
+    pub target_dir: String,
+    #[serde(default)]
+    pub overwrite_existing: bool,
+}
+
+impl UiBackupRestoreRequest {
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.passphrase.len() < 8 {
+            return Err(CoreError::InvalidInput(
+                "passphrase must contain at least 8 characters".to_owned(),
+            ));
+        }
+        if self.archive_base64.trim().is_empty()
+            || self.archive_base64.len() > MAX_UI_BACKUP_BODY_BYTES
+        {
+            return Err(CoreError::InvalidInput(
+                "backup archive payload is empty or exceeds maximum UI upload size".to_owned(),
+            ));
+        }
+        let target = self.target_dir.trim();
+        let bytes = target.as_bytes();
+        let is_windows_abs = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        let is_abs = is_windows_abs || std::path::Path::new(target).is_absolute();
+        if target.is_empty()
+            || target.len() > 512
+            || target.chars().any(char::is_control)
+            || target.starts_with("\\\\")
+            || target.starts_with("//")
+            || !is_abs
+            || target.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err(CoreError::InvalidInput(
+                "target_dir must be an absolute local directory without traversal".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiBackupRestoreResponse {
+    pub target_dir: String,
+    pub key_provider: String,
+    pub entry_count: usize,
+    pub observations: usize,
+    pub snapshots: usize,
+    pub visual_evidence: usize,
+    pub gaps: usize,
+    pub archive_sha256: String,
+}
+
 pub trait UiManagementProvider: Send + Sync {
     fn settings_snapshot(&self) -> CoreResult<UiSettingsSnapshot>;
     fn update_preferences(&self, prefs: UiUserPreferences) -> CoreResult<UiUserPreferences>;
@@ -316,6 +492,33 @@ pub trait UiManagementProvider: Send + Sync {
     fn update_ai_provider(&self, _update: UiAiProviderUpdate) -> CoreResult<UiAiProviderSetting> {
         Err(CoreError::Unavailable(
             "AI provider configuration is unavailable in this session".to_owned(),
+        ))
+    }
+    fn export_history(
+        &self,
+        _principal: &Principal,
+        _request: UiExportRequest,
+    ) -> CoreResult<UiExportResponse> {
+        Err(CoreError::Unavailable(
+            "redacted export is unavailable in this session".to_owned(),
+        ))
+    }
+    fn create_backup(&self, _request: UiBackupCreateRequest) -> CoreResult<UiBackupCreateResponse> {
+        Err(CoreError::Unavailable(
+            "encrypted backup is unavailable in this session".to_owned(),
+        ))
+    }
+    fn verify_backup(&self, _request: UiBackupVerifyRequest) -> CoreResult<UiBackupVerifyResponse> {
+        Err(CoreError::Unavailable(
+            "encrypted backup verification is unavailable in this session".to_owned(),
+        ))
+    }
+    fn restore_backup(
+        &self,
+        _request: UiBackupRestoreRequest,
+    ) -> CoreResult<UiBackupRestoreResponse> {
+        Err(CoreError::Unavailable(
+            "encrypted backup restore is unavailable in this session".to_owned(),
         ))
     }
 }
@@ -348,6 +551,10 @@ impl IntoResponse for ManagementApiError {
 }
 
 pub(crate) fn router() -> Router<AppState> {
+    let backup_upload = Router::new()
+        .route("/api/settings/backup/verify", post(verify_backup))
+        .route("/api/settings/backup/restore", post(restore_backup))
+        .layer(DefaultBodyLimit::max(MAX_UI_BACKUP_BODY_BYTES));
     Router::new()
         .route("/api/settings", get(settings_snapshot))
         .route("/api/settings/preferences", post(update_preferences))
@@ -357,7 +564,22 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/settings/displays", post(update_display_policy))
         .route("/api/settings/agent-sources", post(update_agent_source))
         .route("/api/settings/ai-provider", post(update_ai_provider))
+        .route("/api/settings/export", post(export_history))
+        .route("/api/settings/backup/create", post(create_backup))
         .route("/api/settings/audit", get(recent_audit))
+        .merge(backup_upload)
+}
+
+fn no_store_json<T: Serialize>(value: T) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(value),
+    )
+        .into_response()
 }
 
 fn require_manage_provider(
@@ -444,6 +666,50 @@ async fn update_ai_provider(
     let provider = require_manage_provider(&state.service)?;
     update.validate()?;
     Ok(Json(provider.update_ai_provider(update)?))
+}
+
+async fn export_history(
+    State(state): State<AppState>,
+    Json(request): Json<UiExportRequest>,
+) -> Result<Response, ManagementApiError> {
+    let provider = require_manage_provider(&state.service)?;
+    let grant = state.service.current_grant()?;
+    if !grant.allows(PermissionScope::SearchMetadata, state.service.now()) {
+        return Err(CoreError::PermissionDenied(
+            "search_metadata permission is required for export".to_owned(),
+        )
+        .into());
+    }
+    request.validate()?;
+    let principal = state.service.current_principal()?;
+    Ok(no_store_json(provider.export_history(&principal, request)?))
+}
+
+async fn create_backup(
+    State(state): State<AppState>,
+    Json(request): Json<UiBackupCreateRequest>,
+) -> Result<Response, ManagementApiError> {
+    let provider = require_manage_provider(&state.service)?;
+    request.validate()?;
+    Ok(no_store_json(provider.create_backup(request)?))
+}
+
+async fn verify_backup(
+    State(state): State<AppState>,
+    Json(request): Json<UiBackupVerifyRequest>,
+) -> Result<Response, ManagementApiError> {
+    let provider = require_manage_provider(&state.service)?;
+    request.validate()?;
+    Ok(no_store_json(provider.verify_backup(request)?))
+}
+
+async fn restore_backup(
+    State(state): State<AppState>,
+    Json(request): Json<UiBackupRestoreRequest>,
+) -> Result<Response, ManagementApiError> {
+    let provider = require_manage_provider(&state.service)?;
+    request.validate()?;
+    Ok(no_store_json(provider.restore_backup(request)?))
 }
 
 async fn recent_audit(
