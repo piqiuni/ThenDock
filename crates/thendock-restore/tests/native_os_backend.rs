@@ -37,6 +37,7 @@ impl InstallationProbe for FakeInstallation {
             AppKind::Zed => "C:/synthetic/zed.exe",
             AppKind::Obsidian => "C:/synthetic/Obsidian.exe",
             AppKind::Zotero => "C:/synthetic/zotero.exe",
+            AppKind::FileExplorer => "C:/Windows/explorer.exe",
         };
         Ok(InstallationInfo::installed(
             PathBuf::from(executable),

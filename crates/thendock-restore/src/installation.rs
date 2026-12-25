@@ -16,6 +16,7 @@ pub enum AppKind {
     Zed,
     Obsidian,
     Zotero,
+    FileExplorer,
 }
 
 impl AppKind {
@@ -29,6 +30,7 @@ impl AppKind {
             Self::Zed => "zed",
             Self::Obsidian => "obsidian",
             Self::Zotero => "zotero",
+            Self::FileExplorer => "file-explorer",
         }
     }
 
@@ -42,6 +44,7 @@ impl AppKind {
             Self::Zed => "Zed",
             Self::Obsidian => "Obsidian",
             Self::Zotero => "Zotero",
+            Self::FileExplorer => "Windows File Explorer",
         }
     }
 
@@ -55,6 +58,7 @@ impl AppKind {
             Self::Zed => "THENDOCK_ZED_PATH",
             Self::Obsidian => "THENDOCK_OBSIDIAN_PATH",
             Self::Zotero => "THENDOCK_ZOTERO_PATH",
+            Self::FileExplorer => "THENDOCK_EXPLORER_PATH",
         }
     }
 
@@ -73,6 +77,7 @@ impl AppKind {
             Self::Zed => &["zed.exe", "Zed.exe", "zed"],
             Self::Obsidian => &["Obsidian.exe", "obsidian.exe", "obsidian"],
             Self::Zotero => &["zotero.exe", "Zotero.exe", "zotero"],
+            Self::FileExplorer => &["explorer.exe"],
         }
     }
 }
@@ -218,6 +223,12 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
                 paths.push((root.join("Zotero/zotero.exe"), "common_path"));
                 paths.push((root.join("Programs/Zotero/zotero.exe"), "common_path"));
             }
+            AppKind::FileExplorer => {
+                if let Some(sys_root) = env::var_os("SystemRoot") {
+                    paths.push((PathBuf::from(sys_root).join("explorer.exe"), "system_root"));
+                }
+                paths.push((PathBuf::from(r"C:\Windows\explorer.exe"), "common_path"));
+            }
         }
     }
     paths
@@ -227,7 +238,7 @@ fn detect_version(app: AppKind, executable: &Path) -> Option<String> {
     match app {
         AppKind::VSCode | AppKind::VSCodeInsiders => vscode_package_version(executable),
         AppKind::Chrome | AppKind::Edge | AppKind::DoubaoBrowser => version_directory(executable),
-        AppKind::Zed | AppKind::Obsidian | AppKind::Zotero => None,
+        AppKind::Zed | AppKind::Obsidian | AppKind::Zotero | AppKind::FileExplorer => None,
     }
 }
 

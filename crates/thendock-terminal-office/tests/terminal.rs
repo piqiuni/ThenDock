@@ -11,8 +11,8 @@ use thendock_core::{
 use thendock_restore::RestoreEngine;
 use thendock_terminal_office::testing::{FakeAppProbe, FakeFileProbe, FakeProcessLauncher};
 use thendock_terminal_office::{
-    build_terminal_observation, execute_confirmed, LaunchRequest, PowerShellAdapter, TerminalApp,
-    TerminalObservationSpec, WindowsTerminalAdapter,
+    build_terminal_observation, execute_confirmed, LaunchRequest, PebrelAdapter, PowerShellAdapter,
+    TabbyAdapter, TerminalApp, TerminalObservationSpec, WindowsTerminalAdapter, WslAdapter,
 };
 
 struct Fixture {
@@ -467,5 +467,153 @@ fn restore_engine_confirms_terminal_targets_once_with_normalized_item_ids() {
         &windows_terminal,
         Arc::new(windows_terminal.windows_terminal()),
         windows_terminal_observation,
+    );
+}
+
+#[test]
+fn wsl_tabby_and_pebrel_launch_safely_validate_distro_and_block_remote_targets() {
+    // WSL with valid distro and POSIX path.
+    let wsl_fx = Fixture::new();
+    let wsl_exe = PathBuf::from(r"C:\Windows\System32\wsl.exe");
+    wsl_fx
+        .apps
+        .insert_installed("wsl", wsl_exe.clone(), Some("2.0"));
+    let mut wsl_obs = build_terminal_observation(TerminalObservationSpec::new(
+        "wsl-1",
+        "device-synthetic",
+        TerminalApp::Wsl,
+        PathBuf::from("/home/dev/project"),
+        ts(),
+    ))
+    .unwrap();
+    wsl_obs.restore.as_mut().unwrap().metadata = serde_json::json!({ "distro": "Ubuntu-24.04" });
+    let wsl = WslAdapter::new(
+        wsl_fx.launcher.clone(),
+        wsl_fx.files.clone(),
+        wsl_fx.apps.clone(),
+    );
+    let wsl_item = wsl.preview(&wsl_obs).unwrap();
+    assert_eq!(wsl_item.disposition, RestoreDisposition::Reopenable);
+    let res = execute_confirmed(
+        &plan(vec![wsl_item.clone()]),
+        &confirmation("plan-terminal", vec![wsl_item.id.clone()]),
+        &[Box::new(wsl)],
+    );
+    assert_eq!(res[0].status, RestoreStatus::Succeeded);
+    assert!(!res[0].verified);
+    let req = &wsl_fx.launcher.requests()[0];
+    assert_eq!(req.program, wsl_exe);
+    assert_eq!(
+        args(req),
+        vec!["-d", "Ubuntu-24.04", "--cd", "/home/dev/project"]
+    );
+
+    // Invalid WSL distro fails closed to Unavailable.
+    let mut bad_wsl_obs = wsl_obs.clone();
+    bad_wsl_obs.id = "wsl-bad-distro".into();
+    bad_wsl_obs.restore.as_mut().unwrap().metadata = serde_json::json!({ "distro": "--exec=calc" });
+    let wsl_check = WslAdapter::new(
+        wsl_fx.launcher.clone(),
+        wsl_fx.files.clone(),
+        wsl_fx.apps.clone(),
+    );
+    assert_eq!(
+        wsl_check.preview(&bad_wsl_obs).unwrap().disposition,
+        RestoreDisposition::Unavailable
+    );
+
+    // Tabby open <dir> and remote target ViewOnly.
+    let tabby_fx = Fixture::new();
+    let tabby_cwd = workspace_dir("tabby-proj");
+    let tabby_exe = PathBuf::from(r"C:\Fake\Tabby\Tabby.exe");
+    tabby_fx.files.insert_dir(tabby_cwd.clone(), None);
+    tabby_fx
+        .apps
+        .insert_installed("tabby", tabby_exe.clone(), Some("1.0"));
+    let tabby_obs = build_terminal_observation(TerminalObservationSpec::new(
+        "tabby-1",
+        "device-synthetic",
+        TerminalApp::Tabby,
+        tabby_cwd.clone(),
+        ts(),
+    ))
+    .unwrap();
+    let tabby = TabbyAdapter::new(
+        tabby_fx.launcher.clone(),
+        tabby_fx.files.clone(),
+        tabby_fx.apps.clone(),
+    );
+    let tabby_item = tabby.preview(&tabby_obs).unwrap();
+    assert_eq!(tabby_item.disposition, RestoreDisposition::Reopenable);
+    let tabby_res = execute_confirmed(
+        &plan(vec![tabby_item.clone()]),
+        &confirmation("plan-terminal", vec![tabby_item.id.clone()]),
+        &[Box::new(tabby)],
+    );
+    assert_eq!(tabby_res[0].status, RestoreStatus::Succeeded);
+    assert_eq!(
+        args(&tabby_fx.launcher.requests()[0]),
+        vec!["open".to_owned(), tabby_cwd.to_string_lossy().into_owned()]
+    );
+
+    let tabby_remote = build_terminal_observation(
+        TerminalObservationSpec::new(
+            "tabby-remote",
+            "device-synthetic",
+            TerminalApp::Tabby,
+            tabby_cwd.clone(),
+            ts(),
+        )
+        .with_remote_target("ssh://dev@example.test:22/srv"),
+    )
+    .unwrap();
+    let tabby_remote_adapter = TabbyAdapter::new(
+        tabby_fx.launcher.clone(),
+        tabby_fx.files.clone(),
+        tabby_fx.apps.clone(),
+    );
+    assert_eq!(
+        tabby_remote_adapter
+            .preview(&tabby_remote)
+            .unwrap()
+            .disposition,
+        RestoreDisposition::ViewOnly
+    );
+
+    // Pebrel --cwd <dir> and remote target ViewOnly.
+    let pebrel_fx = Fixture::new();
+    let pebrel_cwd = workspace_dir("pebrel-proj");
+    let pebrel_exe = PathBuf::from(r"C:\Fake\Pebrel\pebrel.exe");
+    pebrel_fx.files.insert_dir(pebrel_cwd.clone(), None);
+    pebrel_fx
+        .apps
+        .insert_installed("pebrel", pebrel_exe.clone(), Some("0.9"));
+    let pebrel_obs = build_terminal_observation(TerminalObservationSpec::new(
+        "pebrel-1",
+        "device-synthetic",
+        TerminalApp::Pebrel,
+        pebrel_cwd.clone(),
+        ts(),
+    ))
+    .unwrap();
+    let pebrel = PebrelAdapter::new(
+        pebrel_fx.launcher.clone(),
+        pebrel_fx.files.clone(),
+        pebrel_fx.apps.clone(),
+    );
+    let pebrel_item = pebrel.preview(&pebrel_obs).unwrap();
+    assert_eq!(pebrel_item.disposition, RestoreDisposition::Reopenable);
+    let pebrel_res = execute_confirmed(
+        &plan(vec![pebrel_item.clone()]),
+        &confirmation("plan-terminal", vec![pebrel_item.id.clone()]),
+        &[Box::new(pebrel)],
+    );
+    assert_eq!(pebrel_res[0].status, RestoreStatus::Succeeded);
+    assert_eq!(
+        args(&pebrel_fx.launcher.requests()[0]),
+        vec![
+            "--cwd".to_owned(),
+            pebrel_cwd.to_string_lossy().into_owned()
+        ]
     );
 }

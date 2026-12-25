@@ -18,6 +18,9 @@ use crate::system_probe::SystemFileProbe;
 pub enum TerminalApp {
     PowerShell,
     WindowsTerminal,
+    Wsl,
+    Tabby,
+    Pebrel,
 }
 
 impl TerminalApp {
@@ -25,6 +28,9 @@ impl TerminalApp {
         match self {
             Self::PowerShell => "powershell",
             Self::WindowsTerminal => "windows-terminal",
+            Self::Wsl => "wsl",
+            Self::Tabby => "tabby",
+            Self::Pebrel => "pebrel",
         }
     }
 
@@ -32,6 +38,9 @@ impl TerminalApp {
         match self {
             Self::PowerShell => "PowerShell",
             Self::WindowsTerminal => "Windows Terminal",
+            Self::Wsl => "WSL",
+            Self::Tabby => "Tabby",
+            Self::Pebrel => "Pebrel",
         }
     }
 
@@ -42,6 +51,9 @@ impl TerminalApp {
             }
             "windows-terminal" | "windows_terminal" | "windowsterminal" | "windows terminal"
             | "wt" | "wt.exe" => Some(Self::WindowsTerminal),
+            "wsl" | "wsl.exe" | "wslhost" | "wslhost.exe" => Some(Self::Wsl),
+            "tabby" | "tabby.exe" => Some(Self::Tabby),
+            "pebrel" | "pebrel.exe" => Some(Self::Pebrel),
             _ => None,
         }
     }
@@ -52,6 +64,7 @@ struct PreparedTerminalAction {
     observation_id: String,
     executable: PathBuf,
     cwd: PathBuf,
+    distro: Option<String>,
 }
 
 struct TerminalAdapter {
@@ -94,10 +107,13 @@ impl TerminalAdapter {
                 "A matching confirmed local preview is required; no process was launched.",
             ));
         };
-        let cwd_ready = matches!(
-            self.files.metadata(&action.cwd),
-            Ok(metadata) if metadata.exists && metadata.is_dir
-        );
+        let is_safe_wsl_posix =
+            self.app == TerminalApp::Wsl && is_safe_wsl_posix_path(&action.cwd.to_string_lossy());
+        let cwd_ready = is_safe_wsl_posix
+            || matches!(
+                self.files.metadata(&action.cwd),
+                Ok(metadata) if metadata.exists && metadata.is_dir
+            );
         if !cwd_ready {
             let result = skipped_result(
                 &item.id,
@@ -113,6 +129,19 @@ impl TerminalAdapter {
                 .arg(action.cwd),
             TerminalApp::WindowsTerminal => LaunchRequest::new(action.executable)
                 .arg("-d")
+                .arg(action.cwd),
+            TerminalApp::Wsl => {
+                let mut req = LaunchRequest::new(action.executable);
+                if let Some(distro) = action.distro {
+                    req = req.arg("-d").arg(distro);
+                }
+                req.arg("--cd").arg(action.cwd)
+            }
+            TerminalApp::Tabby => LaunchRequest::new(action.executable)
+                .arg("open")
+                .arg(action.cwd),
+            TerminalApp::Pebrel => LaunchRequest::new(action.executable)
+                .arg("--cwd")
                 .arg(action.cwd),
         };
         let result = match self.launcher.launch(&request) {
@@ -452,6 +481,172 @@ impl RestoreAdapter for WindowsTerminalAdapter {
     }
 }
 
+pub struct WslAdapter {
+    inner: TerminalAdapter,
+}
+
+impl WslAdapter {
+    pub fn system() -> Self {
+        Self::new(
+            Arc::new(SystemProcessLauncher),
+            Arc::new(SystemFileProbe),
+            Arc::new(SystemAppProbe),
+        )
+    }
+
+    pub fn new(
+        launcher: Arc<dyn ProcessLauncher>,
+        files: Arc<dyn FileProbe>,
+        apps: Arc<dyn AppProbe>,
+    ) -> Self {
+        Self {
+            inner: TerminalAdapter::new(TerminalApp::Wsl, launcher, files, apps),
+        }
+    }
+}
+
+impl RestoreAdapter for WslAdapter {
+    fn adapter_id(&self) -> &str {
+        self.inner.app.adapter_id()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn can_handle(&self, observation: &Observation) -> bool {
+        self.inner.can_handle(observation)
+    }
+
+    fn preview(&self, observation: &Observation) -> CoreResult<RestorePlanItem> {
+        self.inner.preview(observation)
+    }
+
+    fn execute(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
+        self.inner.execute(item)
+    }
+
+    fn verify(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
+        self.inner.verify(item)
+    }
+}
+
+pub struct TabbyAdapter {
+    inner: TerminalAdapter,
+}
+
+impl TabbyAdapter {
+    pub fn system() -> Self {
+        Self::new(
+            Arc::new(SystemProcessLauncher),
+            Arc::new(SystemFileProbe),
+            Arc::new(SystemAppProbe),
+        )
+    }
+
+    pub fn new(
+        launcher: Arc<dyn ProcessLauncher>,
+        files: Arc<dyn FileProbe>,
+        apps: Arc<dyn AppProbe>,
+    ) -> Self {
+        Self {
+            inner: TerminalAdapter::new(TerminalApp::Tabby, launcher, files, apps),
+        }
+    }
+}
+
+impl RestoreAdapter for TabbyAdapter {
+    fn adapter_id(&self) -> &str {
+        self.inner.app.adapter_id()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn can_handle(&self, observation: &Observation) -> bool {
+        self.inner.can_handle(observation)
+    }
+
+    fn preview(&self, observation: &Observation) -> CoreResult<RestorePlanItem> {
+        self.inner.preview(observation)
+    }
+
+    fn execute(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
+        self.inner.execute(item)
+    }
+
+    fn verify(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
+        self.inner.verify(item)
+    }
+}
+
+pub struct PebrelAdapter {
+    inner: TerminalAdapter,
+}
+
+impl PebrelAdapter {
+    pub fn system() -> Self {
+        Self::new(
+            Arc::new(SystemProcessLauncher),
+            Arc::new(SystemFileProbe),
+            Arc::new(SystemAppProbe),
+        )
+    }
+
+    pub fn new(
+        launcher: Arc<dyn ProcessLauncher>,
+        files: Arc<dyn FileProbe>,
+        apps: Arc<dyn AppProbe>,
+    ) -> Self {
+        Self {
+            inner: TerminalAdapter::new(TerminalApp::Pebrel, launcher, files, apps),
+        }
+    }
+}
+
+impl RestoreAdapter for PebrelAdapter {
+    fn adapter_id(&self) -> &str {
+        self.inner.app.adapter_id()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn can_handle(&self, observation: &Observation) -> bool {
+        self.inner.can_handle(observation)
+    }
+
+    fn preview(&self, observation: &Observation) -> CoreResult<RestorePlanItem> {
+        self.inner.preview(observation)
+    }
+
+    fn execute(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
+        self.inner.execute(item)
+    }
+
+    fn verify(&self, item: &RestorePlanItem) -> CoreResult<RestoreItemResult> {
+        self.inner.verify(item)
+    }
+}
+
+fn is_valid_wsl_distro(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_wsl_posix_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        && raw.len() <= 512
+        && !raw.chars().any(char::is_control)
+        && !raw.split('/').any(|segment| segment == "..")
+}
+
 fn json_string(value: &Value, keys: &[&str]) -> Option<String> {
     let object = value.as_object()?;
     for key in keys {
@@ -506,12 +701,37 @@ impl TerminalAdapter {
                 "The recorded working directory contains invalid control characters.",
             ));
         }
-        let (cwd_available, cwd_state) = match self.files.metadata(Path::new(&cwd)) {
-            Ok(metadata) if metadata.exists && metadata.is_dir => (true, "available"),
-            Ok(metadata) if !metadata.exists => (false, "missing"),
-            Ok(_) => (false, "not a directory"),
-            Err(_) => (false, "could not be verified"),
+        let distro = if self.app == TerminalApp::Wsl {
+            match json_string(&restore.metadata, &["distro", "distribution"])
+                .or_else(|| json_string(&observation.payload, &["distro", "distribution"]))
+            {
+                Some(raw) if is_valid_wsl_distro(raw.trim()) => Some(raw.trim().to_owned()),
+                Some(_) => {
+                    self.remove_prepared(&item_id);
+                    return Ok(unavailable_item(
+                        item_id,
+                        observation,
+                        self.app,
+                        title,
+                        "The recorded WSL distribution name failed validation.",
+                    ));
+                }
+                None => None,
+            }
+        } else {
+            None
         };
+        let (cwd_available, cwd_state) =
+            if self.app == TerminalApp::Wsl && is_safe_wsl_posix_path(&cwd) {
+                (true, "available (wsl path)")
+            } else {
+                match self.files.metadata(Path::new(&cwd)) {
+                    Ok(metadata) if metadata.exists && metadata.is_dir => (true, "available"),
+                    Ok(metadata) if !metadata.exists => (false, "missing"),
+                    Ok(_) => (false, "not a directory"),
+                    Err(_) => (false, "could not be verified"),
+                }
+            };
         let app_id = self.app.adapter_id();
         let app_probe = self.apps.probe(app_id);
         let (app_available, app_state, executable) = match &app_probe {
@@ -607,6 +827,7 @@ impl TerminalAdapter {
                 observation_id: observation.id.clone(),
                 executable: executable.expect("available app has executable"),
                 cwd: PathBuf::from(&cwd),
+                distro,
             },
         );
         Ok(RestorePlanItem {
