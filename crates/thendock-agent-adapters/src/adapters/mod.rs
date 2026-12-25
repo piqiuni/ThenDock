@@ -1,5 +1,6 @@
 mod antigravity;
 mod chatgpt_web;
+mod cherry_studio;
 mod claude_code;
 mod codex;
 mod cursor;
@@ -13,6 +14,7 @@ use crate::AdapterWarningCode;
 
 pub use antigravity::AntigravityAdapter;
 pub use chatgpt_web::ChatGptWebAdapter;
+pub use cherry_studio::CherryStudioAdapter;
 pub use claude_code::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 pub use cursor::CursorAdapter;
@@ -24,6 +26,7 @@ pub const CURSOR_STORAGE_ENV: &str = "THENDOCK_CURSOR_STORAGE_PATH";
 pub const AGENT_EXPORT_ENV: &str = "THENDOCK_CHATGPT_EXPORT_PATH";
 pub const ANTIGRAVITY_DIR_ENV: &str = "THENDOCK_ANTIGRAVITY_DIR";
 pub const OPENCODE_DIR_ENV: &str = "THENDOCK_OPENCODE_DIR";
+pub const CHERRY_STUDIO_DIR_ENV: &str = "THENDOCK_CHERRY_STUDIO_DIR";
 
 const MAX_HISTORY_FILE_BYTES: u64 = 32 * 1024 * 1024;
 

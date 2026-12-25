@@ -200,7 +200,10 @@ impl SupportedAgentSessionOpener {
             AgentSource::Codex => self.codex = program,
             AgentSource::ClaudeCode => self.claude_code = program,
             AgentSource::OpenCode => self.opencode = program,
-            AgentSource::Cursor | AgentSource::ChatGptWeb | AgentSource::Antigravity => {}
+            AgentSource::Cursor
+            | AgentSource::ChatGptWeb
+            | AgentSource::Antigravity
+            | AgentSource::CherryStudio => {}
         }
         self
     }
@@ -210,7 +213,10 @@ impl SupportedAgentSessionOpener {
             AgentSource::Codex => self.codex.as_deref(),
             AgentSource::ClaudeCode => self.claude_code.as_deref(),
             AgentSource::OpenCode => self.opencode.as_deref(),
-            AgentSource::Cursor | AgentSource::ChatGptWeb | AgentSource::Antigravity => None,
+            AgentSource::Cursor
+            | AgentSource::ChatGptWeb
+            | AgentSource::Antigravity
+            | AgentSource::CherryStudio => None,
         }
     }
 
@@ -223,9 +229,10 @@ impl SupportedAgentSessionOpener {
             AgentSource::Codex => vec!["resume".to_owned(), session_id.to_owned()],
             AgentSource::ClaudeCode => vec!["--resume".to_owned(), session_id.to_owned()],
             AgentSource::OpenCode => vec!["--session".to_owned(), session_id.to_owned()],
-            AgentSource::Cursor | AgentSource::ChatGptWeb | AgentSource::Antigravity => {
-                return None
-            }
+            AgentSource::Cursor
+            | AgentSource::ChatGptWeb
+            | AgentSource::Antigravity
+            | AgentSource::CherryStudio => return None,
         };
         Some(AgentSessionLaunchCommand::new(program.to_path_buf(), args))
     }
@@ -419,6 +426,7 @@ mod tests {
             AgentSource::Cursor,
             AgentSource::ChatGptWeb,
             AgentSource::Antigravity,
+            AgentSource::CherryStudio,
         ] {
             assert!(!opener.supports(source, &session(source, "view-only-id", Some("synthetic"))));
             assert_eq!(

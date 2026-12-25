@@ -138,9 +138,10 @@ impl UiDisplayPolicyUpdate {
     }
 }
 
-pub const KNOWN_AGENT_SOURCES: [&str; 6] = [
+pub const KNOWN_AGENT_SOURCES: [&str; 7] = [
     "antigravity",
     "chatgpt_web",
+    "cherry_studio",
     "claude_code",
     "codex",
     "cursor",

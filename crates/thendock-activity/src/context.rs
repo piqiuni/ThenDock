@@ -68,6 +68,18 @@ pub fn extract_live_restore_target(
         "explorer" => extract_explorer_target(cmdline_args, browser_url, &path_exists),
         "obsidian" => extract_obsidian_target(title, cmdline_args, &path_exists),
         "zotero" => extract_zotero_target(title, cmdline_args, &path_exists),
+        "blender"
+        | "fusion360"
+        | "fusion"
+        | "autodesk fusion"
+        | "bambu-studio"
+        | "bambu_studio"
+        | "bambustudio"
+        | "lightroom"
+        | "lightroomcc"
+        | "adobe lightroom"
+        | "adobe lightroom classic"
+        | "texworks" => extract_creative_project_target(&app_key, cmdline_args, &path_exists),
         _ => None,
     }
 }
@@ -1119,6 +1131,73 @@ fn extract_zotero_target(
     None
 }
 
+fn extract_creative_project_target(
+    app_key: &str,
+    cmdline_args: &[String],
+    path_exists: &impl Fn(&Path) -> bool,
+) -> Option<RestoreTarget> {
+    let (canonical_app, allowed_exts): (&str, &[&str]) = match app_key {
+        "blender" => ("blender", &["blend"]),
+        "fusion360" | "fusion" | "autodesk fusion" => (
+            "autodesk-fusion",
+            &["f3d", "f3z", "step", "stp", "iges", "igs"],
+        ),
+        "bambu-studio" | "bambu_studio" | "bambustudio" => {
+            ("bambu-studio", &["3mf", "stl", "step", "stp", "obj"])
+        }
+        "lightroom" | "lightroomcc" | "adobe lightroom" | "adobe lightroom classic" => (
+            "lightroom",
+            &["lrcat", "dng", "cr2", "cr3", "nef", "arw", "raf"],
+        ),
+        "texworks" => ("texworks", &["tex", "bib", "cls", "sty"]),
+        _ => return None,
+    };
+    let mut candidates = Vec::<(PathBuf, String)>::new();
+    for arg in cmdline_args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 512
+            || trimmed.starts_with('-')
+            || trimmed.starts_with('/')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.starts_with("\\\\")
+            || trimmed.starts_with("//")
+            || trimmed.contains("://")
+            || !looks_absolute_path(trimmed)
+            || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if allowed_exts.contains(&ext.as_str()) && path_exists(path) {
+            candidates.push((path.to_path_buf(), ext));
+        }
+    }
+    if candidates.len() != 1 {
+        return None;
+    }
+    let (file_path, ext) = candidates.remove(0);
+    let mut metadata = Map::new();
+    metadata.insert("extension".to_owned(), Value::String(ext));
+    Some(RestoreTarget {
+        kind: "creative_project".to_owned(),
+        value: file_path.to_string_lossy().into_owned(),
+        app: Some(canonical_app.to_owned()),
+        workspace_root: file_path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned()),
+        metadata: Value::Object(metadata),
+        ..RestoreTarget::default()
+    })
+}
+
 fn looks_absolute_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     (bytes.len() >= 3
@@ -1219,6 +1298,18 @@ impl ForegroundContextEnricher {
                 | "explorer"
                 | "obsidian"
                 | "zotero"
+                | "blender"
+                | "fusion360"
+                | "fusion"
+                | "autodesk fusion"
+                | "bambu-studio"
+                | "bambu_studio"
+                | "bambustudio"
+                | "lightroom"
+                | "lightroomcc"
+                | "adobe lightroom"
+                | "adobe lightroom classic"
+                | "texworks"
         );
         let computed = if !is_supported {
             EnrichedForegroundContext::default()
@@ -1937,6 +2028,67 @@ mod tests {
             "explorer",
             Some("Program Manager"),
             &args(&["explorer.exe"]),
+            None,
+            |_| true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn creative_apps_extract_whitelisted_local_files_and_reject_unsafe_inputs() {
+        for (app, path, expected_app, expected_ext) in [
+            ("blender", r"C:\art\scene.blend", "blender", "blend"),
+            ("fusion360", r"C:\cad\arm.f3d", "autodesk-fusion", "f3d"),
+            ("bambu-studio", r"C:\print\box.3mf", "bambu-studio", "3mf"),
+            ("lightroom", r"C:\photo\main.lrcat", "lightroom", "lrcat"),
+            ("texworks", r"C:\docs\paper.tex", "texworks", "tex"),
+        ] {
+            let target = extract_live_restore_target(
+                app,
+                Some("Project"),
+                &args(&["app.exe", path]),
+                None,
+                |p| p == Path::new(path),
+            )
+            .unwrap_or_else(|| panic!("expected target for {app}"));
+            assert_eq!(target.kind, "creative_project");
+            assert_eq!(target.app.as_deref(), Some(expected_app));
+            assert_eq!(target.value, path);
+            assert_eq!(
+                target.metadata.get("extension").and_then(|v| v.as_str()),
+                Some(expected_ext)
+            );
+        }
+
+        // Reject UNC, traversal, executable extensions, and multi-file ambiguity.
+        assert!(extract_live_restore_target(
+            "blender",
+            Some("UNC"),
+            &args(&["blender.exe", r"\\server\share\scene.blend"]),
+            None,
+            |_| true,
+        )
+        .is_none());
+        assert!(extract_live_restore_target(
+            "blender",
+            Some("Traversal"),
+            &args(&["blender.exe", r"C:\art\..\scene.blend"]),
+            None,
+            |_| true,
+        )
+        .is_none());
+        assert!(extract_live_restore_target(
+            "texworks",
+            Some("Script"),
+            &args(&["texworks.exe", r"C:\docs\evil.ps1"]),
+            None,
+            |_| true,
+        )
+        .is_none());
+        assert!(extract_live_restore_target(
+            "blender",
+            Some("Two"),
+            &args(&["blender.exe", r"C:\art\a.blend", r"C:\art\b.blend"]),
             None,
             |_| true,
         )

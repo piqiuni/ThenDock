@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use thendock_agent_adapters::{
     AgentSessionOpener, AgentSessionRestoreAdapter, AgentSource, AgentSourceRegistry,
-    AntigravityAdapter, ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter,
-    OpenCodeAdapter, SessionOpenGate, SupportedAgentSessionOpener, AGENT_EXPORT_ENV,
-    ANTIGRAVITY_DIR_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV,
-    OPENCODE_DIR_ENV,
+    AntigravityAdapter, ChatGptWebAdapter, CherryStudioAdapter, ClaudeCodeAdapter, CodexAdapter,
+    CursorAdapter, OpenCodeAdapter, SessionOpenGate, SupportedAgentSessionOpener, AGENT_EXPORT_ENV,
+    ANTIGRAVITY_DIR_ENV, CHERRY_STUDIO_DIR_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV,
+    CURSOR_STORAGE_ENV, OPENCODE_DIR_ENV,
 };
 use thendock_core::{
     AgentGrant, CoreError, CoreResult, Observation, RestoreConfirmation, RestoreItemResult,
@@ -17,8 +17,8 @@ use thendock_core::{
 use thendock_mcp::{RestoreBackend, ServiceError, ServiceResult};
 use thendock_resource::{ModuleStateSource, ResourceModule};
 use thendock_restore::{
-    BrowserAdapter, DisplayTopology, FileExplorerAdapter, ObsidianAdapter, RestoreEngine,
-    VSCodeAdapter, ZedAdapter, ZoteroAdapter,
+    BrowserAdapter, CreativeProjectAdapter, DisplayTopology, FileExplorerAdapter, ObsidianAdapter,
+    RestoreEngine, VSCodeAdapter, ZedAdapter, ZoteroAdapter,
 };
 use thendock_terminal_office::{
     ExcelAdapter, OfficeSuiteSelection, PebrelAdapter, PowerPointAdapter, PowerShellAdapter,
@@ -221,6 +221,10 @@ impl AdapterAssembly {
                     Some(path) => registry.register(OpenCodeAdapter::new(path)),
                     None => registry.register(OpenCodeAdapter::unconfigured()),
                 },
+                AgentSource::CherryStudio => match active_path {
+                    Some(path) => registry.register(CherryStudioAdapter::new(path)),
+                    None => registry.register(CherryStudioAdapter::unconfigured()),
+                },
             }
             registry.set_enabled(source, enabled)?;
         }
@@ -262,6 +266,7 @@ fn assemble_with_agent_opener_and_modules(
         AgentSourceRegistry::new()
             .with_adapter(AntigravityAdapter::from_env())
             .with_adapter(ChatGptWebAdapter::from_env())
+            .with_adapter(CherryStudioAdapter::from_env())
             .with_adapter(ClaudeCodeAdapter::from_env())
             .with_adapter(CursorAdapter::from_env())
             .with_adapter(CodexAdapter::from_env())
@@ -317,6 +322,7 @@ fn assemble_with_agent_components_and_modules(
         Arc::new(TabbyAdapter::system()),
         Arc::new(PebrelAdapter::system()),
         Arc::new(FileExplorerAdapter::system()),
+        Arc::new(CreativeProjectAdapter::system()),
         Arc::new(WordAdapter::system_with_suite_preference(
             suite_provider.clone(),
         )),
@@ -352,6 +358,7 @@ fn assemble_with_agent_components_and_modules(
     let env_agent_configuration: BTreeMap<String, bool> = [
         ("antigravity", ANTIGRAVITY_DIR_ENV),
         ("chatgpt_web", AGENT_EXPORT_ENV),
+        ("cherry_studio", CHERRY_STUDIO_DIR_ENV),
         ("claude_code", CLAUDE_PROJECTS_ENV),
         ("cursor", CURSOR_STORAGE_ENV),
         ("codex", CODEX_SESSIONS_ENV),

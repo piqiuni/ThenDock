@@ -38,6 +38,11 @@ impl InstallationProbe for FakeInstallation {
             AppKind::Obsidian => "C:/synthetic/Obsidian.exe",
             AppKind::Zotero => "C:/synthetic/zotero.exe",
             AppKind::FileExplorer => "C:/Windows/explorer.exe",
+            AppKind::Blender => "C:/synthetic/blender.exe",
+            AppKind::AutodeskFusion => "C:/synthetic/Fusion360.exe",
+            AppKind::BambuStudio => "C:/synthetic/bambu-studio.exe",
+            AppKind::Lightroom => "C:/synthetic/Lightroom.exe",
+            AppKind::TeXworks => "C:/synthetic/texworks.exe",
         };
         Ok(InstallationInfo::installed(
             PathBuf::from(executable),

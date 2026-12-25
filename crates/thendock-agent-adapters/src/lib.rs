@@ -12,9 +12,10 @@ mod restore;
 mod status;
 
 pub use adapters::{
-    AntigravityAdapter, ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter,
-    LocalAdapterConfig, OpenCodeAdapter, AGENT_EXPORT_ENV, ANTIGRAVITY_DIR_ENV,
-    CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV, OPENCODE_DIR_ENV,
+    AntigravityAdapter, ChatGptWebAdapter, CherryStudioAdapter, ClaudeCodeAdapter, CodexAdapter,
+    CursorAdapter, LocalAdapterConfig, OpenCodeAdapter, AGENT_EXPORT_ENV, ANTIGRAVITY_DIR_ENV,
+    CHERRY_STUDIO_DIR_ENV, CLAUDE_PROJECTS_ENV, CODEX_SESSIONS_ENV, CURSOR_STORAGE_ENV,
+    OPENCODE_DIR_ENV,
 };
 pub use model::{
     AgentMessage, AgentMessageRole, AgentSession, AgentSource, EvidenceOrigin, FileOperation,
