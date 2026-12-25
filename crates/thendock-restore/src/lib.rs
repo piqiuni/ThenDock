@@ -6,11 +6,13 @@ mod engine;
 mod installation;
 mod launcher;
 mod native;
+mod obsidian;
 mod version;
 mod vscode;
 #[cfg(windows)]
 mod windows_native;
 mod zed;
+mod zotero;
 
 pub use browser::{
     BrowserAdapter, BrowserKind, BrowserOsBackend, BrowserOsSnapshot, BrowserOsTab,
@@ -27,6 +29,7 @@ pub use engine::{
 };
 pub use installation::{AppKind, InstallationInfo, InstallationProbe, SystemInstallationProbe};
 pub use launcher::{CommandSpec, LaunchOutcome, ProcessLauncher, SystemProcessLauncher};
+pub use obsidian::{build_obsidian_open_uri, validate_obsidian_uri, ObsidianAdapter};
 pub use version::{
     assess_versioned_file, compare_version_evidence, evidence_content_hash, evidence_git_head,
     file_metadata_evidence, probe_directory, FileKind, FileMetadata, FileProbe, FileProbeResult,
@@ -41,3 +44,4 @@ pub use vscode::{
 #[cfg(windows)]
 pub use windows_native::WindowsNativeOsBackend;
 pub use zed::ZedAdapter;
+pub use zotero::{build_zotero_uri, validate_zotero_uri, ZoteroAdapter};

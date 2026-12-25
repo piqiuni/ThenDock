@@ -3623,6 +3623,14 @@ mod tests {
             adapters.iter().any(|id| id == "doubao-browser"),
             "missing doubao-browser adapter: {adapters:?}"
         );
+        assert!(
+            adapters.iter().any(|id| id == "obsidian"),
+            "missing obsidian adapter: {adapters:?}"
+        );
+        assert!(
+            adapters.iter().any(|id| id == "zotero"),
+            "missing zotero adapter: {adapters:?}"
+        );
     }
 
     #[test]
