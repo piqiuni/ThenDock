@@ -10,10 +10,10 @@ use tempfile::tempdir;
 use thendock_agent_adapters::{
     session_observation, AdapterWarningCode, AgentSearchQuery, AgentSource, AgentSourceAdapter,
     AgentSourceRegistry, AntigravityAdapter, AuthorizationState, AvailabilityState,
-    ChatGptWebAdapter, ClaudeCodeAdapter, CodexAdapter, ConfirmedSessionOpen, CursorAdapter,
-    DeleteConfirmation, EvidenceOrigin, FileOperation, FileReference, OpenCodeAdapter,
-    SessionEntryState, SessionOpenGate, SessionOpenRequest, SessionOpenResult, SourceAccessState,
-    TaskStatus, ToolStatus,
+    ChatGptWebAdapter, CherryStudioAdapter, ClaudeCodeAdapter, CodexAdapter, ConfirmedSessionOpen,
+    CursorAdapter, DeleteConfirmation, EvidenceOrigin, FileOperation, FileReference,
+    OpenCodeAdapter, SessionEntryState, SessionOpenGate, SessionOpenRequest, SessionOpenResult,
+    SourceAccessState, TaskStatus, ToolStatus,
 };
 use thendock_core::{AgentGrant, CapabilitySupport, PermissionScope};
 
@@ -848,4 +848,89 @@ fn opencode_adapter_parses_json_and_jsonl_and_respects_disable_revoke() {
     assert_eq!(registry.all_sessions().len(), 2);
     registry.revoke_source(AgentSource::OpenCode).unwrap();
     assert!(registry.all_sessions().is_empty());
+}
+
+#[test]
+fn cherry_studio_adapter_is_read_only_ignores_provider_secrets_and_requires_authorization() {
+    let unconfigured = CherryStudioAdapter::unconfigured();
+    assert_eq!(
+        unconfigured.describe().authorization,
+        AuthorizationState::NotConfigured
+    );
+    assert!(unconfigured.load().sessions.is_empty());
+
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("backup.json"),
+        serde_json::json!({
+            "providers": [
+                { "id": "openai", "apiKey": "sk-synthetic-secret-never-import" }
+            ],
+            "indexedDB": {
+                "topics": [
+                    {
+                        "id": "topic-1",
+                        "name": "Architecture Review",
+                        "createdAt": 1766570400000_i64,
+                        "updatedAt": 1766570460000_i64,
+                        "messages": [
+                            { "id": "m-1", "role": "user", "createdAt": 1766570401000_i64, "blockIds": ["b-1", "b-img"] },
+                            { "id": "m-2", "role": "assistant", "createdAt": 1766570402000_i64 }
+                        ]
+                    }
+                ],
+                "message_blocks": [
+                    { "id": "b-1", "messageId": "m-1", "type": "main_text", "content": "Review storage encryption." },
+                    { "id": "b-img", "messageId": "m-1", "type": "image", "content": "data:image/png;base64,AAAA" },
+                    { "id": "b-2", "messageId": "m-2", "type": "main_text", "content": "Looks solid." }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("topic-2.jsonl"),
+        [
+            r#"{"type":"topic_meta","topic_id":"topic-2","title":"Followup","api_key":"sk-synthetic-secret-never-import","created_at":"2026-12-24T10:10:00Z"}"#,
+            r#"{"type":"message","role":"user","content":"Check tests","timestamp":"2026-12-24T10:10:05Z"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let unauthorized = CherryStudioAdapter::new(dir.path()).with_authorization(false);
+    assert_eq!(
+        unauthorized.describe().authorization,
+        AuthorizationState::NotAuthorized
+    );
+    assert!(unauthorized.load().sessions.is_empty());
+
+    let adapter = CherryStudioAdapter::new(dir.path());
+    let loaded = adapter.load();
+    assert_eq!(loaded.status.session_entry, SessionEntryState::ViewOnly);
+    assert_eq!(loaded.status.availability, AvailabilityState::Available);
+    assert_eq!(loaded.sessions.len(), 2);
+
+    let t1 = loaded.sessions.iter().find(|s| s.id == "topic-1").unwrap();
+    assert_eq!(t1.source, AgentSource::CherryStudio);
+    assert_eq!(t1.title.as_deref(), Some("Architecture Review"));
+    assert_eq!(t1.messages.len(), 2);
+    assert!(!t1.messages[0].text.contains("base64"));
+
+    // Verify secrets never appear in serialized sessions or core observations.
+    let serialized_sessions = serde_json::to_string(&loaded.sessions).unwrap();
+    assert!(!serialized_sessions.contains("sk-synthetic-secret-never-import"));
+    let obs = session_observation(t1, &loaded.status, "dev-syn", ts(2026, 12, 24, 10, 20))
+        .expect("core observation");
+    let serialized_obs = serde_json::to_string(&obs).unwrap();
+    assert!(!serialized_obs.contains("sk-synthetic-secret-never-import"));
+    assert!(!serialized_obs.contains("Review storage encryption"));
+
+    // ViewOnly source cannot be opened or replayed through SessionOpenGate.
+    let opener = Arc::new(FakeOpener::supported());
+    let gate = SessionOpenGate::new(opener.clone());
+    let preview = gate.preview(t1, &loaded.status);
+    assert!(!preview.can_open);
+    assert_eq!(opener.call_count(), 0);
 }

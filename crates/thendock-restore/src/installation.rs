@@ -17,6 +17,11 @@ pub enum AppKind {
     Obsidian,
     Zotero,
     FileExplorer,
+    Blender,
+    AutodeskFusion,
+    BambuStudio,
+    Lightroom,
+    TeXworks,
 }
 
 impl AppKind {
@@ -31,6 +36,11 @@ impl AppKind {
             Self::Obsidian => "obsidian",
             Self::Zotero => "zotero",
             Self::FileExplorer => "file-explorer",
+            Self::Blender => "blender",
+            Self::AutodeskFusion => "autodesk-fusion",
+            Self::BambuStudio => "bambu-studio",
+            Self::Lightroom => "lightroom",
+            Self::TeXworks => "texworks",
         }
     }
 
@@ -45,6 +55,11 @@ impl AppKind {
             Self::Obsidian => "Obsidian",
             Self::Zotero => "Zotero",
             Self::FileExplorer => "Windows File Explorer",
+            Self::Blender => "Blender",
+            Self::AutodeskFusion => "Autodesk Fusion",
+            Self::BambuStudio => "Bambu Studio",
+            Self::Lightroom => "Adobe Lightroom Classic",
+            Self::TeXworks => "TeXworks",
         }
     }
 
@@ -59,6 +74,11 @@ impl AppKind {
             Self::Obsidian => "THENDOCK_OBSIDIAN_PATH",
             Self::Zotero => "THENDOCK_ZOTERO_PATH",
             Self::FileExplorer => "THENDOCK_EXPLORER_PATH",
+            Self::Blender => "THENDOCK_BLENDER_PATH",
+            Self::AutodeskFusion => "THENDOCK_AUTODESK_FUSION_PATH",
+            Self::BambuStudio => "THENDOCK_BAMBU_STUDIO_PATH",
+            Self::Lightroom => "THENDOCK_LIGHTROOM_PATH",
+            Self::TeXworks => "THENDOCK_TEXWORKS_PATH",
         }
     }
 
@@ -78,6 +98,11 @@ impl AppKind {
             Self::Obsidian => &["Obsidian.exe", "obsidian.exe", "obsidian"],
             Self::Zotero => &["zotero.exe", "Zotero.exe", "zotero"],
             Self::FileExplorer => &["explorer.exe"],
+            Self::Blender => &["blender.exe", "blender"],
+            Self::AutodeskFusion => &["Fusion360.exe", "Fusion.exe", "fusion360"],
+            Self::BambuStudio => &["bambu-studio.exe", "BambuStudio.exe", "bambu-studio"],
+            Self::Lightroom => &["Lightroom.exe", "lightroom.exe", "lightroom"],
+            Self::TeXworks => &["texworks.exe", "TeXworks.exe", "texworks"],
         }
     }
 }
@@ -229,6 +254,52 @@ fn common_paths(app: AppKind) -> Vec<(PathBuf, &'static str)> {
                 }
                 paths.push((PathBuf::from(r"C:\Windows\explorer.exe"), "common_path"));
             }
+            AppKind::Blender => {
+                let base = root.join("Blender Foundation");
+                if let Ok(entries) = fs::read_dir(base) {
+                    for entry in entries.flatten() {
+                        let candidate = entry.path().join("blender.exe");
+                        if candidate.is_file() {
+                            paths.push((candidate, "common_path"));
+                        }
+                    }
+                }
+            }
+            AppKind::AutodeskFusion => {
+                paths.push((
+                    root.join("Autodesk/webdeploy/production/Fusion360.exe"),
+                    "common_path",
+                ));
+                paths.push((
+                    root.join("Autodesk/Fusion 360/Fusion360.exe"),
+                    "common_path",
+                ));
+            }
+            AppKind::BambuStudio => {
+                paths.push((root.join("Bambu Studio/bambu-studio.exe"), "common_path"));
+                paths.push((root.join("BambuStudio/bambu-studio.exe"), "common_path"));
+            }
+            AppKind::Lightroom => {
+                paths.push((
+                    root.join("Adobe/Adobe Lightroom Classic/Lightroom.exe"),
+                    "common_path",
+                ));
+                paths.push((
+                    root.join("Adobe/Adobe Lightroom/Lightroom.exe"),
+                    "common_path",
+                ));
+            }
+            AppKind::TeXworks => {
+                paths.push((
+                    root.join("MiKTeX/miktex/bin/x64/texworks.exe"),
+                    "common_path",
+                ));
+                paths.push((
+                    root.join("Programs/MiKTeX/miktex/bin/x64/texworks.exe"),
+                    "common_path",
+                ));
+                paths.push((root.join("TeXworks/texworks.exe"), "common_path"));
+            }
         }
     }
     paths
@@ -238,7 +309,15 @@ fn detect_version(app: AppKind, executable: &Path) -> Option<String> {
     match app {
         AppKind::VSCode | AppKind::VSCodeInsiders => vscode_package_version(executable),
         AppKind::Chrome | AppKind::Edge | AppKind::DoubaoBrowser => version_directory(executable),
-        AppKind::Zed | AppKind::Obsidian | AppKind::Zotero | AppKind::FileExplorer => None,
+        AppKind::Zed
+        | AppKind::Obsidian
+        | AppKind::Zotero
+        | AppKind::FileExplorer
+        | AppKind::Blender
+        | AppKind::AutodeskFusion
+        | AppKind::BambuStudio
+        | AppKind::Lightroom
+        | AppKind::TeXworks => None,
     }
 }
 

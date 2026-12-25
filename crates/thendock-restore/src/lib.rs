@@ -1,6 +1,7 @@
 //! Preview-first restore planning and application adapters for ThenDock.
 
 mod browser;
+mod creative;
 mod display;
 mod engine;
 mod explorer;
@@ -20,6 +21,7 @@ pub use browser::{
     BrowserOsWindow, BrowserSessionInspector, BrowserSessionQuery, BrowserSessionState,
     BrowserTabState, BrowserWindowState, NativeBrowserInspector,
 };
+pub use creative::{validate_creative_project_path, CreativeApp, CreativeProjectAdapter};
 pub use display::{
     bounds_visible_on_any_display, fit_bounds_to_displays, AdaptedBounds, DisplayTopology,
     StaticDisplayTopology,

@@ -16,16 +16,18 @@ pub enum AgentSource {
     Antigravity,
     #[serde(rename = "opencode")]
     OpenCode,
+    CherryStudio,
 }
 
 impl AgentSource {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Codex,
         Self::ClaudeCode,
         Self::Cursor,
         Self::ChatGptWeb,
         Self::Antigravity,
         Self::OpenCode,
+        Self::CherryStudio,
     ];
 
     pub const fn adapter_id(self) -> &'static str {
@@ -36,6 +38,7 @@ impl AgentSource {
             Self::ChatGptWeb => "chatgpt_web",
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
+            Self::CherryStudio => "cherry_studio",
         }
     }
 
@@ -47,6 +50,7 @@ impl AgentSource {
             Self::ChatGptWeb => "ChatGPT Web",
             Self::Antigravity => "Antigravity (agy)",
             Self::OpenCode => "OpenCode",
+            Self::CherryStudio => "Cherry Studio",
         }
     }
 
@@ -58,6 +62,7 @@ impl AgentSource {
             Self::ChatGptWeb => crate::AGENT_EXPORT_ENV,
             Self::Antigravity => crate::ANTIGRAVITY_DIR_ENV,
             Self::OpenCode => crate::OPENCODE_DIR_ENV,
+            Self::CherryStudio => crate::CHERRY_STUDIO_DIR_ENV,
         }
     }
 

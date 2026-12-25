@@ -3631,7 +3631,13 @@ mod tests {
             adapters.iter().any(|id| id == "zotero"),
             "missing zotero adapter: {adapters:?}"
         );
-        for id in ["wsl", "tabby", "pebrel", "file-explorer"] {
+        for id in [
+            "wsl",
+            "tabby",
+            "pebrel",
+            "file-explorer",
+            "creative-project",
+        ] {
             assert!(
                 adapters.iter().any(|entry| entry == id),
                 "missing {id} adapter: {adapters:?}"
@@ -3648,12 +3654,22 @@ mod tests {
         let snap = runtime.settings_snapshot().expect("snapshot");
         assert!(snap.agent_sources.iter().any(|s| s.source == "antigravity"));
         assert!(snap.agent_sources.iter().any(|s| s.source == "opencode"));
+        assert!(snap
+            .agent_sources
+            .iter()
+            .any(|s| s.source == "cherry_studio"));
 
         let agy_dir = temp.path().join("agy-synthetic");
         let oc_dir = temp.path().join("opencode-synthetic");
+        let cs_dir = temp.path().join("cherry-synthetic");
         std::fs::create_dir_all(&agy_dir).unwrap();
         std::fs::create_dir_all(&oc_dir).unwrap();
-        for (source, path) in [("antigravity", agy_dir), ("opencode", oc_dir)] {
+        std::fs::create_dir_all(&cs_dir).unwrap();
+        for (source, path) in [
+            ("antigravity", agy_dir),
+            ("opencode", oc_dir),
+            ("cherry_studio", cs_dir),
+        ] {
             runtime
                 .update_agent_source(UiAgentSourceUpdate {
                     source: source.to_owned(),
@@ -3663,7 +3679,7 @@ mod tests {
                 .expect("enable source");
         }
         let doc = runtime.doctor().expect("doctor");
-        for name in ["antigravity", "opencode"] {
+        for name in ["antigravity", "opencode", "cherry_studio"] {
             assert_eq!(
                 doc.agent_sources
                     .iter()
@@ -3676,7 +3692,7 @@ mod tests {
         drop(runtime);
         let reopened = AppRuntime::open(config).expect("reopen runtime");
         let doc2 = reopened.doctor().expect("doctor reopened");
-        for name in ["antigravity", "opencode"] {
+        for name in ["antigravity", "opencode", "cherry_studio"] {
             assert_eq!(
                 doc2.agent_sources
                     .iter()
@@ -3686,7 +3702,7 @@ mod tests {
                 "configured_read_only"
             );
         }
-        for name in ["antigravity", "opencode"] {
+        for name in ["antigravity", "opencode", "cherry_studio"] {
             reopened
                 .update_agent_source(UiAgentSourceUpdate {
                     source: name.to_owned(),
@@ -3696,7 +3712,7 @@ mod tests {
                 .expect("disable source");
         }
         let doc3 = reopened.doctor().expect("doctor disabled");
-        for name in ["antigravity", "opencode"] {
+        for name in ["antigravity", "opencode", "cherry_studio"] {
             assert_eq!(
                 doc3.agent_sources
                     .iter()

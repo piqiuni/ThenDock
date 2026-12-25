@@ -48,8 +48,12 @@ Environment:
   THENDOCK_CLAUDE_PROJECTS_DIR     explicit authorized Claude Code projects directory
   THENDOCK_CURSOR_STORAGE_PATH     explicit authorized Cursor snapshot/database path
   THENDOCK_CHATGPT_EXPORT_PATH     explicit authorized ChatGPT export JSON
+  THENDOCK_ANTIGRAVITY_DIR         explicit authorized Antigravity (agy) directory
+  THENDOCK_OPENCODE_DIR            explicit authorized OpenCode directory
+  THENDOCK_CHERRY_STUDIO_DIR       explicit authorized Cherry Studio backup/session directory
   THENDOCK_CODEX_EXECUTABLE        explicit native Codex executable for resume
   THENDOCK_CLAUDE_EXECUTABLE       explicit native Claude Code executable for resume
+  THENDOCK_OPENCODE_EXECUTABLE     explicit native OpenCode executable for resume
   THENDOCK_OFFICE_SUITE            Office restore suite: auto|microsoft|wps (default: auto)
   THENDOCK_CAPTURE_TICK_INTERVAL_SECS  capture scheduler tick interval (default: 5)
   THENDOCK_RETENTION_PURGE_INTERVAL_SECS  background purge interval (default: 3600)

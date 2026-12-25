@@ -312,7 +312,7 @@ impl GitVersionEnricher {
     ) -> (Option<String>, Option<VersionEvidence>, Option<GitEvidence>) {
         if !matches!(
             restore.kind.as_str(),
-            "workspace" | "file" | "office_document" | "directory"
+            "workspace" | "file" | "office_document" | "creative_project" | "directory"
         ) {
             return (None, None, None);
         }
@@ -329,7 +329,10 @@ impl GitVersionEnricher {
             .unwrap_or_else(|| target_path.clone());
         let mono_now = Instant::now();
         let git = self.cached_git(&git_probe_path, mono_now);
-        let version = if matches!(restore.kind.as_str(), "file" | "office_document") {
+        let version = if matches!(
+            restore.kind.as_str(),
+            "file" | "office_document" | "creative_project"
+        ) {
             self.cached_version(&target_path, now, mono_now)
         } else {
             None
